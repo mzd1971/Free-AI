@@ -133,11 +133,14 @@ def self_test(trainer=False):
                 expected_models = {'text-default', 'text-qwen3-0-6b', 'text-deepseek-r1-1-5b',
                                    'text-deepseek-r1-7b', 'text-code-1-5b'}
                 assert expected_models <= {spec['id'] for spec in models}
-                assert len(skill_catalog()) == 10
+                skills = skill_catalog()
+                assert {'office_word', 'office_excel', 'office_ppt'} <= {skill['id'] for skill in skills}
+                assert not {'docx', 'openpyxl', 'pptx'} & set(sys.modules)
                 for section in ('models', 'skills', 'extensions'):
                     app.show_capabilities(section)
                     window.update()
-                report.update(model_options=len(models), skill_options=10, local_skill_without_model=True)
+                report.update(model_options=len(models), skill_options=len(skills), local_skill_without_model=True,
+                              office_dependencies_loaded_on_demand=True)
                 app.input.insert('1.0', '训练页切换保留的草稿')
                 app.open_training()
                 embedded = app.trainer

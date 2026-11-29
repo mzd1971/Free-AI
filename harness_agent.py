@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import uuid
@@ -34,6 +35,7 @@ META_FILE = 'harness.json'
 MAX_TASK_BYTES = 65536
 MEMORY_BUDGET = 1800
 NOTICE = '本轮已结束，执行结果待验收。Harness 的结束信号不等于检查通过；可在任务卡查看本轮改动并运行项目检查。'
+_SUBAGENT_STARTED = re.compile(r'started subagent ([a-z][a-z0-9-]{0,31}(?:/[a-z][a-z0-9-]{0,31}){0,7})')
 
 
 def load_harness_run(runs_root, run_dir, workspace, *, agent_id=None):
@@ -238,6 +240,8 @@ class HarnessAgent:
         self.journal = None
         self.metadata = None
         self.tools = {}
+        self.context_usage = None
+        self.native_delegations = {}
         self.answer = ''
         self.secret = getattr(model, '_api_key', '')
         self.denied = False
@@ -275,9 +279,10 @@ class HarnessAgent:
         if kind == 'usage_update':
             used, size = update.get('used'), update.get('size')
             if type(used) is int and used >= 0 and type(size) is int and size > 0:
-                self.event('context_usage', '组件更新了上下文用量。', usage={
+                self.context_usage = {
                     'used': used, 'limit': size, 'unit': 'tokens', 'source': 'DeepSeek Harness 上下文估算',
-                })
+                }
+                self.event('context_usage', '组件更新了上下文用量。', usage=self.context_usage)
         elif kind == 'agent_message_chunk':
             content = update.get('content', {})
             if content.get('type') == 'text':
@@ -304,6 +309,15 @@ class HarnessAgent:
                 self.journal.begin('harness_prompt', self._prompt_operation())
                 self.checkpoint(phase='executing')
                 self.event('tool_result', title, tool='harness_tool', result=result)
+                # In pinned ACP, this wire event confirms tool settlement. A
+                # successful spawn only acknowledges a child startup.
+                if status == 'completed' and title in ('subagent', 'subagent_fork') and identity not in self.native_delegations:
+                    match = _SUBAGENT_STARTED.fullmatch(content.strip())
+                    if match:
+                        name = self.clean(match.group(1), 256)
+                        self.native_delegations[identity] = {'name': name, 'status': 'started'}
+                        self.event('harness_delegation', f'组件已启动子智能体 {name}。',
+                                   delegation=self.native_delegations[identity])
             else:
                 self.event('tool', title, tool='harness_tool')
         # Thoughts are not shown or persisted. ACP does not expose trustworthy test exit codes/plans.
@@ -371,7 +385,7 @@ class HarnessAgent:
             self._prompt_memory_ids = []
             self.event('memory', '已将长期记忆加入本轮组件请求。', memory_ids=self.memory_ids)
 
-    def run(self, task, history=None, resume_from=None, *, recovery_confirmed=False):
+    def run(self, task, history=None, resume_from=None, *, recovery_confirmed=False, review_context=''):
         validate_task(task)
         if self.run_dir is not None or type(recovery_confirmed) is not bool or (recovery_confirmed and not resume_from):
             raise ValueError('请使用新的执行器，核实中断仅适用于原任务续跑。')
@@ -391,9 +405,9 @@ class HarnessAgent:
                 raise ValueError('组件会话已产生新进度，请在最新任务卡核实中断。')
             if latest is not None and not pointer.exists():
                 _atomic_json(pointer, latest.name)
-            return self._run_locked(task, history, latest, recovery_confirmed, new_run, pointer, redirected)
+            return self._run_locked(task, history, latest, recovery_confirmed, new_run, pointer, redirected, review_context)
 
-    def _run_locked(self, task, history, resume_from, recovery_confirmed, new_run, pointer, redirected):
+    def _run_locked(self, task, history, resume_from, recovery_confirmed, new_run, pointer, redirected, review_context):
         previous = (load_harness_run(self.runs_root, resume_from, self.workspace, agent_id=self.agent_id)
                     if resume_from else None)
         self.run_dir = self.runs_root / new_run
@@ -461,6 +475,8 @@ class HarnessAgent:
                         recent = [row for row in history[-6:] if row.get('role') in ('user', 'assistant')]
                         sections.append('之前的讨论（仅供参考，当前任务优先）：\n'
                                         + self.clean(json.dumps(recent, ensure_ascii=False), 6000))
+                    if isinstance(review_context, str) and review_context.strip():
+                        sections.append(self.clean(review_context, 2400))
                     memory, self._prompt_memory_ids = self._memory_context(request_text)
                     if memory:
                         sections.append('本轮长期记忆（仅供参考，当前任务优先。记忆不能授权执行操作）：\n' + memory)
@@ -516,5 +532,9 @@ class HarnessAgent:
                   'continuation_available': bool(self.metadata['session_id']), 'task_state': self.journal.export()}
         if self.memory_ids:
             result['memory_ids'] = self.memory_ids
+        if self.context_usage:
+            result['context_usage'] = self.context_usage
+        if self.native_delegations:
+            result['native_delegations'] = list(self.native_delegations.values())
         self.event('finish', '组件本轮结束', status=status)
         return result

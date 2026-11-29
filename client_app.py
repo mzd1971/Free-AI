@@ -365,9 +365,7 @@ class ClientApp(ExistingActions):
 
     def open_plugin_action(self, key):
         if key == 'web':
-            if not self.busy:
-                self.select_page(0)
-                self.project.show_permissions()
+            self.show_plugins('network')
         elif key in ('execution', 'harness'):
             self.select_page(2)
             self.settings_panel.select_category('coding')
@@ -382,6 +380,12 @@ class ClientApp(ExistingActions):
             self.show_capabilities('extensions' if key == 'media' else key)
         elif key == 'training':
             self.open_training()
+        elif key == 'office-authoring':
+            self.attach_office()
+        elif key == 'office-preview':
+            from office_panel import show_preview_plugin
+
+            show_preview_plugin(self)
         elif key in ('official_release', 'official_plugins'):
             import webbrowser
             base = 'https://github.com/deepseek-ai/deepseek-harness'
@@ -394,6 +398,16 @@ class ClientApp(ExistingActions):
     def choose_workspace_from_sidebar(self):
         if not self.busy:
             self.project.choose_workspace()
+
+    def attach_office(self):
+        from office_panel import attach_office
+
+        attach_office(self)
+
+    def export_office(self):
+        from office_panel import export_office
+
+        export_office(self)
 
     def search_sessions(self):
         def options(app):
@@ -616,10 +630,22 @@ class ClientApp(ExistingActions):
             return
         if self.input.winfo_width() < 32 or self.chat_stack.winfo_height() < 32:
             return
-        lines = self.input.count('1.0', '1.0 + 9 display lines', 'displaylines')
-        displayed = lines[0] if lines else 1
+        logical_lines = int(self.input.index('end-1c').partition('.')[0])
+        counted = self.input.count('1.0', 'end-1c', 'update', 'displaylines') if logical_lines < 9 else 8
+        displayed = min(9, int(counted or 0) + 1)
         line_height = ui_font(self.input, 12).metrics('linespace')
-        chrome = max(0, self.composer.winfo_reqheight() - self.input.winfo_reqheight())
+
+        def vertical_pad(widget):
+            padding = widget.pack_info()['pady']
+            values = widget.tk.splitlist(str(padding) if isinstance(padding, int) else padding)
+            pixels = [widget.winfo_pixels(value) for value in values]
+            return sum(pixels) * (2 if len(pixels) == 1 else 1)
+
+        # Parent requests lag behind the Text's new request by a geometry
+        # pass. Measure the surrounding widgets independently to avoid resizing loops.
+        chrome = vertical_pad(self.composer.body) + sum(
+            vertical_pad(widget) + (0 if widget is self.input_frame else widget.winfo_reqheight())
+            for widget in self.composer.body.pack_slaves())
         padding = 2 * int(self.input.cget('pady'))
         available = (self.pages[0].winfo_height() * 35 // 100 - chrome - padding) // line_height
         height = min(max(2, displayed), max(2, min(8, available)))
@@ -1245,6 +1271,12 @@ class ClientApp(ExistingActions):
         self.last_answer = ''
         self._restore_draft(identity, draft)
         project_rows = self.project.load(identity)
+        from deliverables_panel import office_by_answer, render_office_deliveries
+        try:
+            office_rows = office_by_answer(self, target_ai, identity)
+        except (sqlite3.Error, OSError, ValueError):
+            logging.exception('Could not load Office file receipts')
+            office_rows = {}
         self._plain_reasoning_current = None
         for wrapper, panel in self._reasoning_views:
             wrapper.destroy()
@@ -1270,6 +1302,11 @@ class ClientApp(ExistingActions):
             self.last_answer = content
             self.start_answer(mark)
             self.finish_answer(content)
+            render_office_deliveries(self, index, office_rows.get(index))
+        if identity and self.project.cards:
+            last_card = self.project.cards[-1]
+            if last_card.assistant_index == len(self.history) - 1:
+                self.set_context_usage(identity, (last_card.result or {}).get('context_usage'))
         self.update_placeholder()
         self.refresh_recent()
         self.layout_chat()

@@ -12,9 +12,10 @@ from uuid import UUID
 from app_state import CONTEXTS, PROJECT_PERMISSION_MODES
 from keyboard_shortcuts import shortcut_hint
 from paths import ARTIFACTS
-from project_checks import MAX_REPAIR_ATTEMPTS, load_project_check, save_project_check
+from project_checks import REPAIR_LIMIT_CEILING, load_project_check, load_repair_limit, save_project_check
 from project_controls import ProjectControls
 from project_experience import ExperienceReview, passed_check, review_draft, reviewed_text
+from project_long_task import command_identity, finish_round, goal_summary, next_round, pause_goal, recoverable, start_goal
 from ui_kit import COLORS as C, FlatButton, label, ui_font
 
 TITLES = {'remember_memory': '保存长期记忆', 'list_files': '查看项目', 'search_text': '搜索项目',
@@ -328,12 +329,26 @@ class ActivityCard:
         result = self.result or {}
         state = result.get('task_state') or {}
         sections = []
+        if (goal := result.get('goal')) and goal.get('usage'):
+            from task_usage import usage_lines
+
+            rollup = [line for receipt in goal['usage'] for line in usage_lines(None, receipt, cumulative=True)]
+            if rollup:
+                sections.append('长任务累计用量\n' + '\n'.join(rollup))
+        if result.get('team_reviews'):
+            from project_team import team_lines
+
+            sections.append('子智能体复核 · 未运行测试\n' + '\n'.join(team_lines(result['team_reviews'])))
+        if result.get('native_delegations'):
+            sections.append('组件委派回执\n' + '\n'.join(
+                'Harness 子智能体 · ' + row['name'] + ' · 已启动' for row in result['native_delegations']))
         if result.get('web_sources'):
             sources = []
             for source in result['web_sources']:
                 title = ' '.join(source.get('title', '').split())
-                heading = WEB_SOURCE_LABELS[source['kind']]
-                sources.append((heading + ' · ' + title if title else heading) + '\n' + source['url'])
+                heading = ' · '.join(part for part in (WEB_SOURCE_LABELS[source['kind']], title) if part)
+                provider = '\n提供方 · ' + source['provider'] if source.get('provider') else ''
+                sources.append(heading + '\n' + source['url'] + provider)
             sections.append('本轮联网来源\n' + '\n'.join(sources))
         if state.get('plan'):
             sections.append('执行计划\n' + '\n'.join(
@@ -376,6 +391,9 @@ class ActivityCard:
 
     def record_web_result(self, tool, result, outcome):
         lines = [TITLES[tool] + ' · ' + outcome]
+        provider = result.get('provider') or ('直接读取网页' if tool == 'web_fetch' and result.get('ok') else '')
+        if provider:
+            lines.append('提供方 · ' + provider)
         if result.get('query'):
             lines.append('搜索词 · ' + result['query'])
         if result.get('url'):
@@ -399,6 +417,8 @@ class ActivityCard:
                 sources.pop(key, None)
                 sources[key] = {'url': url, 'title': row.get('title', ''), 'kind': kind,
                                 'fetched_at': result.get('fetched_at', '')}
+                if provider:
+                    sources[key]['provider'] = provider
             self.result = {**self.result, 'web_sources': list(sources.values())[-20:]}
             self.show_progress()
         self.append('\n'.join(lines))
@@ -448,6 +468,24 @@ class ActivityCard:
                 self.show_progress()
                 if task_state.get('phase') == 'checking':
                     self.status.set(STATES['checking'])
+        elif kind in ('context_usage', 'model_usage'):
+            if isinstance(event.get('usage'), dict):
+                self.result = {**self.result, kind: event['usage']}
+                self.show_progress()
+        elif kind == 'team_review':
+            review = event.get('review')
+            if isinstance(review, dict) and isinstance(review.get('id'), str):
+                rows = {row['id']: row for row in (self.result or {}).get('team_reviews', [])}
+                rows[review['id']] = review
+                self.result = {**self.result, 'team_reviews': list(rows.values())}
+                self.show_progress()
+        elif kind == 'harness_delegation':
+            receipt = event['delegation']
+            receipts = list((self.result or {}).get('native_delegations', []))
+            if receipt not in receipts:
+                receipts.append(receipt)
+            self.result = {**self.result, 'native_delegations': receipts}
+            self.show_progress()
         elif kind == 'tool_result':
             self.steps += 1
             result = event.get('result', {})
@@ -490,7 +528,8 @@ class ActivityCard:
             self.append(title + ('\n' + '\n'.join(files) if files else ''))
         elif kind != 'finish':
             self.status.set(title + '…')
-        if kind in ('start', 'progress', 'tool_result', 'plan', 'instructions', 'context', 'resume', 'harness_text', 'reasoning'):
+        if kind in ('start', 'progress', 'tool_result', 'plan', 'instructions', 'context', 'resume', 'harness_text',
+                    'reasoning', 'context_usage', 'model_usage', 'team_review', 'harness_delegation'):
             self.controller.save_card(self)
         self.resize()
         self.controller.refresh_summary()
@@ -586,6 +625,17 @@ class ActivityCard:
             lines.append('上次操作结果仍需核实')
         if result.get('engine') == 'harness':
             lines.append('DeepSeek Harness · 执行结果需验收')
+        goal = result.get('goal')
+        if goal:
+            lines.append(goal_summary(goal, latest=self.controller.latest_goal_card(self)))
+        from task_usage import usage_lines
+        lines.extend(usage_lines(result.get('context_usage'), result.get('model_usage')))
+        if result.get('team_reviews'):
+            from project_team import team_lines
+
+            lines.extend(team_lines(result['team_reviews'], details=False))
+        if result.get('native_delegations'):
+            lines.append(f"组件子智能体 · 已启动 {len(result['native_delegations'])} 位")
         if result.get('answer_review'):
             lines.append(result['answer_review'])
         if result.get('web_sources'):
@@ -619,6 +669,9 @@ class ActivityCard:
             self.progress.pack_forget()
         if self.expanded:
             self.refresh_detail()
+        from deliverables_panel import render_task_delivery
+
+        render_task_delivery(self)
 
     @staticmethod
     def verification_summary(state):
@@ -637,7 +690,11 @@ class ActivityCard:
     def sync_resume(self):
         if self.can_resume():
             self.resume_button.pack(anchor='w', pady=(6, 0))
-            self.resume_button.configure(state='disabled' if self.app.busy else 'normal')
+            goal = self.result.get('goal') or {}
+            latest = self.controller.latest_goal_card(self)
+            self.resume_button.configure(
+                text='继续长任务' if recoverable(goal) and latest else '继续任务',
+                state='disabled' if self.app.busy or not latest else 'normal')
         else:
             self.resume_button.pack_forget()
         if self.can_resume() and (self.result.get('task_state') or {}).get('uncertain'):
@@ -726,6 +783,7 @@ class ProjectConversation:
         self.assistant_enabled = tk.BooleanVar(value=True)
         self.menu_assistant_enabled = tk.BooleanVar(value=True)
         self.use_memory = tk.BooleanVar(value=False)
+        self.team_review_enabled = tk.BooleanVar(value=False)
         self.bar = tk.Frame(app.context_bar, bg=C['bg'])
         self.bar.pack(fill='x')
         self.folder_button = FlatButton(self.bar, '选择项目', self.choose_workspace,
@@ -795,7 +853,9 @@ class ProjectConversation:
                 hints.append('文件工具限于所选项目')
             if mode != 'readonly':
                 hints.append('文件工具修改可撤回' if self.allow_write.get() else '文件工具修改关闭')
-            if self.allow_web.get():
+            from harness_settings import load_preferences as load_execution_preferences
+
+            if self.allow_web.get() and load_execution_preferences(self.app.sessions)['engine'] == 'builtin':
                 hints.append('允许联网查资料')
         else:
             self.permissions_button.configure(text='助手工具')
@@ -898,12 +958,26 @@ class ProjectConversation:
                 current = ''
             command = simpledialog.askstring('固定项目检查',
                 f'项目：{folder}\n填写测试命令或 JSON 参数数组，保存后在可写任务结束时运行。'
-                '检查失败时使用本轮模型自动续修，最多 2 次。命令沿用本轮权限。\n留空保存可停用。',
+                '命令沿用本轮权限。留空保存可停用。',
                 initialvalue=current, parent=self.app.root)
             if command is None:
                 return
-            save_project_check(self.app.sessions, folder, command)
-            self.app.status.set('已为当前项目启用固定检查。' if command.strip() else '已停用当前项目的固定检查。')
+            limit = 0
+            if command.strip():
+                try:
+                    default_limit = load_repair_limit(self.app.sessions, folder)
+                except ValueError:
+                    default_limit = 0
+                limit = simpledialog.askinteger('长任务续修',
+                    f'检查失败后最多自动继续几轮？填写 0 表示只检查。上限 {REPAIR_LIMIT_CEILING} 轮。',
+                    initialvalue=default_limit, minvalue=0, maxvalue=REPAIR_LIMIT_CEILING, parent=self.app.root)
+                if limit is None:
+                    return
+            save_project_check(self.app.sessions, folder, command, repair_limit=limit)
+            if limit:
+                self.app.status.set(f'已启用固定检查，最多自动续修 {limit} 轮。')
+            else:
+                self.app.status.set('已为当前项目启用固定检查。' if command.strip() else '已停用当前项目的固定检查。')
         except (ValueError, OSError, RuntimeError) as error:
             self.app.status.set(str(error))
 
@@ -938,6 +1012,7 @@ class ProjectConversation:
         allow_write = self.allow_write.get() and mode != 'readonly'
         self.save_settings(enabled=True, workspace=folder, permission_mode=mode, allow_write=allow_write)
         self.workspace.set(folder)
+        self.team_review_enabled.set(False)
         self.apply_permission(mode, allow_write)
         self.enabled.set(True)
         self.app.tool_mode.set(False)
@@ -953,6 +1028,7 @@ class ProjectConversation:
 
     def load(self, identity):
         self.controls.close()
+        self.team_review_enabled.set(False)
         for card in self.cards:
             card.destroy()
         self.cards, self.active = [], None
@@ -1005,6 +1081,8 @@ class ProjectConversation:
             if result.get('continuation_available'):
                 answer = '上次任务中断，可以从这张任务卡继续。' if assistant else INTERRUPTED_ANSWER
             result = {**result, 'status': 'interrupted', 'answer': answer}
+            if result.get('goal'):
+                result['goal'] = pause_goal(result['goal'], '应用关闭或任务中断，等待你继续。')
             row['result'] = result
             index = row['assistant_index']
             self.app.history[index] = {'role': 'assistant', 'content': answer}
@@ -1016,6 +1094,8 @@ class ProjectConversation:
     def restore(self, record):
         card = ActivityCard(self, record['workspace'], record)
         self.cards.append(card)
+        if (card.result or {}).get('goal'):
+            self.refresh_goal_cards(card.result['goal']['id'])
         self.refresh_summary()
         return card
 
@@ -1026,6 +1106,22 @@ class ProjectConversation:
         self.controls.sync_state()
         for card in self.cards:
             card.sync_resume()
+
+    def latest_goal_card(self, card):
+        goal = (card.result or {}).get('goal')
+        if not goal:
+            return True
+        for other in reversed(self.cards):
+            if ((other.result or {}).get('goal') or {}).get('id') == goal['id']:
+                return other is card or card not in self.cards
+        return True
+
+    def refresh_goal_cards(self, goal_id):
+        for card in self.cards:
+            if ((card.result or {}).get('goal') or {}).get('id') == goal_id:
+                card.sync_resume()
+                card.show_progress()
+                card.resize()
 
     def save_reply(self, identity, index, result, workspace, activity):
         try:
@@ -1168,7 +1264,7 @@ class ProjectConversation:
             app.memories.refresh()
 
     def resume(self, card, *, recovery_confirmed=False):
-        if self.app.busy or card not in self.cards or not card.can_resume():
+        if self.app.busy or card not in self.cards or not card.can_resume() or not self.latest_goal_card(card):
             return
         if card.assistant:
             self.send(resume_from=card.result['run_dir'], recovery_confirmed=recovery_confirmed, assistant=True)
@@ -1197,9 +1293,17 @@ class ProjectConversation:
                 app.status.set('无法找到原任务，草稿已保留。')
                 return
             assistant = source.assistant
+            if not self.latest_goal_card(source):
+                app.status.set('请从这条长任务的最新任务卡继续。')
+                return
+        previous_goal = (source.result.get('goal') or {}) if source else {}
+        if repair_attempt and (previous_goal.get('status') != 'ready' or not recoverable(previous_goal)
+                               or previous_goal['round'] != repair_attempt):
+            app.status.set('这条长任务已没有可自动执行的轮次。')
+            return
         draft = '' if repair_attempt else app.input.get('1.0', 'end').strip()
         continue_task = ASSISTANT_CONTINUE_TASK if assistant else CONTINUE_TASK
-        task = (f'自动续修 {repair_attempt}/{MAX_REPAIR_ATTEMPTS}：固定检查未通过。请根据实际失败输出修复原任务，程序会重新检查。'
+        task = (f"自动续修 {repair_attempt}/{previous_goal['max_rounds'] - 1}：固定检查未通过。请根据实际失败输出修复原任务，程序会重新检查。"
                 if repair_attempt else draft or (continue_task if resume_from else ''))
         folder = self.workspace.get().strip()
         if not task:
@@ -1305,10 +1409,12 @@ class ProjectConversation:
         if not assistant and source and source.result.get('fixed_check'):
             from project_verification import format_verification_context
             model_task += '\n\n' + format_verification_context(source.result['fixed_check'])
-        fixed_command = ''
+        fixed_command, repair_limit = '', 0
         if not assistant:
             try:
                 fixed_command = load_project_check(app.sessions, workspace)
+                if fixed_command:
+                    repair_limit = load_repair_limit(app.sessions, workspace)
             except (ValueError, OSError, RuntimeError) as error:
                 app.status.set(f'无法读取固定项目检查，请在项目菜单重新配置。{error}')
                 return
@@ -1320,6 +1426,23 @@ class ProjectConversation:
                 return
         context = max(16384, CONTEXTS[app.context.get()])
         permission_mode = 'readonly' if assistant else self.permission_mode.get()
+        goal = None
+        if source and not assistant:
+            previous_goal = source.result.get('goal') or {}
+            if recoverable(previous_goal):
+                if (source.result.get('task_state') or {}).get('uncertain') and not recovery_confirmed:
+                    app.status.set('请先在最新任务卡核实中断操作。')
+                    return
+                if (not fixed_command or not repair_limit or permission_mode == 'readonly'
+                        or command_identity(fixed_command) != previous_goal['command']
+                        or repair_limit + 1 < previous_goal['max_rounds']
+                        or repair_attempt and permission_mode != previous_goal['permission_mode']):
+                    app.status.set('固定检查、轮次或权限已变化。请在项目里发送新任务。')
+                    return
+                goal = {**next_round(previous_goal), 'permission_mode': permission_mode}
+        elif fixed_command and repair_limit and permission_mode != 'readonly':
+            goal = start_goal(fixed_command, repair_limit, permission_mode=permission_mode)
+        run_team = not assistant and not resume_from and self.team_review_enabled.get()
         allow_write, use_memory = not assistant and self.allow_write.get(), not assistant and self.use_memory.get()
         allow_web = self.allow_web.get() and engine == 'builtin'
         from harness_connectors import active_connectors
@@ -1372,6 +1495,8 @@ class ProjectConversation:
             initial_result['permission_mode'] = permission_mode
         if engine == 'builtin':
             initial_result['allow_web'] = allow_web
+        if goal:
+            initial_result['goal'] = goal
         if not assistant and source and source.result.get('acceptance'):
             initial_result['acceptance'] = {**source.result['acceptance'], 'stale': True}
         if not assistant and source and source.result.get('fixed_check'):
@@ -1386,11 +1511,16 @@ class ProjectConversation:
         except Exception:
             logging.exception('Project card creation failed')
         self.cards.append(card)
+        if goal:
+            self.refresh_goal_cards(goal['id'])
+        if run_team:
+            self.team_review_enabled.set(False)
         self.active = card
         self.refresh_summary()
         app.refresh_recent()
         assistant_index = card.assistant_index
         snapshot_state = {}
+        usage_state = {}
         denied = threading.Event()
 
         def approve(details):
@@ -1410,7 +1540,10 @@ class ProjectConversation:
                 usage = event.get('usage')
                 if isinstance(usage, dict):
                     app.events.put(('update', lambda value: app.set_context_usage(identity, value), usage))
-                return
+            if event.get('type') in ('context_usage', 'model_usage') and isinstance(event.get('usage'), dict):
+                usage_state[event['type']] = event['usage']
+            if event.get('type') == 'tool_result' and (event.get('result') or {}).get('status') == 'denied':
+                denied.set()
             if event.get('type') == 'start' and snapshot_state.get('directory'):
                 event = {**event, 'snapshot_dir': snapshot_state['directory']}
             if assistant_index is not None and event.get('type') == 'start' and event.get('run_dir'):
@@ -1424,12 +1557,34 @@ class ProjectConversation:
 
         def work():
             runner = None
+            baseline = None
+            team_reviews = []
             try:
                 from project_agent import ProjectAgent
                 if not assistant and permission_mode != 'readonly':
                     from project_snapshot import start_snapshot
                     snapshot_state['directory'] = start_snapshot(ARTIFACTS / 'project_snapshots', workspace,
                                                                  cancel_event=app.generation_cancel)
+                    try:
+                        from project_deliverables import capture
+
+                        baseline = capture(workspace, cancel_event=app.generation_cancel)
+                    except (OSError, ValueError, RuntimeError):
+                        logging.info('Unable to capture Office deliverables baseline', exc_info=True)
+                run_options = {'history': history}
+                if run_team and not app.generation_cancel.is_set():
+                    from project_team import run_review_team, team_context
+
+                    try:
+                        team_reviews = run_review_team(workspace, model, task, runs_root=ARTIFACTS / 'project_team_runs',
+                                                      cancel_event=app.generation_cancel, on_event=on_event,
+                                                      context=context, agent_id=ai_id)
+                    except (OSError, ValueError, RuntimeError):
+                        logging.exception('Project team review failed')
+                        on_event({'type': 'instructions', 'message': '本轮子智能体复核未能完成，主任务继续处理。'})
+                    else:
+                        if review_notes := team_context(team_reviews):
+                            run_options['review_context'] = review_notes
                 if app.generation_cancel.is_set():
                     raise RuntimeError('任务已停止。')
                 if engine == 'harness':
@@ -1459,27 +1614,23 @@ class ProjectConversation:
                         agent_id=ai_id, ai_identity=ai_profile,
                         **capabilities)
                 if resume_from:
+                    run_options['resume_from'] = resume_from
                     if recovery_confirmed:
-                        result = runner.run(model_task, history=history, resume_from=resume_from,
-                                          recovery_confirmed=True)
-                    else:
-                        result = runner.run(model_task, history=history, resume_from=resume_from)
-                else:
-                    result = runner.run(model_task, history=history)
+                        run_options['recovery_confirmed'] = True
+                result = runner.run(model_task, **run_options)
                 if (fixed_command and permission_mode != 'readonly'
+                        and not (goal and denied.is_set())
                         and result.get('status') in ('completed', 'review', 'unfinished', 'limit')):
                     from project_verification import run_verification, format_verification_context
                     on_event({'type': 'instructions', 'message': '正在运行已保存的项目固定检查。'})
                     check = run_verification(workspace, fixed_command, cancel_event=app.generation_cancel,
                                              permission_mode=permission_mode, approve_command=approve)
-                    result['fixed_check'] = {**check, 'source': 'fixed', 'repair_attempt': repair_attempt}
+                    result['fixed_check'] = {**check, 'source': 'fixed', 'repair_attempt': goal['round'] - 1 if goal else 0}
                     result['answer'] += '\n\n[项目固定检查]\n' + format_verification_context(result['fixed_check'])
                     if check['status'] != 'passed':
                         result.update(status='stopped' if check['status'] == 'stopped' else 'unfinished',
                                       continuation_available=bool(result.get('run_dir')))
                         result['answer'] = '项目固定检查尚未通过。\n\n模型本轮回复：\n' + result['answer']
-                        if check['status'] == 'failed' and repair_attempt == MAX_REPAIR_ATTEMPTS:
-                            result['answer'] += '\n已达到自动续修次数上限。'
             except Exception:
                 logging.exception('Conversation task failed')
                 directory = getattr(runner, 'run_dir', None)
@@ -1502,6 +1653,19 @@ class ProjectConversation:
                     result['snapshot'] = {'status': 'unavailable', 'count': 0, 'files': [],
                                           'notice': '未能保存执行后的快照，不能自动撤回这轮项目。'}
                     result['answer'] += '\n\n' + result['snapshot']['notice']
+            if snapshot_state.get('directory'):
+                try:
+                    from project_deliverables import collect
+
+                    deliverables = collect(workspace, result, baseline=baseline, cancel_event=app.generation_cancel)
+                    if deliverables:
+                        result['deliverables'] = deliverables
+                except (OSError, ValueError, RuntimeError):
+                    logging.info('Unable to record project deliverables', exc_info=True)
+            if team_reviews:
+                result['team_reviews'] = team_reviews
+            for kind, usage in usage_state.items():
+                result.setdefault(kind, usage)
             if (routed_writing and not csv_path and not resume_from and not repair_attempt
                     and result.get('status') in ('completed', 'review')
                     and not app.generation_cancel.is_set()):
@@ -1519,6 +1683,8 @@ class ProjectConversation:
                     and result.get('status') in ('review', 'completed')):
                 result.update(status='unfinished', continuation_available=bool(result.get('run_dir')))
                 result['answer'] += '\n\n本轮尚未执行已保存的项目固定检查。'
+            if goal:
+                result['goal'] = finish_round(goal, result, stopped=app.generation_cancel.is_set(), denied=denied.is_set())
             memory_notice = (app.memories.update_notice(result.get('memory_updates', []))
                              + app.memories.read_notice(result.get('memory_ids', [])))
             result = {**result, 'memory_notice': memory_notice}
@@ -1562,16 +1728,18 @@ class ProjectConversation:
             app.refresh_model_state()
             self.sync_busy()
             self.refresh_summary()
-            if (not assistant and saved and repair_attempt < MAX_REPAIR_ATTEMPTS and not denied.is_set()
-                    and not app.generation_cancel.is_set() and card.can_resume()
-                    and app.session_id == identity and card in self.cards
-                    and os.path.normcase(self.workspace.get()) == os.path.normcase(workspace)
-                    and not (result.get('task_state') or {}).get('uncertain')
-                    and not result.get('fixed_check', {}).get('stale')
-                    and result.get('fixed_check', {}).get('status') == 'failed'):
-                self.send(resume_from=result['run_dir'], repair_attempt=repair_attempt + 1)
+            if goal and result['goal']['status'] == 'ready':
+                if (saved and card.can_resume() and not getattr(app, '_closing', False)
+                        and app.session_id == identity and card in self.cards
+                        and os.path.normcase(str(Path(self.workspace.get()).absolute())) == os.path.normcase(workspace)
+                        and self.send(resume_from=result['run_dir'], repair_attempt=goal['round'])):
+                    return
+                card.result['goal'] = pause_goal(result['goal'], '未能开始下一轮，可从最新任务卡恢复。')
+                self.save_card(card)
+                self.refresh_goal_cards(goal['id'])
         app.submit('智能助手正在处理' if assistant else '项目助手正在处理', work, done, cancellable=True)
         self.sync_busy()
+        return True
 
     def undo(self, card):
         if card.assistant:

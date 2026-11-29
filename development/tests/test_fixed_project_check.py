@@ -37,19 +37,15 @@ def exercise(test):
     app.open_project_assistant()
     with patch('project_chat.filedialog.askdirectory', return_value=str(project)):
         app.project.choose_workspace()
-    with patch('project_chat.simpledialog.askstring', return_value=command):
+    with patch('project_chat.simpledialog.askstring', return_value=command), patch(
+            'project_chat.simpledialog.askinteger', return_value=2) as choose_limit:
         app.project.configure_fixed_check()
+    test.assertEqual(choose_limit.call_args.kwargs['initialvalue'], 0)
     test.assertEqual(load_project_check(app.sessions, project / '.'), command)
     test.assertEqual(load_project_check(app.sessions, other), '')
 
     approvals = []
-    def turn(text, *, allow=True, next_draft=None, stop_check=False):
-        app.input.delete('1.0', 'end')
-        app.input.insert('1.0', text)
-        begin = len(app.project.cards)
-        app.send_chat()
-        if next_draft:
-            app.input.insert('1.0', next_draft)
+    def drain(*, allow=True, stop_check=False):
         until = time.monotonic() + 18
         while app.busy and time.monotonic() < until:
             root.update()
@@ -64,6 +60,15 @@ def exercise(test):
                     card.decide(allow)
             time.sleep(.01)
         test.assertFalse(app.busy)
+
+    def turn(text, *, allow=True, next_draft=None, stop_check=False):
+        app.input.delete('1.0', 'end')
+        app.input.insert('1.0', text)
+        begin = len(app.project.cards)
+        app.send_chat()
+        if next_draft:
+            app.input.insert('1.0', next_draft)
+        drain(allow=allow, stop_check=stop_check)
         return app.project.cards[begin:]
 
     first = FixtureModel(final='Task complete.')
@@ -78,6 +83,10 @@ def exercise(test):
     test.assertEqual(cards[1].result['fixed_check']['stdout'], 'ACCEPTED')
     test.assertTrue(all(Path(card.result['snapshot_dir']).is_dir() for card in cards))
     test.assertEqual(cards[1].result['task_state']['parent_run'], Path(cards[0].result['run_dir']).name)
+    first_goal, second_goal = (c.result['goal'] for c in cards)
+    test.assertEqual(first_goal['id'], second_goal['id'])
+    test.assertEqual(second_goal['status'], 'verified')
+    test.assertEqual(second_goal['round'], 2)
     test.assertIn('FIX_VALUE', repaired.requests[0][-1]['content'])
     test.assertIn('退出码：1', repaired.requests[0][-1]['content'])
     test.assertEqual([row['argv'] for row in approvals], [json.loads(command)] * 2)
@@ -96,13 +105,29 @@ def exercise(test):
         stopped, = turn('Stop the check', stop_check=True)
         test.assertEqual(stopped.result['status'], 'stopped')
         test.assertEqual(stopped.result['fixed_check']['status'], 'stopped')
+        task_id = stopped.result['goal']['id']
+        app.load_conversation(app.session_id)
+        paused = app.project.cards[-1]
+        test.assertEqual(paused.result['goal']['status'], 'paused')
+        test.assertFalse(app.busy)
+        resume_model = FixtureModel([('read_file', {'path': 'value.py'}),
+                                    ('replace_text', {'path': 'value.py', 'old': 'value = 1', 'new': 'value = 2'})])
+        with patch('local_project_model.LocalProjectModel', return_value=resume_model):
+            app.project.resume(paused)
+            drain()
+        resumed = app.project.cards[-1]
+        test.assertEqual(resumed.result['goal']['id'], task_id)
+        test.assertEqual(resumed.result['goal']['status'], 'verified')
+        test.assertEqual(resumed.result['goal']['round'], 2)
+        source.write_text('value = 1\n', encoding='utf-8')
         app.project.set_permission_mode('automatic')
         before = len(approvals)
         capped = turn('Try to repair')
         test.assertEqual(len(approvals), before)
-        test.assertEqual([c.result['fixed_check']['repair_attempt'] for c in capped], [0, 1, 2])
+        test.assertEqual([c.result['fixed_check']['repair_attempt'] for c in capped], [0, 1])
         test.assertTrue(all(c.result['status'] == 'unfinished' for c in capped))
         test.assertTrue(capped[-1].can_resume())
+        test.assertEqual(capped[-1].result['goal']['status'], 'stalled')
         capped[-1].check_command.set(json.dumps([sys.executable, '-V']))
         app.project.verify(capped[-1])
         until = time.monotonic() + 6
@@ -112,6 +137,12 @@ def exercise(test):
         test.assertEqual(capped[-1].result['acceptance']['status'], 'passed')
         test.assertEqual(capped[-1].result['fixed_check']['status'], 'failed')
         test.assertEqual(capped[-1].result['status'], 'unfinished')
+        session = app.session_id
+        app.load_conversation(session)
+        reopened = app.project.cards[-1]
+        test.assertEqual(reopened.result['goal']['status'], 'stalled')
+        test.assertEqual(reopened.result['goal']['round'], 2)
+        test.assertTrue(reopened.result['fixed_check']['stale'])
         from project_verification import run_verification
         slow = json.dumps([sys.executable, '-B', '-c', 'import time; time.sleep(5)'])
         save_project_check(app.sessions, project, slow)

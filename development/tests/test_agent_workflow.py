@@ -161,16 +161,17 @@ class AgentWorkflowTests(unittest.TestCase):
         goal = '写入初始记录并检查七项输入。'
         result = agent.run(goal)
         self.assertEqual(result['status'], 'completed', result)
-        self.assertTrue(any(event['type'] == 'context' for event in self.events))
-        compacted = self.model.calls[-1]
+        self.assertTrue(any(event['type'] == 'context' and '已缩短' in event['message'] for event in self.events))
+        compacted = next(messages for messages in self.model.calls if any(
+            '历史工具输出已缩短' in (row.get('content') or '') for row in messages))
         early_edit_call_id = self.model.calls[1][-3]['tool_calls'][1]['id']
-        self.assertFalse(any(row.get('tool_call_id') == early_edit_call_id for row in compacted))
-        prompt = compacted[1]['content']
-        self.assertIn(goal, prompt)
-        self.assertIn('检查七项输入', prompt)
-        self.assertIn('已改动 early-edit.txt', prompt)
+        self.assertTrue(any(row.get('tool_call_id') == early_edit_call_id for row in compacted))
+        self.assertEqual(compacted[1]['content'], goal)
+        self.assertIn('检查七项输入', json.dumps(compacted, ensure_ascii=False))
         history = json.loads((Path(result['run_dir']) / 'history.json').read_text(encoding='utf-8'))
         self.assertTrue(any(row.get('tool_call_id') == early_edit_call_id for row in history))
+        self.assertTrue(any('details=' in (row.get('content') or '') for row in history))
+        self.assertFalse(any('历史工具输出已缩短' in (row.get('content') or '') for row in history))
 
     def test_resume_keeps_full_requirements_and_late_steps_when_history_compacts(self):
         self.write('status.txt', 'ready')

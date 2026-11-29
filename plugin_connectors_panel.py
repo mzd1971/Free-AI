@@ -1,11 +1,15 @@
 """Manage optional HTTP tool connectors from the native plugin center."""
+from datetime import datetime
 import sqlite3
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from harness_connectors import acp_connector, load_connectors, remove_connector, save_connector
-from harness_settings import load_preferences, probe
+from harness_connectors import load_connectors, remove_connector, save_connector
+from mcp_probe import probe_connector
 from ui_kit import COLORS as C, FlatButton, RoundedFrame, ScrollArea, label
+
+
+_CHECKS = 'harness_connector_checks'
 
 
 def _description(parent, text='', **options):
@@ -67,6 +71,9 @@ class ConnectorsPanel(tk.Frame):
 
     def refresh(self):
         self.rows = load_connectors(self.app.sessions)
+        self.checks = self.app.sessions.get(_CHECKS, {})
+        if not isinstance(self.checks, dict):
+            self.checks = {}
         for child in self.list_area.winfo_children():
             child.destroy()
         self.row_actions.clear()
@@ -86,6 +93,15 @@ class ConnectorsPanel(tk.Frame):
         label(top, '已启用' if row['enabled'] else '已停用', size=10,
               color=C['accent'] if row['enabled'] else C['muted']).pack(side='right')
         _description(card.body, row['url']).pack(fill='x', pady=(4, 5))
+        probe = self.checks.get(row['id'], {})
+        status = '尚未检查'
+        if isinstance(probe, dict) and probe.get('url') == row['url']:
+            status = probe.get('message', status)
+            try:
+                status += ' · ' + datetime.fromisoformat(probe['time']).astimezone().strftime('%m-%d %H:%M')
+            except (KeyError, TypeError, ValueError):
+                pass
+        _description(card.body, status).pack(fill='x', pady=(0, 5))
         actions = tk.Frame(card.body, bg=C['surface'])
         actions.pack(fill='x')
         for title, command in (
@@ -166,17 +182,30 @@ class ConnectorsPanel(tk.Frame):
     def test(self, row):
         if self.app.busy:
             return
-        executable = load_preferences(self.app.sessions)['executable']
         cancel = self.app.generation_cancel
-        self.notice.set('正在通过 Harness 检查连接器…')
+        self.notice.set('正在检查连接和读取工具列表…')
 
         def work():
             try:
-                probe(executable, cancel, mcp_servers=[acp_connector(row)])
-                return '连接测试通过。Harness 已完成握手与工具发现。'
+                result = probe_connector(row, cancel)
+                more = '（还有下一页）' if result['more'] else ''
+                return (f'连接正常 · 发现 {result["count"]} 项工具{more}', result['checked_at'])
             except Exception as error:
                 if cancel.is_set():
-                    return '已停止检查。'
-                return str(error) if isinstance(error, ValueError) else '连接测试失败，请检查 Harness 组件和服务状态。'
+                    return ('已停止检查。', '')
+                return (str(error) if isinstance(error, ValueError) else '连接测试失败，请检查服务状态。',
+                        datetime.now().astimezone().isoformat(timespec='seconds'))
 
-        self.app.submit('检查连接器', work, self.notice.set, cancellable=True)
+        def done(result):
+            message, checked_at = result
+            self.notice.set(message)
+            if checked_at:
+                checks = {item['id']: self.checks[item['id']] for item in self.rows if item['id'] in self.checks}
+                checks[row['id']] = {'url': row['url'], 'message': message, 'time': checked_at}
+                try:
+                    self.app.sessions.set(_CHECKS, checks)
+                except (OSError, sqlite3.Error):
+                    self.notice.set(message + ' · 检查记录未保存')
+                self.refresh()
+
+        self.app.submit('检查连接器', work, done, cancellable=True)

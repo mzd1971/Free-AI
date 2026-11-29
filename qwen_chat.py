@@ -122,6 +122,10 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
             answer = backend.generate(prompt, history=turns, context=context,
                 cancel_event=cancel_event, **callbacks)
         else:
+            if skill_id == 'office_excel':
+                from app_skills import EXCEL_RESPONSE_SCHEMA
+
+                callbacks['response_schema'] = EXCEL_RESPONSE_SCHEMA
             answer = backend.generate(prompt, turns, context=context, image_path=image_path,
                 cancel_event=cancel_event, model_id=model_id, **callbacks)
         if return_details:

@@ -98,6 +98,31 @@ class ToolAPITests(unittest.TestCase):
         self.assertEqual(final, {'role': 'assistant', 'content': 'This is the fixture document.', 'tool_calls': []})
         self.assertEqual(self.requests.get_nowait()[2]['messages'], history)
 
+    def test_project_usage_accepts_final_stream_counter_without_double_counting(self):
+        from task_usage import RequestUsage, combine_request_usage, usage_lines
+
+        usage = {'choices': [], 'usage': {'prompt_tokens': 20, 'completion_tokens': 3,
+                 'prompt_tokens_details': {'cached_tokens': 9}, 'cost': 0.0012, 'currency': 'USD'}}
+        chunk = f'data: {json.dumps(usage)}\r\n\r\n'.encode()
+        self.responses.put((event({'content': 'Answer.'}, 'stop'), chunk, DONE))
+        self.client.complete_tools([MESSAGE], [], on_reasoning=lambda _text: None)
+        meter = RequestUsage('api')
+        meter.add(self.client.last_usage)
+        self.responses.put(reply('stop', 'Second response without usage.'))
+        self.client.complete_tools([MESSAGE], [])
+        self.assertEqual(self.client.last_usage, {})
+        meter.add(self.client.last_usage)
+        result = meter.export()
+        self.assertEqual(result['tokens'], {'prompt_tokens': 20, 'completion_tokens': 3, 'total_tokens': 23,
+                                           'cached_tokens': 9})
+        self.assertEqual(result['reported'], 1)
+        self.assertEqual(result['costs'], {'USD': '0.0012'})
+        self.assertIn('部分请求', usage_lines(None, result)[-1])
+        combined, = combine_request_usage([result, result])
+        self.assertEqual(combined['requests'], 4)
+        self.assertEqual(combined['tokens']['cached_tokens'], 18)
+        self.assertEqual(combined['costs'], {'USD': '0.0024'})
+
     def test_rejects_truncated_filtered_and_invalid_calls(self):
         malformed = {**CALL, 'function': {**CALL['function'], 'arguments': '["' + KEY + '"]'}}
         oversized = {**CALL, 'function': {**CALL['function'], 'arguments': '{"path":"' + 'x' * MAX_TOOL_ARGUMENT_BYTES + '"}'}}

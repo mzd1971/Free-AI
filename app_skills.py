@@ -29,7 +29,23 @@ _PROMPTS = {
     'code_review': '检查用户提供的代码，按影响大小列出具体问题、触发条件和改进建议。能定位时指出相关代码。没有实际运行代码或测试，必须明确这是静态阅读意见，不得声称运行通过或发现了未经证实的错误。不要执行代码。',
     'study': '用容易理解的语言解释概念，按学习者的基础逐步说明，配一个具体例子，并提供可自行检查理解的小练习。区分确定知识和不确定判断，不编造资料出处。',
     'plan': '把用户目标拆成可执行步骤，列出每一步的产物、依赖和检查办法。说明必要假设，优先给出下一步可做的行动。不要声称已经执行、联系他人或完成了工作。',
+    'office_word': '为 Word 导出拟稿。用 Markdown 标题、段落和表格。直接给出文档内容，保留材料中的事实，缺失的日期、姓名、数字和结论不自行补写。',
+    'office_excel': '把材料排成 Excel 表格，只返回 JSON。每张表有 name 和 rows，rows 的每一项是单元格数组。示例 {"sheets":[{"name":"费用","rows":[["项目","金额"],["交通",12],["餐费",8],["合计",{"formula":"=SUM(B2:B3)"}]]}]}。公式用 formula 对象，金额用数字，保留用户给出的列名、顺序和原始值。',
+    'office_ppt': '只输出可导出的幻灯片内容。第一个字符是 #，每页标题写成「## 标题」，要点每行以「- 」开头。直接使用用户指定的标题、要点和页数。不要添加开场白、总结、占位符或额外页面。',
 }
+
+
+def _schema_object(properties):
+    return {'type': 'object', 'properties': properties, 'required': list(properties), 'additionalProperties': False}
+
+
+EXCEL_RESPONSE_SCHEMA = _schema_object({'sheets': {'type': 'array', 'minItems': 1, 'items': _schema_object({
+    'name': {'type': 'string'},
+    'rows': {'type': 'array', 'items': {'type': 'array', 'items': {'anyOf': [
+        {'type': 'string'}, {'type': 'number'}, {'type': 'boolean'}, {'type': 'null'},
+        _schema_object({'formula': {'type': 'string'}}),
+    ]}}},
+})}})
 
 _CATALOG = (
     ('general', '日常对话', '按你的原始问题回答。', 'prompt', '输入你想问的问题。'),
@@ -39,6 +55,9 @@ _CATALOG = (
     ('code_review', '代码检查', '阅读代码并给出意见，不执行代码或测试。', 'prompt', '粘贴代码，并说明预期行为或遇到的问题。'),
     ('study', '学习辅导', '结合例子和小练习解释知识。', 'prompt', '告诉我想学什么，以及你目前的基础。'),
     ('plan', '任务拆分', '整理步骤、依赖和检查办法。', 'prompt', '描述目标、已有条件和时间要求。'),
+    ('office_word', '写 Word 文档', '按文档结构拟稿，可导出为 .docx。', 'prompt', '描述文档用途和受众，或先添加要整理的资料。'),
+    ('office_excel', '做 Excel 表格', '整理工作表、数值与公式，可导出为 .xlsx。', 'prompt', '给出列、数据和需要计算的字段。'),
+    ('office_ppt', '做 PowerPoint', '按页拟定标题和要点，可导出为 .pptx。', 'prompt', '说明主题、受众、时长和预计页数。'),
     ('calculator', '算式计算', '本地计算数字、括号和四则运算，无需模型。', 'tool', '只输入算式，例如 (18 + 7) * 4；支持 + - * / // %。'),
     ('json_check', 'JSON 检查', '本地检查格式、定位语法错误并整理缩进。', 'tool', '粘贴 JSON 原文；最多 10 万字符、64 层嵌套。'),
     ('csv_summary', '表格统计', '统计所选 CSV 的空白项和有限数值，无需模型。', 'tool', '明确选择本地 CSV 文件后发送；首行为列名，逗号分隔，最多 2 MiB。'),

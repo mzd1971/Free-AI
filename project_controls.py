@@ -39,6 +39,8 @@ class ProjectControls(Popover):
              controller.menu_assistant_enabled, controller.save_assistant_permission),
             ('memory', '参考项目经验', '做项目时参考之前整理的经验。', 'memory',
              controller.use_memory, controller.save_settings),
+            ('team', '本轮子智能体复核', '两位助手只读定位代码和测试。使用当前模型，API 会额外发起请求。', 'checklist',
+             controller.team_review_enabled, None),
         )
         for key, title, description, icon, variable, command in rows:
             row = tk.Frame(body, bg=C['surface'])
@@ -82,6 +84,7 @@ class ProjectControls(Popover):
         self.switches['assistant'].configure(state='disabled' if project else state,
             description='项目助手默认使用工具，无需另行开启。' if project else '按问题使用时间、计算和其他工具。')
         self.switches['memory'].configure(state=project_state)
+        self.switches['team'].configure(state=project_state)
         for button in self.actions.values():
             button.configure(state=project_state)
         folder = controller.workspace.get()

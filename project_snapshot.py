@@ -36,6 +36,7 @@ _BINARY = BINARY_EXTENSIONS | {
     '.7z', '.rar', '.tar', '.xz', '.pyc', '.pyo', '.gguf', '.safetensors', '.bin', '.ckpt',
     '.pt', '.pth', '.onnx', '.tflite', '.npy', '.npz', '.parquet', '.sqlite3',
 }
+_OFFICE_BINARY = frozenset({'.docx', '.xlsx', '.pptx'})
 _SCOPE_NOTICE = ('快照覆盖普通 UTF-8 项目文本，每阶段最多 2,000 个文件，每个最多 256 KiB，'
                  '前后内容合计最多 32 MiB。密钥、二进制、模型、忽略目录和链接不在覆盖范围内。')
 _NO_AFTER = '缺少任务结束快照，无法核实前后改动。'
@@ -146,7 +147,7 @@ def _capture(root, run, workspace, phase, *, previous=None, before_hash=None,
                             names.append(entry.name)
                     for name in sorted(names, key=str.casefold):
                         _cancel(cancel_event)
-                        if directory / name == root or _excluded(name):
+                        if directory / name == root or _excluded(name) or Path(name).suffix.casefold() in _OFFICE_BINARY:
                             filtered += 1
                             continue
                         relative = '/'.join((*folder, name))
@@ -359,6 +360,16 @@ def describe_snapshot(snapshots_root, snapshot_dir, workspace):
     with _opened(snapshots_root, snapshot_dir, workspace) as (root, run, workspace):
         before, _, after = _versions(root, run, workspace)
         return _summary(before, after[0] if after is not None else None)
+
+
+def changed_versions(snapshots_root, snapshot_dir, workspace):
+    """Return the saved versions of changed text files that still existed at task end."""
+    with _opened(snapshots_root, snapshot_dir, workspace) as (root, run, workspace):
+        before, _, after = _versions(root, run, workspace)
+        if after is None:
+            return {}
+        return {path: current['sha256'] for path, (_, current) in _changes(before, after[0]).items()
+                if current is not None}
 
 
 def review_snapshot(snapshots_root, snapshot_dir, workspace, budget=24000):

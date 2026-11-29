@@ -6,6 +6,7 @@ from email.message import Message
 from html.parser import HTMLParser
 import http.client
 import ipaddress
+import json
 from itertools import zip_longest
 import re
 import socket
@@ -427,6 +428,23 @@ def _extract_rss(body, limit):
 
 def _timestamp():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def fetch_public_json(url, cancel_event=None):
+    """Read JSON from the explicitly selected public HTTPS host."""
+    normalized, host, port = _parse_url(url)
+    if urlsplit(normalized).scheme != 'https' or port != 443:
+        raise WebError('索引地址需要使用 HTTPS。')
+
+    def retrieve(request):
+        _, _, body = _download(normalized, request, {'application/json', 'text/plain', 'application/octet-stream'},
+                               allowed_hosts={host})
+        try:
+            return json.loads(body)
+        except (ValueError, RecursionError):
+            raise WebError('该地址没有返回有效的 JSON 索引。') from None
+
+    return _Request(cancel_event).run(retrieve)
 
 
 class WebTools:

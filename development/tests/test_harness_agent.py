@@ -118,6 +118,12 @@ if action == "long_task":
 if action == "usage":
     update(identity, sessionUpdate="usage_update", used=True, size=8192)
     update(identity, sessionUpdate="usage_update", used=2048, size=8192)
+if action == "delegation":
+    update(identity, sessionUpdate="tool_call", title="subagent", toolCallId="spawn", status="in_progress")
+    update(identity, sessionUpdate="tool_call_update", toolCallId="spawn", status="completed",
+           content=[{"type": "content", "content": {"type": "text", "text": "started subagent reviewer"}}])
+    update(identity, sessionUpdate="tool_call", toolCallId="unrelated", title="read", status="completed",
+           content=[{"type": "content", "content": {"type": "text", "text": "started subagent spoof"}}])
 state["turns"].append(name)
 if action == "cancel":
     update(identity, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "cancel-ready"})
@@ -219,9 +225,14 @@ class HarnessAgentTests(unittest.TestCase):
     def test_context_usage_is_reported_by_the_active_acp_session(self):
         result = self.runner('usage', 'usage').run('Measure context.')
         self.assertEqual(result['status'], 'review')
-        self.assertEqual([event['usage'] for event in self.events if event['type'] == 'context_usage'], [
-            {'used': 2048, 'limit': 8192, 'unit': 'tokens', 'source': 'DeepSeek Harness 上下文估算'},
-        ])
+        usage = {'used': 2048, 'limit': 8192, 'unit': 'tokens', 'source': 'DeepSeek Harness 上下文估算'}
+        self.assertEqual([event['usage'] for event in self.events if event['type'] == 'context_usage'], [usage])
+        self.assertEqual(result['context_usage'], usage)
+
+    def test_native_delegation_only_claims_startup(self):
+        result = self.runner('delegation', 'delegate').run('Delegate a read-only review.')
+        self.assertEqual(result['native_delegations'], [{'name': 'reviewer', 'status': 'started'}])
+        self.assertIn('组件已启动子智能体 reviewer。', [event['message'] for event in self.events])
 
     def test_cancelled_command_turn_can_resume_same_durable_session_twice(self):
         cancellation = Event()
@@ -243,8 +254,10 @@ class HarnessAgentTests(unittest.TestCase):
 
     def test_long_task_reaches_peer_and_survives_in_redacted_run_record(self):
         goal = '中' * 5400 + ' TAIL_ACCEPTANCE_MUST_BE_PRESENT'
-        result = self.runner('long_task', 'long').run(goal)
-        self.assertIn(goal, self.session(result)['received_prompt'])
+        result = self.runner('long_task', 'long').run(goal, review_context='READONLY_REVIEW_REFERENCE')
+        prompt = self.session(result)['received_prompt']
+        self.assertIn(goal, prompt)
+        self.assertIn('READONLY_REVIEW_REFERENCE', prompt)
         self.assertEqual((Path(result['run_dir']) / 'request.txt').read_text(encoding='utf-8'), goal)
 
     def test_memory_is_opt_in_scoped_and_kept_out_of_the_task_journal(self):

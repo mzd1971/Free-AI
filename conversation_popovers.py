@@ -296,6 +296,7 @@ def model_options(app):
 def skill_options(app):
     icons = {'general': 'sparkle', 'writing': 'edit', 'translate': 'globe', 'summarize': 'file',
              'code_review': 'code', 'study': 'book', 'plan': 'checklist',
+             'office_word': 'file', 'office_excel': 'grid', 'office_ppt': 'image',
              'calculator': 'terminal', 'json_check': 'code', 'csv_summary': 'grid'}
     prompts, tools = [], []
     for spec in skill_catalog():
@@ -325,6 +326,8 @@ def attachment_options(app):
     add = (
         ActionOption('text', '添加文字资料', '将 TXT、Markdown 等文字资料加入草稿。', 'file',
                      app.attach_text, enabled=idle),
+        ActionOption('office', '添加 Office 文件', '读取 Word、Excel、PowerPoint 文件中的文字或表格。',
+                     'file', app.attach_office, enabled=idle),
         ActionOption('image', '添加图片', '选择 PNG、JPG 等图片，再输入想问的问题。', 'image',
                      app.attach_image, status='可选扩展', enabled=idle),
         ActionOption('csv', '选择 CSV 文件做统计', '在本机查看空白项、数值范围等统计结果。', 'grid',
@@ -350,10 +353,14 @@ def attachment_options(app):
 
 
 def answer_options(app):
+    from deliverables_panel import open_recent
+
     idle = not app.busy
     selection = [ActionOption('context', '对话长度', '选择对话与资料可以使用的上下文长度。', 'book',
                               lambda: app.context_menu(app.more_button), status=app.context.get().split(' · ')[0],
-                              enabled=idle)]
+                              enabled=idle),
+                 ActionOption('deliverables', '交付文件', '查看文件、验证记录和来源对话。', 'file',
+                              lambda: open_recent(app), enabled=idle)]
     if not app.project.enabled.get():
         selection.append(ActionOption('skill', '选择技能', '切换任务用途或本机小工具。', 'sparkle',
                                       lambda: app.skill_menu(app.more_button), enabled=idle))
@@ -361,6 +368,7 @@ def answer_options(app):
               for key, title, description, icon, command in (
         ('copy', '复制回答', '复制最近一次回答到剪贴板。', 'copy', app.copy_answer),
         ('save', '保存回答', '将最近一次回答保存为 Markdown 或文本。', 'save', app.export_answer),
+        ('export-office', '导出为 Office 文件', '把回答另存为 Word、Excel 或 PowerPoint。', 'file', app.export_office),
         ('read', '读给我听', '用系统语音朗读最近一次回答。', 'volume', app.read_aloud),
         ('correct', '纠正这次回答', '为最近一次回答提交本机反馈。', 'edit', app.open_epistemology),
     )] if app.last_answer else []

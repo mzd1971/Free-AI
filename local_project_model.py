@@ -20,6 +20,8 @@ class _LocalToolClient(APIClient):
     def _request(self, endpoint, state, data=None):
         if data is not None and endpoint == '/chat/completions':
             data = dict(data, temperature=.1, parallel_tool_calls=False)
+            if data.get('stream'):
+                data['stream_options'] = {'include_usage': True}
             if self._reasoning_style == 'deepseek':
                 data['reasoning_format'] = 'deepseek'
         return super()._request(endpoint, state, data)
@@ -41,6 +43,7 @@ class LocalProjectModel:
     """Project-model adapter. An explicitly supplied runtime remains caller-owned."""
 
     supports_reasoning_callback = True
+    model_usage_source = 'local'
 
     def __init__(self, runtime=None, model_id='text-default', max_output_tokens=2048):
         if not isinstance(model_id, str) or not model_id.strip():
@@ -50,8 +53,10 @@ class LocalProjectModel:
         self._runtime = runtime
         self.model_id = model_id
         self.max_output_tokens = max_output_tokens
+        self.last_usage = {}
 
     def complete_tools(self, messages, tools, cancel_event=None, context=16384, on_reasoning=None):
+        self.last_usage = {}
         from local_runtime import MissingCapability, RuntimeCancelled
         from compute_guard import ComputeBusy
 
@@ -97,8 +102,11 @@ class LocalProjectModel:
             except (AttributeError, TypeError, ValueError):
                 raise APIError('本地工具调用连接配置无效。') from None
             client.request_timeout = max(client.request_timeout, getattr(runtime, 'request_timeout', 300), 300)
-            return client.complete_tools(messages, tools, cancel_event=cancel_event, context=context,
-                                         on_reasoning=on_reasoning)
+            try:
+                return client.complete_tools(messages, tools, cancel_event=cancel_event, context=context,
+                                             on_reasoning=on_reasoning)
+            finally:
+                self.last_usage = client.last_usage
         except (RuntimeCancelled, APICancelled):
             cancelled = True
             raise APICancelled(cancelled_message) from None

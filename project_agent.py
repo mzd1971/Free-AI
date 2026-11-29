@@ -25,6 +25,7 @@ from ai_identity import IDENTITY_GUIDANCE, identity_context, conversation_identi
 from agent_memory import is_clock_snapshot, is_transient_turn
 from agent_workspace import search_text, read_instructions
 from agent_task_state import TaskJournal, load_task
+from task_usage import RequestUsage
 from unified_tools import UTILITY_NAMES, UnifiedTools, fit_skill_observation
 
 
@@ -713,6 +714,9 @@ class ProjectAgent:
         self._memory_workspace = '' if self._assistant else str(self.workspace)
         self._read_memory_workspace = self._memory_workspace if read_memory_workspace is None else read_memory_workspace
         self.model = model
+        self._context_usage = None
+        source = getattr(model, 'model_usage_source', None)
+        self._request_usage = RequestUsage(source) if source in ('api', 'local') else None
         self.runs_root = Path(runs_root).absolute()
         self.approve_command = approve_command
         self.on_event = on_event
@@ -1197,7 +1201,8 @@ class ProjectAgent:
         for row in rows:
             source = {key: row.get(key, '') for key in ('url', 'title')}
             source.update(kind='search' if operation == 'search' else 'page',
-                          fetched_at=result.get('fetched_at', ''))
+                          fetched_at=result.get('fetched_at', ''),
+                          provider=result.get('provider', '') if operation == 'search' else '直接读取网页')
             self.web_sources = [item for item in self.web_sources
                                 if (item['url'], item['kind']) != (source['url'], source['kind'])]
             self.web_sources.append(source)
@@ -1327,13 +1332,23 @@ class ProjectAgent:
     def _report_context_usage(self, messages):
         used = len(_json(messages).encode('utf-8'))
         limit = self._history_budget()
-        self._event('context_usage', '已估算本轮请求的消息容量。', usage={
+        self._context_usage = {
             'used': used, 'limit': max(0, limit), 'unit': 'bytes', 'source': '内置执行器消息容量估算',
-        })
+        }
+        self._event('context_usage', '已估算本轮请求的消息容量。', usage=self._context_usage)
         return used > limit
 
+    def _complete_model(self, messages, tools, **options):
+        try:
+            return self.model.complete_tools(messages, tools, cancel_event=self.cancel,
+                                             context=self.context, **options)
+        finally:
+            if self._request_usage is not None:
+                self._request_usage.add(getattr(self.model, 'last_usage', {}))
+                self._event('model_usage', '已记录本轮模型调用用量。', usage=self._request_usage.export())
+
     def _starting_messages(self, system, task, history, memory_context, personal_context, personal_ids,
-                           task_context=(), progress_context=''):
+                           task_context=(), progress_context='', review_context=''):
         from remote_api import _background_reference
         base_system = self._redact(system)
         request = self._redact(task)
@@ -1358,6 +1373,10 @@ class ProjectAgent:
             if len(_json([with_references(identity_parts), current]).encode('utf-8')) <= budget:
                 reference_parts = identity_parts
                 break
+        if review_context:
+            review_parts = [*reference_parts, self._redact(review_context)]
+            if len(_json([with_references(review_parts), current]).encode('utf-8')) <= budget:
+                reference_parts = review_parts
         prefix = with_references(reference_parts)
         for caption, context, ids in (('长期记忆资料：', personal_context, personal_ids), ('历史经验资料：', memory_context, [])):
             if context:
@@ -1410,6 +1429,29 @@ class ProjectAgent:
         if not self._turn_starts:
             return self.messages[:self._history_base]
         budget = self._history_budget()
+        oldest = self._turn_starts[0]
+        latest = self._turn_starts[-1]
+        visible = self._fit_context(self.messages[oldest:])
+        if len(_json(visible).encode('utf-8')) <= budget:
+            return visible
+        shortened = []
+        for row in self.messages[oldest:latest]:
+            if row['role'] != 'tool' or len(row['content'].encode('utf-8')) <= 1000:
+                shortened.append(row)
+                continue
+            observation = json.loads(row['content'])
+            detail = {key: observation[key] for key in ('ok', 'exit_code', 'path', 'message', 'project_instructions')
+                      if key in observation}
+            detail['result_note'] = '历史工具输出已缩短。完整结果在任务日志中。'
+            shortened.append(dict(row, content=_json(detail)))
+        if shortened:
+            visible = self._fit_context(shortened + self.messages[latest:])
+            if len(_json(visible).encode('utf-8')) <= budget:
+                marker = ('shortened', oldest)
+                if self._compacted_at != marker:
+                    self._compacted_at = marker
+                    self._event('context', '已缩短较早的工具输出，完整结果仍保存在任务日志中。')
+                return visible
         for start in self._turn_starts:
             compacted = start > self._turn_starts[0]
             for summary_budget in ((1400, 900, 500, 240) if compacted and self.journal else (0,)):
@@ -1506,8 +1548,7 @@ class ProjectAgent:
             options = {'on_reasoning': reasoning_fragment} if getattr(
                 self.model, 'supports_reasoning_callback', False) else {}
             try:
-                message = self.model.complete_tools(visible, self.tools,
-                    cancel_event=self.cancel, context=self.context, **options)
+                message = self._complete_model(visible, self.tools, **options)
                 if isinstance(message, dict) and not received_reasoning:
                     reasoning_fragment(message.get('reasoning_content'))
                 elif (isinstance(message, dict) and isinstance(message.get('reasoning_content'), str)
@@ -1539,7 +1580,7 @@ class ProjectAgent:
                 def regenerate(guidance, memory):
                     review_messages, _ = self._starting_messages(system, question, [], '', memory, [],
                                                                     task_context=(guidance,))
-                    reply = self.model.complete_tools(review_messages, [], cancel_event=self.cancel, context=self.context)
+                    reply = self._complete_model(review_messages, [])
                     return reply.get('content', '') if reply.get('role') == 'assistant' and not reply.get('tool_calls') else ''
 
                 answer = self.answer_review.revise(question, history, message['content'],
@@ -1645,7 +1686,7 @@ class ProjectAgent:
         self._reasoning_emitted, self._reasoning_flushed_at = visible, now
         self._event('reasoning', '模型正在返回思考内容。', text=visible)
 
-    def run(self, task, history=None, resume_from=None, *, recovery_confirmed=False):
+    def run(self, task, history=None, resume_from=None, *, recovery_confirmed=False, review_context=''):
         if type(recovery_confirmed) is not bool or (recovery_confirmed and not resume_from):
             raise ValueError('中断核实确认只能用于继续已有任务。')
         if self.run_dir is not None:
@@ -1762,7 +1803,9 @@ class ProjectAgent:
                     self._event('memory', '未能读取历史经验。')
             self.messages, included_ids = self._starting_messages(
                 system, task, history, memory_context, personal_context, personal_ids,
-                task_context=context_parts, progress_context=progress_context)
+                task_context=context_parts, progress_context=progress_context,
+                review_context=('只读复核的参考资料，请核对文件后再使用：\n' + review_context[:2200]
+                                if isinstance(review_context, str) and review_context else ''))
             self._history_base = len(self.messages)
             self._checkpoint()
             if (self._assistant and personal_match is False and not (history or previous or memory_context)
@@ -1797,6 +1840,10 @@ class ProjectAgent:
             result.update(source='personal_memory_lookup', memory_lookup_status='no_match')
         if self.reasoning:
             result['reasoning'] = self._redact(self.reasoning)
+        if self._context_usage is not None:
+            result['context_usage'] = self._context_usage
+        if self._request_usage is not None and self._request_usage.requests:
+            result['model_usage'] = self._request_usage.export()
         if self.allow_web:
             result.update(allow_web=True, web_sources=self._redact(self.web_sources))
         try:

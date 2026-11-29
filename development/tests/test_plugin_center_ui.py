@@ -45,16 +45,39 @@ def exercise(test):
     panel.url.set('http://127.0.0.1:9123/mcp')
     panel.save.invoke()
     test.assertFalse(active_connectors(app.sessions))
-    with patch('plugin_connectors_panel.probe', return_value={}) as probe:
+    with patch('plugin_connectors_panel.probe_connector', return_value={
+            'count': 2, 'more': False, 'checked_at': '2026-11-30T00:00:00+00:00'}) as probe:
         panel.row_actions[1].invoke()
         scenario.wait_for(lambda: not app.busy)
-        test.assertIn('测试通过', panel.notice.get())
-        test.assertEqual(probe.call_args.kwargs['mcp_servers'][0]['url'], 'http://127.0.0.1:9123/mcp')
+        test.assertIn('发现 2 项工具', panel.notice.get())
+        test.assertEqual(probe.call_args.args[0]['url'], 'http://127.0.0.1:9123/mcp')
+        test.assertEqual(len(panel.checks), 1)
     with patch('plugin_connectors_panel.messagebox.askyesno', return_value=True):
         panel.row_actions[2].invoke()
     test.assertEqual(len(active_connectors(app.sessions)), 1)
     panel.row_actions[2].invoke()
     test.assertFalse(active_connectors(app.sessions))
+    app.open_plugin_action('web')
+    test.assertEqual(center.active_tab, 'network')
+    test.assertIn('已关闭', center.network.current.get())
+    center.network.toggle.invoke()
+    test.assertIn('已开启', center.network.current.get())
+    test.assertTrue(app.sessions.project_settings(first)['allow_web'])
+    center.tabs['indexes'].invoke()
+    indexes = center.indexes
+    indexes.new_url.set('https://example.org/market.json')
+    indexes.add.invoke()
+    test.assertEqual(indexes.selected.get(), 'https://example.org/market.json')
+    with patch('plugin_tools_panel.discover_index', return_value={
+        'title': '示例索引', 'rows': [{'name': 'fixture', 'title': '资料', 'description': '', 'version': '1.0.0',
+                                    'requires': '*', 'link': ''}],
+    }):
+        indexes.reload.invoke()
+        scenario.wait_for(lambda: not app.busy)
+    test.assertIn('示例索引', indexes.notice.get())
+    indexes.query.set('没有的条目')
+    scenario.update()
+    test.assertEqual(len(indexes.area.body.winfo_children()), 1)
     center.tabs['discover'].invoke()
     app.open_plugin_action('harness')
     test.assertEqual(app.current_page, 2)

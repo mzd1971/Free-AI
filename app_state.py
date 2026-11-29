@@ -14,7 +14,8 @@ REASONING_LIMIT = 24_000
 PROJECT_RESULT_FIELDS = ('status', 'answer', 'reasoning', 'memory_notice', 'run_dir', 'changes', 'episode_id', 'memory_updates', 'memory_ids', 'engine',
                          'task_state', 'continuation_available', 'permission_mode',
                          'snapshot_dir', 'snapshot', 'acceptance', 'fixed_check', 'allow_web', 'web_sources',
-                         'capability_mode', 'csv_attachment', 'answer_review')
+                         'capability_mode', 'csv_attachment', 'answer_review', 'goal', 'context_usage',
+                         'model_usage', 'deliverables', 'team_reviews', 'native_delegations')
 PROJECT_RECORD_LIMIT = 512 * 1024
 PROJECT_STATE_FIELDS = ('task', 'status', 'phase', 'parent_run', 'uncertain')
 
@@ -361,9 +362,17 @@ class Sessions:
             if not isinstance(sources, list):
                 raise ValueError('联网来源记录无效。')
             public['web_sources'] = [
-                {key: row[key] for key in ('url', 'title', 'kind', 'fetched_at') if isinstance(row.get(key), str)}
+                {key: row[key] for key in ('url', 'title', 'kind', 'fetched_at', 'provider') if isinstance(row.get(key), str)}
                 for row in sources if isinstance(row, dict)
                 and isinstance(row.get('url'), str) and row.get('kind') in ('search', 'page')
+            ]
+        if 'native_delegations' in public:
+            receipts = public['native_delegations']
+            if not isinstance(receipts, list):
+                raise ValueError('组件委派记录无效。')
+            public['native_delegations'] = [
+                {'name': row['name'][:256], 'status': 'started'} for row in receipts
+                if isinstance(row, dict) and isinstance(row.get('name'), str) and row.get('status') == 'started'
             ]
         state = public.get('task_state')
         if isinstance(state, dict):

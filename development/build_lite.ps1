@@ -18,7 +18,10 @@ $taskRequired += @('acp_transport.py','harness_agent.py','harness_settings.py','
 $taskRequired += @('plugin_center.py','plugin_connectors_panel.py','harness_connectors.py')
 $taskRequired += @('project_experience.py')
 $taskRequired += @('answer_review.py')
+$taskRequired += @('office_documents.py', 'office_runtime.py', 'office_panel.py', 'office_preview.py')
 $taskRequired += @('project_snapshot.py','project_verification.py','project_checks.py')
+$taskRequired += @('project_long_task.py','task_usage.py','project_team.py','project_deliverables.py','deliverables_panel.py')
+$taskRequired += @('mcp_probe.py','plugin_index.py','plugin_tools_panel.py')
 $taskRequired += @('agent_web.py')
 $taskRequired += @('clock_context.py')
 $taskRequired += @('unified_tools.py')
@@ -59,6 +62,8 @@ foreach ($taskFile in Get-ChildItem -LiteralPath $SourceRoot -File -Filter '*.py
 }
 $taskStatic = @('capability_catalog.json','使用说明.md','assets\free-ai.ico','assets\free-ai-ui.png')
 $taskStatic += @('MEMORY.md', 'DIFY_REFERENCE.md', 'AI_IDENTITIES.md')
+$taskStatic += @('third_party\office\office-win-amd64-cp311.tar.xz', 'third_party\office\THIRD_PARTY_NOTICES.txt',
+    'third_party\office\wheel-lock.json', 'third_party\office\README.md')
 $taskStatic += @('fsrs\__init__.py','fsrs\card.py','fsrs\optimizer.py','fsrs\py.typed',
     'fsrs\rating.py','fsrs\review_log.py','fsrs\scheduler.py','fsrs\state.py',
     'third_party\fsrs-LICENSE','third_party\typing_extensions-LICENSE','third_party\memory-retention.md')

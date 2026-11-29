@@ -45,11 +45,16 @@ class PackagingTests(unittest.TestCase):
                      'agent_workspace.py', 'agent_task_state.py', 'agent_review.py',
                      'project_snapshot.py', 'project_verification.py', 'project_checks.py',
                      'agent_memory.py', 'memory_learning.py', 'memory_panel.py',
+                     'office_documents.py', 'office_runtime.py', 'office_panel.py', 'office_preview.py',
+                     'third_party/office/office-win-amd64-cp311.tar.xz',
+                     'third_party/office/THIRD_PARTY_NOTICES.txt',
                      'assets/free-ai.ico', 'assets/free-ai-ui.png',
                      'runtime/python/Lib/venv/__init__.py', 'runtime/python/Lib/ensurepip/__init__.py'):
             self.assertTrue((stage / name).is_file(), name)
         forbidden = {'models', 'portable_data', 'development', 'site-packages', '__pycache__',
                      'capabilities', 'datasets', 'outputs', 'training-tools'}
+        self.assertFalse((stage / 'runtime/office').exists(), 'Office libraries should unpack on first use')
+        self.assertFalse(any(stage.rglob('dsoffice.exe')), 'Office converter must remain an optional download')
         private = re.compile(r'(^|[-_.])(api[-_]?connection|api[-_]?settings|settings|secrets?|credentials?|api[-_]?keys?|tokens?)([-_.]|$)|^\.env($|\.)', re.I)
         for path in stage.rglob('*'):
             self.assertFalse(forbidden.intersection(path.relative_to(stage).parts), str(path))
@@ -81,7 +86,8 @@ with patch('urllib.request.urlopen', side_effect=AssertionError('Unexpected requ
                 if not trainer:
                     self.assertTrue(report['api_startup_offline'])
                     self.assertTrue(report['api_default_unselected'])
-                    self.assertEqual(report['skill_options'], 10)
+                    self.assertGreaterEqual(report['skill_options'], 13)
+                    self.assertTrue(report['office_dependencies_loaded_on_demand'])
 
 
 if __name__ == '__main__':

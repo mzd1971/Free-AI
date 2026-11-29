@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 
 from ai_identity import IDENTITY_GUIDANCE
+from task_usage import provider_usage
 
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -503,6 +504,7 @@ class _StreamedToolCalls:
 
 
 class APIClient:
+    model_usage_source = 'api'
     supports_reasoning_callback = True
     supports_background_context = True
 
@@ -531,6 +533,19 @@ class APIClient:
 
     def __repr__(self):
         return '<APIClient configured; credentials hidden>'
+
+    def _usage_options(self, payload):
+        host = urllib.parse.urlsplit(self.base_url).hostname
+        if host in {'openrouter.ai', 'eu.openrouter.ai', 'us.openrouter.ai'}:
+            payload['usage'] = {'include': True}
+        elif payload['stream'] and host in {'api.openai.com', 'api.deepseek.com'}:
+            payload['stream_options'] = {'include_usage': True}
+
+    def _capture_usage(self, value):
+        if isinstance(value, dict):
+            if urllib.parse.urlsplit(self.base_url).hostname in {'openrouter.ai', 'eu.openrouter.ai', 'us.openrouter.ai'}:
+                value = {**value, 'currency': 'USD'}
+            self.last_usage.update(provider_usage(value))
 
     def _run(self, operation, cancel_event=None, timeout=None):
         budget = timeout or self.request_timeout
@@ -676,12 +691,13 @@ class APIClient:
                  on_reasoning=None, *, background_context=None):
         messages, output_limit = self._messages(message, history, context, background_context=background_context)
         payload = {'model': self.model, 'messages': messages, 'max_tokens': output_limit, 'stream': True}
+        self._usage_options(payload)
         if self.thinking is not None:
             payload['thinking'] = {'type': 'enabled' if self.thinking else 'disabled'}
         self.last_usage, self.last_reasoning = {}, ''
 
         def work(state):
-            parts, usage, finish_reason = [], {}, None
+            parts, finish_reason = [], None
 
             def emit_reasoning(text):
                 state.check()
@@ -698,15 +714,11 @@ class APIClient:
                         on_token(text)
 
             def consume(value, streaming):
-                nonlocal finish_reason, usage
+                nonlocal finish_reason
                 state.check()
+                self._capture_usage(value.get('usage'))
                 if value.get('error'):
                     raise APIError('API 返回生成错误，本次内容可能不完整；本程序没有自动重试。')
-                incoming_usage = value.get('usage')
-                if isinstance(incoming_usage, dict):
-                    # Whitelist numeric counters; no arbitrary provider body.
-                    usage = {key: incoming_usage[key] for key in ('prompt_tokens', 'completion_tokens', 'total_tokens')
-                             if isinstance(incoming_usage.get(key), int) and not isinstance(incoming_usage[key], bool)}
                 choices = value.get('choices')
                 if not isinstance(choices, list) or not choices:
                     return
@@ -742,10 +754,10 @@ class APIClient:
             elif finish_reason in ('content_filter', 'tool_calls', 'function_call'):
                 raise APIError('API 未返回完整文字答案；当前仅支持文字对话。')
             state.check()
-            return {'answer': answer, 'reasoning': reasoning, 'usage': usage}
+            return {'answer': answer, 'reasoning': reasoning}
 
         result = self._run(work, cancel_event=cancel_event)
-        self.last_usage, self.last_reasoning = result['usage'], result['reasoning']
+        self.last_reasoning = result['reasoning']
         return result['answer']
 
     def _prefilled_thinking(self, messages):
@@ -755,6 +767,7 @@ class APIClient:
 
     def complete_tools(self, messages, tools, cancel_event=None, context=16384, on_reasoning=None):
         """Return one assistant message for the caller's tool conversation."""
+        self.last_usage = {}
         _RequestState(cancel_event).check()
         if isinstance(context, bool) or not isinstance(context, int) or not 512 <= context <= 262144:
             raise APIError('请选择有效的 API 工具对话容量。')
@@ -763,6 +776,7 @@ class APIClient:
         output_limit = min(self.max_output_tokens, context // 2)
         payload = {'model': self.model, 'messages': history, 'max_tokens': output_limit,
                    'stream': on_reasoning is not None}
+        self._usage_options(payload)
         if definitions:
             payload['tools'] = definitions
         if self.thinking is not None:
@@ -784,6 +798,7 @@ class APIClient:
                     choice = self._stream_tool_choice(response, state, parser, error)
                 else:
                     value = self._json(response, state)
+                    self._capture_usage(value.get('usage'))
                     choices = value.get('choices')
                     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
                         raise APIError(error)
@@ -835,12 +850,12 @@ class APIClient:
 
         return self._run(work, cancel_event=cancel_event)
 
-    @staticmethod
-    def _stream_tool_choice(response, state, parser, error):
+    def _stream_tool_choice(self, response, state, parser, error):
         calls = _StreamedToolCalls()
         parts, finish = [], None
         has_content = False
         for event in _stream_events(response, state.check):
+            self._capture_usage(event.get('usage'))
             if event.get('error'):
                 raise APIError('API 返回生成错误，本次内容可能不完整；本程序没有自动重试。')
             choices = event.get('choices')
