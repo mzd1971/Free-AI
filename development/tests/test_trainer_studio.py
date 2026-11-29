@@ -107,6 +107,7 @@ class TrainerStudioTests(unittest.TestCase):
         self.assertTrue(app.agent_target.get())
         for button in (*app.nav, *app.studio_steps, app.model_button):
             self.assert_button_fits(button)
+        self.assertEqual(app.model_button.cget('icon'), 'download')
         app.studio_steps[2].invoke()
         self.root.update()
         self.assertEqual(app.studio_step_index, 2)
@@ -116,6 +117,7 @@ class TrainerStudioTests(unittest.TestCase):
         canvas.yview_moveto(max(0, offset - 8) / app.train_scroll.body.winfo_height())
         self.root.update()
         self.assert_button_fits(app.start_button)
+        self.assertEqual(app.start_button.cget('icon'), 'play')
         self.assertGreaterEqual(app.start_button.winfo_rooty(), canvas.winfo_rooty())
         self.assertLessEqual(app.start_button.winfo_rooty() + app.start_button.winfo_height(),
                              canvas.winfo_rooty() + canvas.winfo_height())
@@ -155,6 +157,12 @@ class TrainerStudioTests(unittest.TestCase):
         interrupted.mkdir()
         app = self.open_studio()
         self.assertEqual(app.page_index, 0)
+        self.assertEqual(app.studio_checks['model'].cget('text'), '待下载')
+        self.assertEqual(app.studio_checks['data'].cget('text'), '待检查')
+        app.checked_dataset = app.dataset.get()
+        app.refresh_studio()
+        self.assertEqual(app.studio_checks['data'].cget('text'), '已检查')
+        self.assertEqual(app.studio_checks['data'].cget('fg'), app.colors['success'])
         app.online_data_button.invoke()
         self.root.update()
         self.assertTrue(app.dataset_panel.winfo_ismapped())

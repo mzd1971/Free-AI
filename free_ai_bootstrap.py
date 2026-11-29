@@ -1,4 +1,4 @@
-"""Windowed launcher for the independent client and training applications."""
+"""Windowed launcher for Free AI and the compatible standalone trainer entry."""
 import gc
 import json
 import os
@@ -38,7 +38,7 @@ def self_test(trainer=False):
                 app = Application(window)
                 settle()
                 startup_connection.assert_not_called()
-            assert len(app.pages) == 3
+            assert len(app.pages) == (3 if trainer else 4)
             assert paths.ARTIFACTS == Path(scratch)
             assert paths.MODELS_ROOT == Path(scratch) / 'models'
             assert app.manager.root == paths.MODELS_ROOT
@@ -47,7 +47,7 @@ def self_test(trainer=False):
             assert not app.manager.ready('text-default')
             report = {'passed': True, 'mode': 'trainer' if trainer else 'client',
                       'title': window.title(), 'python': sys.executable, 'app': str(ROOT),
-                      'pages': 3, 'daily_database_modified': False, 'no_training_dependency_imported': True}
+                      'pages': len(app.pages), 'daily_database_modified': False, 'no_training_dependency_imported': True}
             report['model_storage_isolated'] = True
             if trainer:
                 assert not hasattr(app, 'transcript')
@@ -71,6 +71,7 @@ def self_test(trainer=False):
                               choosing_model_does_not_start_training_or_download=True)
             else:
                 assert not hasattr(app, 'learning_tab_view')
+                assert app.trainer is None
                 assert app.selected_model is None
                 assert app.backend == 'local'
                 assert not app.api_settings.public()['key_available']
@@ -113,7 +114,7 @@ def self_test(trainer=False):
                 answer = app.sessions.messages(first)[-1]['content']
                 assert '已经生成的文字' in answer and '已停止' in answer
                 report.update(fresh_install_without_models=True, conversation_roundtrip=True,
-                              cancelled_answer_persisted=True, three_client_pages_only=True,
+                              cancelled_answer_persisted=True, four_integrated_pages=True,
                               starts_without_selected_model=True, explicit_model_choice_required=True)
                 app.disable_model()
                 app.new_conversation()
@@ -137,12 +138,35 @@ def self_test(trainer=False):
                     app.show_capabilities(section)
                     window.update()
                 report.update(model_options=len(models), skill_options=10, local_skill_without_model=True)
-            for index in range(3):
+                app.input.insert('1.0', '训练页切换保留的草稿')
+                app.open_training()
+                embedded = app.trainer
+                assert embedded.root is window and app.current_page == 3
+                assert embedded.manager is app.manager
+                assert not embedded.busy and not app.busy
+                assert not {'torch', 'transformers', 'peft'} & set(sys.modules)
+                embedded.epochs.set('3')
+                app.return_to_chat()
+                app.open_training()
+                assert app.trainer is embedded and embedded.epochs.get() == '3'
+                assert app.input.get('1.0', 'end-1c') == '训练页切换保留的草稿'
+                embedded.check_data()
+                settle()
+                assert not embedded.busy and not app.busy
+                assert '64' in embedded.data_notice.get(), embedded.data_notice.get()
+                report.update(embedded_training_same_window=True, training_draft_roundtrip=True,
+                              training_opens_without_model_dependencies=True,
+                              embedded_starter_data_inspected=True)
+            for index in range(len(app.pages)):
                 app.select_page(index)
                 window.update()
             filename = 'trainer-self-test.json' if trainer else 'launcher-self-test.json'
             (ROOT / filename).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
         finally:
+            if app and hasattr(app, 'memory_automation'):
+                app.memory_automation.dispose()
+            if app and not trainer and app.trainer is not None:
+                app.trainer.dispose()
             if app and hasattr(app, 'poll_id'):
                 window.after_cancel(app.poll_id)
             window.destroy()

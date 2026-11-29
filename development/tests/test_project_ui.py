@@ -87,7 +87,7 @@ class NativeProjectScenario(unittest.TestCase):
             app.input.delete('1.0', 'end')
             app.input.insert('1.0', value)
 
-        with patch.object(tk, 'Toplevel', side_effect=AssertionError('project mode opened another window')):
+        with patch('ui_popover.Popover.open', side_effect=AssertionError('project mode opened another window')):
             app = ClientApp(root)
             app.selected_model = 'text-default'
             app.backend = 'local'
@@ -127,19 +127,19 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertEqual(app.project.folder_button.cget('icon'), 'folder')
             self.assertTrue(app.project.permissions_button.winfo_manager())
             self.assertFalse(app.project.location.winfo_manager())
-            permissions = app.project.permissions_menu
+            controls = app.project.controls
             self.assertEqual(app.project.permissions_button.cget('text'), '逐条确认命令')
             self.assertEqual(app.project.permissions_button.cget('icon'), 'chevron_down')
             with patch.object(app, 'open_project_in_editor') as editor, patch.object(app, 'open_project_terminal') as terminal:
-                permissions.invoke('在编辑器中打开项目')
-                permissions.invoke('在终端中打开项目')
+                controls.actions['editor'].invoke()
+                controls.actions['terminal'].invoke()
                 editor.assert_called_once_with(str(workspace))
                 terminal.assert_called_once_with(str(workspace))
-            for option, key in [('允许文件工具修改', 'allow_write'), ('参考经验', 'use_memory')]:
+            for option, key in [('write', 'allow_write'), ('memory', 'use_memory')]:
                 initial = app.sessions.project_settings(identity)[key]
-                permissions.invoke(option)
+                controls.switches[option].invoke()
                 self.assertEqual(app.sessions.project_settings(identity)[key], not initial)
-                permissions.invoke(option)
+                controls.switches[option].invoke()
                 self.assertEqual(app.sessions.project_settings(identity)[key], initial)
 
             model = FixtureModel([
@@ -195,11 +195,16 @@ class NativeProjectScenario(unittest.TestCase):
                 settle(app)
             self.assertEqual(len(followup.requests), 1)
             original_workspace_note = f'该项目回复对应的工作区：{workspace}\n\n'
-            self.assertEqual(followup.requests[0][1:], initial_history + [
+            request = followup.requests[0]
+            self.assertEqual(request[1:-1], initial_history + [
                 {'role': 'user', 'content': first_task},
                 {'role': 'assistant', 'content': original_workspace_note + '检查完成'},
-                {'role': 'user', 'content': second_task},
             ])
+            self.assertEqual(request[-1], {'role': 'user', 'content': second_task})
+            self.assertEqual(request[0]['role'], 'system')
+            references = json.loads(request[0]['content'].rsplit('\n参考资料（JSON 字符串）：\n', 1)[1])
+            self.assertIn('"名称": "Free AI"', references)
+            self.assertIn(app.ai_profile['created'], references)
             self.assertEqual([row['assistant_index'] for row in app.sessions.project_runs(identity)], [3, 5])
 
             with patch('local_project_model.LocalProjectModel', side_effect=AssertionError('load executed a task')):
@@ -452,7 +457,7 @@ class NativeProjectScenario(unittest.TestCase):
             app.load_conversation(legacy_id)
             self.assertEqual(app.project.permission_mode.get(), 'readonly')
             self.assertEqual(app.project.permissions_button.cget('text'), '只看项目')
-            self.assertEqual(permissions.entrycget('允许文件工具修改', 'state'), 'disabled')
+            self.assertEqual(controls.switches['write'].cget('state'), 'disabled')
             self.assertIn('文件修改和命令执行关闭', app.chat_hint.get())
             app.project.chat_button.invoke()
             self.assertTrue(app.project.permissions_button.winfo_manager())
@@ -482,7 +487,7 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertFalse({'write_file', 'replace_text', 'run_command'} & readonly_model.tool_names[0])
             self.assertEqual(app.project.cards[-1].result['permission_mode'], 'readonly')
 
-            permissions.invoke('自动执行命令')
+            controls.mode_buttons['automatic'].invoke()
             self.assertEqual(app.project.permission_mode.get(), 'automatic')
             self.assertEqual(app.project.permissions_button.cget('text'), '自动执行命令')
             self.assertIn('可访问项目目录之外的文件和网络', app.chat_hint.get())

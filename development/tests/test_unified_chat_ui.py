@@ -32,6 +32,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
         from project_checks import load_project_check
         from project_chat import assistant_workspace
         from project_snapshot import start_snapshot
+        from shared_experience import experience_session_id
 
         root = tk.Tk()
         root.withdraw()
@@ -42,9 +43,9 @@ class NativeUnifiedChatScenario(unittest.TestCase):
         self.addCleanup(lambda: root.after_cancel(app.poll_id))
         app.backend, app.selected_model = 'local', 'text-default'
         project = app.project
-        menu = project.permissions_menu
-        web_option = '允许联网查资料'
-        tool_option = '自动使用工具'
+        controls = project.controls
+        web_switch = controls.switches['web']
+        tool_switch = controls.switches['assistant']
         utilities = {'calculate', 'check_json', 'current_time', 'update_plan', 'remember_memory'}
 
         def draft(task):
@@ -71,15 +72,15 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             return project.cards[-1] if project.cards else None
 
         self.assertTrue(project.permissions_button.winfo_manager())
-        with patch.object(menu, 'tk_popup') as popup:
+        with patch.object(controls, 'open') as open_controls:
             project.permissions_button.invoke()
-            popup.assert_called_once()
+            open_controls.assert_called_once_with(project.permissions_button)
         self.assertEqual(project.chat_button.cget('text'), '智能助手')
         self.assertTrue(project.assistant_enabled.get())
         self.assertFalse(project.allow_web.get())
-        for option in ('自动执行命令', '允许文件工具修改', '在编辑器中打开项目',
-                       '在终端中打开项目', '固定项目检查…'):
-            self.assertEqual(menu.entrycget(option, 'state'), 'disabled')
+        for control in (controls.mode_buttons['automatic'], controls.switches['write'],
+                        controls.actions['editor'], controls.actions['terminal'], controls.actions['check']):
+            self.assertEqual(control.cget('state'), 'disabled')
         with self.assertRaises(ValueError):
             assistant_workspace('../workspace', create=True)
         legacy_identity = app.sessions.create()
@@ -99,7 +100,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
         self.assertFalse(app.busy)
         self.assertIsNone(app.session_id)
         self.assertEqual(app.input.get('1.0', 'end-1c'), '先保留这条聊天草稿')
-        menu.invoke(tool_option)
+        tool_switch.invoke()
         with patch.object(app.manager, 'ready', return_value=True), patch(
                 'qwen_chat.chat', return_value={'answer': '普通回答'}) as chat:
             send('使用关闭工具后的聊天')
@@ -130,11 +131,15 @@ class NativeUnifiedChatScenario(unittest.TestCase):
                 patch('project_snapshot.start_snapshot', wraps=start_snapshot) as snapshot, \
                 patch('project_chat.load_project_check', wraps=load_project_check) as fixed:
             model.return_value = offline
-            send('计算 (6 + 4) * 3，检查 JSON，并记住我的偏好。' + preference)
+            send('请记下这次交流。计算 (6 + 4) * 3，检查 JSON，并记住我的偏好。' + preference)
             card = settle()
             identity = app.session_id
             self.assertEqual(card.result['capability_mode'], 'assistant')
             self.assertEqual(card.result['status'], 'completed', card.result['answer'])
+            self.assertEqual(app.last_answer, '结果为 30，JSON 有效。')
+            self.assertIn('[长期记忆] AI 已记下：回复语言', card.result['memory_notice'])
+            self.assertEqual(app.sessions.messages(identity)[1]['content'], app.last_answer)
+            self.assertIn('回答\n结果为 30，JSON 有效。', app.transcript.get('1.0', 'end'))
             self.assertEqual(offline.tool_names[0], utilities)
             self.assertEqual(offline.context, 16384)
             self.assertEqual(card.status.get(), '已回复')
@@ -144,7 +149,22 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             self.assertEqual(list(Path(card.workspace).iterdir()), [])
             self.assertTrue(Path(card.result['run_dir']).is_relative_to(ARTIFACTS / 'project_runs'))
             self.assertNotIn('assistant_workspaces', str(offline.requests))
-            self.assertEqual([row['content'] for row in app.personal_memory.list()], [preference])
+            memories = app.personal_memory.list(agent_id=app.ai_id)
+            self.assertEqual([(row['kind'], row['content'], row['agent_id'])
+                              for row in memories if row['kind'] != 'experience'],
+                             [('preference', preference, app.ai_id)])
+            experiences = [row for row in memories if row['kind'] == 'experience']
+            self.assertEqual([experience_session_id(row) for row in experiences], [identity])
+            for row in experiences:
+                self.assertEqual((row['source'], row['origin'], row['scope'], row['agent_id'], row['verified']),
+                                 ('agent', 'shared_experience', 'agent', app.ai_id, False))
+            assistant_experience = next(row for row in experiences if experience_session_id(row) == identity)
+            self.assertIn(preference, assistant_experience['content'])
+            self.assertIn(app.last_answer, assistant_experience['content'])
+            self.assertIn('[共同经历] 已记下', card.result['memory_notice'])
+            transcript = app.transcript.get('1.0', 'end-1c')
+            self.assertEqual(transcript.count('回答\n' + app.last_answer), 1)
+            self.assertNotIn('[共同经历] 已记下', transcript)
             results = [json.loads(row['content']) for row in offline.requests[-1] if row['role'] == 'tool']
             self.assertEqual(results[0]['evidence']['value'], 30)
             self.assertTrue(results[1]['tool_execution_verified'])
@@ -159,7 +179,11 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             self.assertFalse(project.workspace.get())
             web.assert_not_called()
 
-            menu.invoke(web_option)
+            app.load_conversation(identity)
+            self.assertNotIn('[长期记忆] AI 已记下：回复语言', app.transcript.get('1.0', 'end-1c'))
+            self.assertIn('[长期记忆] AI 已记下：回复语言', app.project.cards[-1].result['memory_notice'])
+
+            web_switch.invoke()
             self.assertTrue(project.allow_web.get())
             self.assertIn('允许联网查资料', app.chat_hint.get())
             web.return_value.search.return_value = {'query': '参考', 'results': [
@@ -171,6 +195,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             self.assertTrue(online_card.result['allow_web'])
             self.assertEqual(online_card.result['web_sources'][0]['url'], 'https://example.org/guide')
             self.assertIn(preference, str(model.return_value.requests[0]))
+            self.assertNotIn('[长期记忆] AI 已记下', str(model.return_value.requests[0]))
 
             csv_path = ARTIFACTS / 'counts.csv'
             csv_path.write_text('count\n2\n4\n', encoding='utf-8')
@@ -184,7 +209,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
                 with self.subTest(skill=skill, use_tools=use_tools, picture=picture):
                     app.select_skill(skill)
                     if project.assistant_enabled.get() != use_tools:
-                        menu.invoke(tool_option)
+                        tool_switch.invoke()
                     app.image_path = picture
                     app.send_chat()
                     self.assertFalse(app.busy)
@@ -219,7 +244,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             send('分析附件中的数值')
             try:
                 wait_for(entered.is_set)
-                self.assertEqual(menu.entrycget(web_option, 'state'), 'disabled')
+                self.assertEqual(web_switch.cget('state'), 'disabled')
                 app.stop_generation()
             finally:
                 released.set()
@@ -232,7 +257,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             snapshot.assert_not_called()
             fixed.assert_not_called()
 
-            menu.invoke(tool_option)
+            tool_switch.invoke()
             app.new_conversation()
             self.assertTrue(project.assistant_enabled.get())
             self.assertFalse(project.allow_web.get())
@@ -249,11 +274,11 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             self.assertFalse(app.busy)
             self.assertIn('重新选择', app.status.get())
 
-            menu.invoke(web_option)
+            web_switch.invoke()
             with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
                 project.folder_button.invoke()
             self.assertTrue(project.enabled.get())
-            self.assertEqual(menu.entrycget('允许文件工具修改', 'state'), 'normal')
+            self.assertEqual(controls.switches['write'].cget('state'), 'normal')
             app.skill_file = str(csv_path)
             model.return_value = AssistantFixtureModel([('summarize_csv', {})], final='已统计两行。')
             restored.resume_button.invoke()

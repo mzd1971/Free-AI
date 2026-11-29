@@ -241,6 +241,7 @@ class HarnessAgentTests(unittest.TestCase):
         store = AgentMemoryStore(self.root / 'memory')
         project_memory = store.remember('Naming rule', 'USE_CURRENT_WORKSPACE', kind='preference',
                                         scope='project', workspace=self.workspace)
+        store.set_pinned(project_memory['id'], True)
         store.remember('Another workspace', 'OTHER_WORKSPACE', kind='preference', scope='project',
                        workspace=self.root / 'unrelated')
         store.remember('Another assistant', 'OTHER_ASSISTANT', kind='preference', agent_id='unrelated')
@@ -269,11 +270,13 @@ class HarnessAgentTests(unittest.TestCase):
     def test_resumed_prompt_uses_fresh_memory_and_keeps_the_original_goal(self):
         store = AgentMemoryStore(self.root / 'memory')
         old = store.remember('Previous rule', 'PREVIOUS_RULE', kind='preference', agent_id='custom')
+        store.set_pinned(old['id'], True)
         options = {'personal_memory': store, 'read_memory': True, 'memory_agent_id': 'custom'}
         first = self.runner('long_task', 'first', **options).run('Original goal.')
         self.assertEqual(first['memory_ids'], [old['id']])
         store.delete(old['id'])
         current = store.remember('Current rule', 'CURRENT_RULE', kind='preference', agent_id='custom')
+        store.set_pinned(current['id'], True)
         resumed = self.runner('long_task', 'resumed', **options).run('Resume the work.', resume_from=first['run_dir'])
         prompt = self.session(resumed)['received_prompt']
         self.assertEqual(resumed['status'], 'review')

@@ -8,9 +8,20 @@ from remote_api import APICancelled, APIClient, APIError
 
 
 class _LocalToolClient(APIClient):
+    def __init__(self, url, model, token, *, max_output_tokens, reasoning_style):
+        super().__init__(url, model, token, max_output_tokens=max_output_tokens)
+        self._reasoning_style = reasoning_style
+
+    def _prefilled_thinking(self, messages):
+        # The DeepSeek R1 template puts <think> in the generation prompt,
+        # except when resuming after tool output.
+        return self._reasoning_style == 'deepseek' and messages[-1]['role'] != 'tool'
+
     def _request(self, endpoint, state, data=None):
         if data is not None and endpoint == '/chat/completions':
             data = dict(data, temperature=.1, parallel_tool_calls=False)
+            if self._reasoning_style == 'deepseek':
+                data['reasoning_format'] = 'deepseek'
         return super()._request(endpoint, state, data)
 
 
@@ -78,8 +89,11 @@ class LocalProjectModel:
             except Exception:
                 raise APIError('无法启动本地模型。请检查能力中心、可用内存和本地运行记录。') from None
             try:
+                model_spec = getattr(runtime, '_model_spec', None)
+                reasoning_style = model_spec(self.model_id).get('reasoning_style') if model_spec else None
                 client = _LocalToolClient(_loopback_api_url(url), runtime._alias(self.model_id),
-                                          runtime._token, max_output_tokens=self.max_output_tokens)
+                                          runtime._token, max_output_tokens=self.max_output_tokens,
+                                          reasoning_style=reasoning_style)
             except (AttributeError, TypeError, ValueError):
                 raise APIError('本地工具调用连接配置无效。') from None
             client.request_timeout = max(client.request_timeout, getattr(runtime, 'request_timeout', 300), 300)

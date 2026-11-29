@@ -134,7 +134,12 @@ class TaskCompletionRegressions(unittest.TestCase):
         self.assertEqual(last["task_state"]["edits"], first_state["edits"])
         for observation in first_state["observations"]:
             self.assertIn(observation, last["task_state"]["observations"])
-        self.assertIn(source.name, last_agent.model.calls[0][-1]["content"])
+        request = last_agent.model.calls[0]
+        self.assertEqual(request[-1], {"role": "user", "content": "Continue."})
+        self.assertEqual(request[0]["role"], "system")
+        background = json.loads(request[0]["content"].rsplit("\n参考资料（JSON 字符串）：\n", 1)[1])
+        self.assertIn("Make the addition test pass.", background)
+        self.assertIn(source.name, background)
         self.assertEqual(last["changes"], [])
         self.assertEqual(artifacts(first["run_dir"]), first_files)
         self.assertEqual(artifacts(middle["run_dir"]), middle_files)

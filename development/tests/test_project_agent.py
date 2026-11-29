@@ -104,9 +104,12 @@ class ProjectAgentTests(unittest.TestCase):
         self.assertNotIn(entry['id'], other['memory_ids'])
         result = self.start('已读取记忆。', personal_memory=AgentMemoryStore(database),
                             agent_id='author', write_memory=False)
-        prompt = self.model.calls[0][-1]['content']
-        self.assertIn('长期记忆资料', prompt)
-        self.assertIn(item['content'], prompt)
+        request = self.model.calls[0]
+        self.assertEqual(request[-1], {'role': 'user', 'content': '完成并核验项目任务。'})
+        self.assertEqual(request[0]['role'], 'system')
+        background = json.loads(request[0]['content'].rsplit('\n参考资料（JSON 字符串）：\n', 1)[1])
+        self.assertIn('长期记忆资料', background)
+        self.assertIn(item['content'], background)
         self.assertTrue(any(event.get('memory_ids') == [entry['id']] for event in self.events))
         self.assertEqual(result['memory_ids'], [entry['id']])
         persisted = json.loads((Path(result['run_dir']) / 'result.json').read_text(encoding='utf-8'))
@@ -127,17 +130,20 @@ class ProjectAgentTests(unittest.TestCase):
         from agent_memory import AgentMemoryStore
 
         store = AgentMemoryStore(self.root / 'memory')
-        for index in range(4):
-            store.save_user(f'输出格式 {index}', '用于检测上下文预算的条目。' * 45, kind='preference')
         self.start('普通作答。', personal_memory=store, write_memory=False)
-        first = self.model.calls[0]
-        prefix = first[-1]['content'].split('\n长期记忆资料：')[0]
-        budget = len(project_agent._json([first[0], dict(first[-1], content=prefix)]).encode()) + 256
+        budget = len(project_agent._json(self.model.calls[0]).encode('utf-8')) + 256
+        for index in range(4):
+            store.save_user(f'项目任务输出格式 {index}', '用于检测上下文预算的条目。' * 45, kind='preference')
+        full = self.start('普通作答。', personal_memory=store, write_memory=False)
+        self.assertTrue(full['memory_ids'])
+        self.assertGreater(len(project_agent._json(self.model.calls[0]).encode('utf-8')), budget)
         self.events.clear()
         with patch.object(ProjectAgent, '_history_budget', return_value=budget):
             result = self.start('普通作答。', personal_memory=store, write_memory=False)
         self.assertEqual(result['status'], 'completed')
-        self.assertNotIn('长期记忆资料：', self.model.calls[0][-1]['content'])
+        request = self.model.calls[0]
+        self.assertEqual(request[-1], {'role': 'user', 'content': '完成并核验项目任务。'})
+        self.assertNotIn('长期记忆资料：', request[0]['content'])
         self.assertNotIn('memory_ids', result)
         self.assertFalse(any(event.get('memory_ids') for event in self.events))
 

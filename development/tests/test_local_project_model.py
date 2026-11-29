@@ -1,6 +1,7 @@
 """Test the local project-model adapter without installed model assets."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 import threading
@@ -18,6 +19,7 @@ TOOLS = [{'type': 'function', 'function': {'name': 'read_file', 'parameters': {
     'type': 'object', 'properties': {'path': {'type': 'string'}}}}}]
 CALL = {'id': 'call_fixture', 'type': 'function', 'function': {
     'name': 'read_file', 'arguments': '{"path":"fixture.txt"}'}}
+DEEPSEEK_ID = 'text-deepseek-r1-1-5b'
 
 
 def stream(*deltas):
@@ -90,6 +92,18 @@ class LocalProjectModelTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=1)
 
+    def _deepseek_runtime(self):
+        catalog_file = Path(__file__).resolve().parents[2] / 'capability_catalog.json'
+        packages = json.loads(catalog_file.read_text(encoding='utf-8'))['packages']
+        spec = next(package for package in packages if package['id'] == DEEPSEEK_ID)
+        runtime = LocalRuntime(manager=SimpleNamespace(catalog={DEEPSEEK_ID: spec}))
+        runtime._base_url = self.runtime.url
+        server = patch.object(runtime, 'ensure_server', return_value=self.runtime.url)
+        server.start()
+        self.addCleanup(server.stop)
+        self.addCleanup(runtime.shutdown)
+        return runtime
+
     def test_constructor_does_not_resolve_or_start_runtime(self):
         with patch('qwen_chat.runtime') as resolve:
             model = LocalProjectModel()
@@ -135,6 +149,58 @@ class LocalProjectModelTests(unittest.TestCase):
         self.assertEqual(assistant, {'role': 'assistant', 'content': None, 'tool_calls': [CALL],
                                      'reasoning_content': 'Inspect.'})
 
+    def test_deepseek_tool_adapter_separates_prefilled_reasoning(self):
+        model = LocalProjectModel(self._deepseek_runtime(), model_id=DEEPSEEK_ID)
+        self.replies.put(stream(
+            ({'content': 'Fixture thought</th'}, None),
+            ({'content': 'ink>Fixture answer.'}, 'stop'),
+        ))
+        thoughts = []
+        assistant = model.complete_tools([USER], TOOLS, on_reasoning=thoughts.append)
+        self.assertEqual(assistant['content'], 'Fixture answer.')
+        self.assertEqual(''.join(thoughts), 'Fixture thought')
+        self.assertEqual(assistant['reasoning_content'], 'Fixture thought')
+        self.assertEqual(self.requests.get_nowait()[2]['reasoning_format'], 'deepseek')
+
+    def test_deepseek_tool_result_without_prefill_can_finish_with_plain_text(self):
+        model = LocalProjectModel(self._deepseek_runtime(), model_id=DEEPSEEK_ID)
+        self.replies.put(stream(
+            ({'content': 'Fixture thought</think>\n'}, None),
+            ({'tool_calls': [dict(CALL, index=0)]}, 'tool_calls'),
+        ))
+        thoughts = []
+        assistant = model.complete_tools([USER], TOOLS, on_reasoning=thoughts.append)
+        self.assertEqual(assistant, {'role': 'assistant', 'content': None, 'tool_calls': [CALL],
+                                     'reasoning_content': 'Fixture thought'})
+        history = [USER, assistant, {'role': 'tool', 'tool_call_id': CALL['id'], 'content': 'Fixture data.'}]
+        self.replies.put(stream(({'content': 'Fixture answer.'}, 'stop')))
+        finished = model.complete_tools(history, TOOLS, on_reasoning=thoughts.append)
+        self.assertEqual(finished, {'role': 'assistant', 'content': 'Fixture answer.', 'tool_calls': []})
+        self.assertEqual(''.join(thoughts), 'Fixture thought')
+
+    def test_deepseek_tool_adapter_rejects_reasoning_only_at_length(self):
+        model = LocalProjectModel(self._deepseek_runtime(), model_id=DEEPSEEK_ID)
+        for reply in (stream(({'content': 'Fixture thought'}, 'length')),
+                      ({'role': 'assistant', 'content': 'Fixture thought'}, 'length')):
+            with self.subTest(streamed=isinstance(reply, bytes)):
+                self.replies.put(reply)
+                thoughts = []
+                with self.assertRaisesRegex(APIError, '未形成最终答案'):
+                    model.complete_tools([USER], TOOLS, on_reasoning=thoughts.append)
+                self.assertEqual(''.join(thoughts), 'Fixture thought')
+
+    def test_deepseek_chat_keeps_truncated_prefilled_response_in_thinking(self):
+        self.replies.put(stream(({'content': 'Unfinished fixture thought'}, 'length')))
+        runtime = self._deepseek_runtime()
+        tokens, thoughts = [], []
+        with patch.object(runtime, '_messages', return_value=([USER], 256, 10)):
+            with self.assertRaisesRegex(RuntimeError, '未形成最终答案'):
+                runtime.generate('A fixture question.', model_id=DEEPSEEK_ID,
+                                 on_token=tokens.append, on_reasoning=thoughts.append)
+        self.assertEqual(tokens, [])
+        self.assertEqual(''.join(thoughts), 'Unfinished fixture thought')
+        self.assertEqual(runtime.last_reasoning, 'Unfinished fixture thought')
+
     def test_ordinary_local_chat_separates_thoughts_and_keeps_the_default_setting(self):
         self.replies.put(stream(
             ({'content': '<th'}, None),
@@ -155,6 +221,20 @@ class LocalProjectModelTests(unittest.TestCase):
         self.assertEqual(tokens, ['The answer.'])
         self.assertEqual(thoughts, ['A fixture thought'])
         self.assertEqual(runtime.last_reasoning, 'A fixture thought')
+        self.assertNotIn('response_format', payload)
+
+    def test_local_structured_generation_passes_schema_to_server(self):
+        self.replies.put(stream(({'content': '{"score":80}'}, 'stop')))
+        runtime = LocalRuntime(manager=SimpleNamespace())
+        runtime._base_url = self.runtime.url
+        self.addCleanup(runtime.shutdown)
+        schema = {'type': 'object', 'properties': {'score': {'type': 'integer'}}, 'required': ['score']}
+        with patch.object(runtime, 'ensure_server'), patch.object(
+                runtime, '_messages', return_value=([USER], 256, 10)):
+            answer = runtime.generate('Score the evidence.', response_schema=schema)
+        self.assertEqual(answer, '{"score":80}')
+        self.assertEqual(self.requests.get_nowait()[2]['response_format'],
+                         {'type': 'json_object', 'schema': schema})
 
     def test_cancel_during_http_releases_lock_and_managed_runtime(self):
         self.replies.put(None)

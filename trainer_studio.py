@@ -7,19 +7,69 @@ from hf_dataset_panel import HuggingFaceDatasetPanel
 from paths import ROOT
 import training_extension as extension
 from ui_controls import SwitchRow
-from ui_kit import FlatButton, RoundedFrame, ScrollArea, label, ui_font
+from ui_kit import FlatButton, Icon, RoundedFrame, ScrollArea, display_scale, label, ui_font
 from ui_preferences import TEXT_SIZES
 
 
 PAGE_TITLES = ('训练工作室', '训练记录', '经验库')
+PAGE_ICONS = ('grid', 'copy', 'memory')
 
 
 def build_shell(app):
-    from trainer_app import TRAINER_CONTENT_WIDTH, TRAINER_THEMES
+    from trainer_app import TRAINER_CONTENT_WIDTH
 
     c = app.colors
-    body = app.frame(app.root)
-    body.pack(fill='both', expand=True)
+    scale = display_scale(app.root)
+    app.body = app.frame(app.parent)
+    app.body.pack(fill='both', expand=True)
+    _style_fields(app)
+    if app.embedded:
+        right = app.body
+        header = app.frame(right, c['surface'], padx=round(14 * scale), pady=round(8 * scale))
+        header.pack(fill='x')
+        for index, (title, icon) in enumerate(zip(PAGE_TITLES, PAGE_ICONS)):
+            button = FlatButton(header, title, lambda i=index: app.select_page(i), icon=icon,
+                                variant='ghost', radius=8, height=36, font_size=11)
+            button.pack(side='left', padx=(0, round(6 * scale)))
+            app.nav.append(button)
+        app.frame(right, c['line'], height=1).pack(fill='x')
+    else:
+        right = _build_standalone_navigation(app)
+
+    viewport = app.frame(right)
+    viewport.pack(fill='both', expand=True)
+    app.main = app.frame(viewport)
+    app.main.place(relx=.5, relheight=1, anchor='n')
+    content_width, gutters = round(TRAINER_CONTENT_WIDTH * scale), round(28 * scale)
+    viewport.bind('<Configure>', lambda event: app.main.place_configure(
+        width=max(1, min(content_width, event.width - gutters))))
+    footer = app.frame(app.main)
+    footer.pack(side='bottom', fill='x')
+    app.frame(footer, c['line'], height=1).pack(fill='x')
+    footer_body = app.frame(footer, pady=5)
+    footer_body.pack(fill='x')
+    app.stop_button = FlatButton(footer_body, '停止任务', app.stop_training, icon='stop',
+                                 variant='ghost', height=32, radius=8, font_size=10, state='disabled')
+    app.stop_button.pack(side='right', padx=(8, 4))
+    app.stop_buttons.append(app.stop_button)
+    app.footer_status = app.wrap_label(footer_body, textvariable=app.status, size=10, color=c['muted'])
+    app.footer_status.pack(side='left', fill='x', expand=True, padx=(5, 0))
+    if not app.embedded:
+        app.theme_notice_label = app.wrap_label(app.main, textvariable=app.theme_notice, size=10, color=c['muted'])
+    app.page_holder = app.frame(app.main)
+    app.page_holder.pack(fill='both', expand=True)
+    app.page_holder.pack_propagate(False)
+    app.pages = [ScrollArea(app.page_holder, scrollbar=True) for _ in PAGE_TITLES]
+    app.train_scroll, app.records_scroll, app.knowledge_scroll = app.pages
+    for page in app.pages:
+        page.body.configure(padx=6, pady=18)
+
+
+def _build_standalone_navigation(app):
+    from trainer_app import TRAINER_THEMES
+
+    c = app.colors
+    body = app.body
     app.sidebar = side = app.frame(body, c['side'], width=224)
     side.pack(side='left', fill='y')
     side.pack_propagate(False)
@@ -34,7 +84,7 @@ def build_shell(app):
     app.brand_label.pack(side='left')
 
     label(side, '训练工作台', size=10, bold=True, color=c['muted']).pack(anchor='w', padx=20, pady=(0, 8))
-    for index, (title, icon) in enumerate(zip(PAGE_TITLES, ('grid', 'copy', 'memory'))):
+    for index, (title, icon) in enumerate(zip(PAGE_TITLES, PAGE_ICONS)):
         button = FlatButton(side, title, lambda i=index: app.select_page(i), icon=icon,
                             variant='ghost', radius=8, anchor='w', height=36, font_size=11)
         button.pack(fill='x', padx=12, pady=2)
@@ -60,7 +110,6 @@ def build_shell(app):
     theme_group = app.frame(prefs, c['surface'])
     theme_group.pack(side='left', fill='x', expand=True)
     label(theme_group, '主题', size=10, color=c['muted']).pack(side='left', padx=(0, 6))
-    _style_fields(app)
     app.theme_picker = ttk.Combobox(theme_group, textvariable=app.theme_choice, state='readonly',
                                     values=tuple(TRAINER_THEMES), width=14, font=ui_font(app.root),
                                     style='Studio.TCombobox')
@@ -90,32 +139,7 @@ def build_shell(app):
     header.bind('<Configure>', arrange_header)
     app.arrange_studio_header = arrange_header
     arrange_header()
-
-    viewport = app.frame(right)
-    viewport.pack(fill='both', expand=True)
-    app.main = app.frame(viewport)
-    app.main.place(relx=.5, relheight=1, anchor='n')
-    viewport.bind('<Configure>', lambda event: app.main.place_configure(
-        width=max(1, min(TRAINER_CONTENT_WIDTH, event.width - 28))))
-    footer = app.frame(app.main)
-    footer.pack(side='bottom', fill='x')
-    app.frame(footer, c['line'], height=1).pack(fill='x')
-    footer_body = app.frame(footer, pady=5)
-    footer_body.pack(fill='x')
-    app.stop_button = FlatButton(footer_body, '停止任务', app.stop_training, icon='stop',
-                                 variant='ghost', height=32, radius=8, font_size=10, state='disabled')
-    app.stop_button.pack(side='right', padx=(8, 4))
-    app.stop_buttons.append(app.stop_button)
-    app.wrap_label(footer_body, textvariable=app.status, size=10, color=c['muted']).pack(
-        side='left', fill='x', expand=True, padx=(5, 0))
-    app.theme_notice_label = app.wrap_label(app.main, textvariable=app.theme_notice, size=10, color=c['muted'])
-    app.page_holder = app.frame(app.main)
-    app.page_holder.pack(fill='both', expand=True)
-    app.page_holder.pack_propagate(False)
-    app.pages = [ScrollArea(app.page_holder, scrollbar=True) for _ in PAGE_TITLES]
-    app.train_scroll, app.records_scroll, app.knowledge_scroll = app.pages
-    for page in app.pages:
-        page.body.configure(padx=6, pady=18)
+    return right
 
 
 def resize_sidebar(app):
@@ -157,35 +181,35 @@ def build_training_page(app, page):
     # Measure the height at the assigned width without letting wrapped text resize the columns.
     overview.place(relwidth=1)
     overview.bind('<Configure>', lambda event: app.studio_overview.configure(height=event.height))
-    app.setup_card = model = app.card(form, '训练模型')
+    app.setup_card = model = app.card(form, '训练模型', icon='memory')
     label(model, 'Qwen3-0.6B', size=16, bold=True).pack(anchor='w')
     app.wrap_label(model, textvariable=app.preparation_notice, size=11, color=c['muted']).pack(
         fill='x', pady=(3, 10))
     row = app.button_row(model)
     row.pack(fill='x')
-    app.tools_button = app.button(row, '准备训练工具', app.prepare_tools, width=155)
-    app.model_button = app.button(row, '下载模型', app.prepare_model, width=150)
-    app.use_model_button = app.button(row, '选用模型', app.use_training_model, variant='accent', width=150)
+    app.tools_button = app.button(row, '准备训练工具', app.prepare_tools, icon='settings', width=155)
+    app.model_button = app.button(row, '下载模型', app.prepare_model, icon='download', width=150)
+    app.use_model_button = app.button(row, '选用模型', app.use_training_model, icon='check', variant='accent', width=150)
     app.wrap_label(model, f'模型目录  {app.manager.root}', size=10, color=c['muted']).pack(fill='x', pady=(5, 0))
 
-    app.data_card = data = app.card(form, '练习数据')
+    app.data_card = data = app.card(form, '练习数据', icon='folder')
     label(data, '数据文件夹', size=10, color=c['muted']).pack(anchor='w', pady=(0, 4))
     app.dataset_field = ttk.Entry(data, textvariable=app.dataset, font=ui_font(data), style='Studio.TEntry')
     app.dataset_field.pack(fill='x', pady=(0, 8))
     row = app.button_row(data)
     row.pack(fill='x')
-    app.button(row, '选择文件夹', app.choose_data)
-    app.button(row, '检查数据', app.check_data, variant='accent')
-    app.online_data_button = app.button(row, '查找在线数据', app.toggle_online_data, variant='ghost')
-    app.button(row, '数据格式', app.data_help, variant='ghost')
+    app.button(row, '选择文件夹', app.choose_data, icon='folder')
+    app.button(row, '检查数据', app.check_data, icon='checklist', variant='accent')
+    app.online_data_button = app.button(row, '查找在线数据', app.toggle_online_data, icon='globe', variant='ghost')
+    app.button(row, '数据格式', app.data_help, icon='info', variant='ghost')
     app.wrap_label(data, textvariable=app.data_notice, size=11, color=c['muted']).pack(fill='x', pady=(3, 0))
     app.dataset_panel = HuggingFaceDatasetPanel(app, data, app.imported_dataset)
 
-    app.configuration_card = config = app.card(form, '训练配置')
+    app.configuration_card = config = app.card(form, '训练配置', icon='settings')
     app.configuration_summary = tk.StringVar(app.root)
     app.wrap_label(config, textvariable=app.configuration_summary, size=11, color=c['muted']).pack(fill='x')
-    app.epochs.trace_add('write', lambda *_: _update_configuration(app))
-    app.learning_rate.trace_add('write', lambda *_: _update_configuration(app))
+    app.trace_write(app.epochs, lambda *_: _update_configuration(app))
+    app.trace_write(app.learning_rate, lambda *_: _update_configuration(app))
     _update_configuration(app)
     app.parameters_button = FlatButton(config, '更多设置', app.toggle_parameters,
                                        icon='settings', variant='ghost', font_size=11, height=32, radius=7)
@@ -200,6 +224,7 @@ def build_training_page(app, page):
     logs.pack(fill='x', pady=(0, 10))
     log_header = app.frame(logs.body, c['surface'])
     log_header.pack(fill='x')
+    Icon(log_header, 'terminal', color=c['accent']).pack(side='left', padx=(0, 8))
     label(log_header, '运行日志', size=12, bold=True).pack(side='left')
     app.log_button = FlatButton(log_header, '展开', lambda: toggle_log(app), icon='chevron_down',
                                 icon_side='right', variant='ghost', font_size=10, height=32, radius=8)
@@ -209,7 +234,7 @@ def build_training_page(app, page):
     app.log.configure(bg=c['bg'])
     app.write(app.log, '暂无运行日志。')
     columns.bind('<Configure>', lambda event: arrange_studio(app, event))
-    app.root.bind('<FocusIn>', lambda event: _keep_training_focus_visible(app, event.widget), add='+')
+    app.bind_root('<FocusIn>', lambda event: _keep_training_focus_visible(app, event.widget))
     arrange_studio(app)
 
 
@@ -236,36 +261,46 @@ def _build_parameters(app, config):
     app.wrap_label(parameters, '继续训练已有成果（选填）', size=10, color=c['muted']).pack(fill='x', pady=(0, 5))
     adapter = app.frame(parameters, c['surface'])
     adapter.pack(fill='x')
-    button = app.button(adapter, '选择成果', app.choose_adapter)
+    button = app.button(adapter, '选择成果', app.choose_adapter, icon='folder')
     button.pack_configure(side='right', padx=(8, 0))
     ttk.Entry(adapter, textvariable=app.adapter, style='Studio.TEntry').pack(side='left', fill='x', expand=True)
 
 
 def _build_overview(app, overview):
     c = app.colors
-    summary = app.card(overview, '本次训练')
-    app.studio_state = label(summary, '待准备', size=11, bold=True, color=c['muted'])
-    app.studio_state.pack(anchor='w', pady=(0, 6))
+    summary = app.card(overview, '本次训练', icon='play')
+    app.studio_state_group = RoundedFrame(summary, bg=c['side'], border=c['card_border'], radius=8, padding=(8, 3))
+    app.studio_state_group.pack(anchor='w', pady=(0, 6))
+    app.studio_state_icon = Icon(app.studio_state_group.body, 'clock', size=15, color=c['muted'])
+    app.studio_state_icon.pack(side='left', padx=(0, 5))
+    app.studio_state = label(app.studio_state_group.body, '待准备', size=11, bold=True, color=c['muted'])
+    app.studio_state.pack(side='left')
     app.studio_phase = app.wrap_label(summary, size=10, color=c['muted'])
     app.studio_phase.pack(fill='x')
     app.frame(summary, c['line'], height=1).pack(fill='x', pady=(4, 7))
     app.studio_checks = {}
+    app.studio_check_icons = {}
     for key, name in (('tools', '训练工具'), ('model', '训练模型'), ('data', '练习数据')):
         item = app.frame(summary, c['surface'])
         item.pack(fill='x', pady=4)
         label(item, name, size=10).pack(side='left')
-        value = label(item, size=10, color=c['muted'])
-        value.pack(side='right')
+        indicator = app.frame(item, c['surface'])
+        indicator.pack(side='right')
+        icon = Icon(indicator, 'clock', size=14, color=c['muted'])
+        icon.pack(side='left', padx=(0, 4))
+        value = label(indicator, size=10, color=c['muted'])
+        value.pack(side='left')
         app.studio_checks[key] = value
-    app.start_button = app.button(summary, '开始训练', app.finetune, variant='primary')
+        app.studio_check_icons[key] = icon
+    app.start_button = app.button(summary, '开始训练', app.finetune, icon='play', variant='primary')
     app.start_button.pack_configure(side='top', fill='x', pady=(14, 0), padx=0)
 
-    results = app.card(overview, '训练成果')
+    results = app.card(overview, '训练成果', icon='copy')
     app.wrap_label(results, textvariable=app.result_notice, size=10, color=c['muted']).pack(fill='x')
     row = app.button_row(results)
     row.pack(fill='x', pady=(7, 0))
-    app.button(row, '最近结果', app.latest_result, variant='ghost')
-    app.button(row, '成果文件夹', app.open_outputs, variant='ghost')
+    app.button(row, '最近结果', app.latest_result, icon='clock', variant='ghost')
+    app.button(row, '成果文件夹', app.open_outputs, icon='folder', variant='ghost')
 
 
 def _scroll_to_step(app, index):
@@ -306,22 +341,26 @@ def _keep_training_focus_visible(app, widget):
 
 
 def arrange_studio(app, event=None):
-    app.arrange_studio_header()
+    if not app.embedded:
+        app.arrange_studio_header()
     columns = app.studio_columns
     width = event.width if event is not None else columns.winfo_width()
-    overview_width = max(270, ui_font(columns, 12).measure('练习数据     已检查') + 66)
-    form_width = max(595, sum(button.winfo_reqwidth() + 8 for button in
-                              (app.tools_button, app.model_button, app.use_model_button)) + 48)
+    scale = display_scale(columns)
+    overview_width = max(round(270 * scale), ui_font(columns, 12).measure('练习数据     已检查') + round(82 * scale))
+    model_controls = (app.tools_button, app.model_button, app.use_model_button)
+    form_width = max(round(595 * scale),
+                     sum(button.winfo_reqwidth() + round(8 * scale) for button in model_controls) + round(48 * scale))
     if app.dataset_panel.winfo_manager():
-        form_width = max(form_width, 740)
-    stacked = width < form_width + overview_width + 16
+        form_width = max(form_width, round(740 * scale))
+    column_gap = round(16 * scale)
+    stacked = width < form_width + overview_width + column_gap
     layout = stacked, overview_width
     if getattr(app, 'studio_layout', None) == layout:
         return
     app.studio_layout = layout
     columns.columnconfigure(0, weight=1)
     columns.columnconfigure(1, weight=0, minsize=0 if stacked else overview_width)
-    app.studio_form.grid(row=0, column=0, sticky='new', padx=0 if stacked else (0, 16))
+    app.studio_form.grid(row=0, column=0, sticky='new', padx=0 if stacked else (0, column_gap))
     app.studio_overview.grid(row=int(stacked), column=int(not stacked), sticky='new')
     app.studio_overview.configure(width=overview_width if not stacked else 1)
 
@@ -344,33 +383,43 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
     for key, ready, text in (('tools', tools, '已就绪' if tools else '待安装'),
                              ('model', selected, '已选择' if selected else '待选择' if model else '待下载'),
                              ('data', checked, '已检查' if checked else '待检查')):
-        app.studio_checks[key].configure(text=text, fg=c['success'] if ready else c['muted'])
+        color = c['success'] if ready else c['muted']
+        app.studio_checks[key].configure(text=text, fg=color)
+        app.studio_check_icons[key].configure(icon='check' if ready else 'clock', color=color)
 
     phase = app.phase.get()
     if app.busy:
         if app.cancel_event.is_set():
             state, detail = '正在停止', app.status.get()
+            icon = 'stop'
         elif app.current_job == 'training':
             state = '训练中'
             detail = '正在检查数据并准备模型。' if phase == '等待开始' else phase
+            icon = 'play'
         else:
             state, detail = '任务进行中', app.status.get()
+            icon = 'clock'
         color = c['accent']
     elif phase.startswith('训练已结束'):
         state, _, detail = phase.partition(' · ')
         color = c['success'] if detail == '验收通过' else c['muted']
+        icon = 'check' if detail == '验收通过' else 'eye'
     elif phase in ('已停止', '本次任务未完成', '已安全停止'):
         state, detail, color = phase, '', c['muted']
+        icon = 'stop'
     elif tools and selected:
         state = '可开始训练'
         detail = '训练前会核对练习题和检查题。' if not checked else ''
         color = c['success']
+        icon = 'check'
     else:
         state, detail, color = '待准备', '', c['muted']
+        icon = 'clock'
     app.studio_state.configure(text=state, fg=color)
+    app.studio_state_icon.configure(icon=icon, color=color)
     app.studio_phase.configure(text=detail)
     if detail and not app.studio_phase.winfo_manager():
-        app.studio_phase.pack(fill='x', after=app.studio_state)
+        app.studio_phase.pack(fill='x', after=app.studio_state_group)
     elif not detail:
         app.studio_phase.pack_forget()
 
@@ -381,7 +430,7 @@ def set_log_visible(app, visible):
         app.log.see('end')
     else:
         app.log_wrapper.pack_forget()
-    app.log_button.configure(text='收起' if visible else '展开', icon=None if visible else 'chevron_down')
+    app.log_button.configure(text='收起' if visible else '展开', icon='chevron_up' if visible else 'chevron_down')
 
 
 def toggle_log(app):

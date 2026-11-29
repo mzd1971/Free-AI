@@ -13,6 +13,7 @@ from app_state import CONTEXTS, PROJECT_PERMISSION_MODES
 from keyboard_shortcuts import shortcut_hint
 from paths import ARTIFACTS
 from project_checks import MAX_REPAIR_ATTEMPTS, load_project_check, save_project_check
+from project_controls import ProjectControls
 from ui_kit import COLORS as C, FlatButton, label, ui_font
 
 TITLES = {'remember_memory': '保存长期记忆', 'list_files': '查看项目', 'search_text': '搜索项目',
@@ -114,6 +115,7 @@ class ActivityCard:
         self.assistant = record['result'].get('capability_mode') == 'assistant' if record else assistant
         self.activity, self.expanded, self.request, self.steps = '', False, None, 0
         self.frame = tk.Frame(self.app.transcript, bg=C['side'], padx=12, pady=8, bd=0, highlightthickness=0)
+        self.answer_mark = f'project-answer-{self.frame}'
         self.inner = tk.Frame(self.frame, bg=C['side'])
         self.inner.pack(fill='both', expand=True)
         self.header = tk.Frame(self.inner, bg=C['side'])
@@ -230,6 +232,7 @@ class ActivityCard:
             self.frame.configure(height=self.inner.winfo_reqheight() + 2 * int(self.frame.cget('pady')))
         finally:
             self._resizing = False
+        self.app.chat_scroll.changed()
 
     def toggle(self):
         self.expanded = not self.expanded
@@ -488,6 +491,7 @@ class ActivityCard:
             self.controller.save_card(self)
         self.resize()
         self.controller.refresh_summary()
+        self.app.chat_scroll.changed(content=True)
 
     def show_approval(self, request):
         if self.assistant or self.app.generation_cancel.is_set() or self.controller.active is not self:
@@ -511,8 +515,7 @@ class ActivityCard:
                         else '等待确认验证命令' if details.get('purpose') == 'check' else '等待确认命令')
         self.app.select_page(0)
         self.resize()
-        self.app.transcript.see('end')
-        self.app.root.after_idle(lambda: self.app.transcript.yview_moveto(1.0))
+        self.app.chat_scroll.changed(content=True)
 
     def decide(self, allowed):
         request, self.request = self.request, None
@@ -675,7 +678,7 @@ class ActivityCard:
                 self.toggle_review()
             self.undo_box.pack(fill='x', pady=(7, 0))
             self.resize()
-            self.app.transcript.see('end')
+            self.app.chat_scroll.changed()
 
     def cancel_undo(self):
         self.undo_box.pack_forget()
@@ -690,6 +693,7 @@ class ActivityCard:
 
     def destroy(self):
         # Release callbacks that retain the card so its Tk variables are freed on the UI thread.
+        self.app.transcript.mark_unset(self.answer_mark)
         widgets = self.frame.winfo_children()
         while widgets:
             widget = widgets.pop()
@@ -723,30 +727,7 @@ class ProjectConversation:
         self.permissions_button = FlatButton(app.composer_tools, '助手能力', self.show_permissions,
                                              variant='ghost', height=30, font_size=10,
                                              icon='chevron_down', icon_side='right')
-        self.permissions_menu = tk.Menu(app.root, tearoff=0, bg=C['surface'], fg=C['text'],
-                                        activebackground=C['tint'], activeforeground=C['text'])
-        for mode, title in PERMISSION_LABELS.items():
-            self.permissions_menu.add_radiobutton(label=title, value=mode, variable=self.menu_permission_mode,
-                                                  command=lambda mode=mode: self.set_permission_mode(mode))
-        self.permissions_menu.add_separator()
-        self.permissions_menu.add_checkbutton(label='允许文件工具修改', variable=self.allow_write,
-                                             command=self.save_file_permission)
-        self.write_permission_option = self.permissions_menu.index('end')
-        self.permissions_menu.add_checkbutton(label='允许联网查资料', variable=self.menu_allow_web,
-                                             command=self.save_web_permission)
-        self.web_permission_option = self.permissions_menu.index('end')
-        self.permissions_menu.add_checkbutton(label='自动使用工具', variable=self.menu_assistant_enabled,
-                                             command=self.save_assistant_permission)
-        self.assistant_permission_option = self.permissions_menu.index('end')
-        self.permissions_menu.add_checkbutton(label='参考经验', variable=self.use_memory, command=self.save_settings)
-        self.memory_permission_option = self.permissions_menu.index('end')
-        self.permissions_menu.add_separator()
-        self.project_menu_options = list(range(len(PERMISSION_LABELS)))
-        for title, command in (('在编辑器中打开项目', self.open_project_in_editor),
-                               ('固定项目检查…', self.configure_fixed_check),
-                               ('在终端中打开项目', self.open_project_terminal)):
-            self.permissions_menu.add_command(label=title, command=command)
-            self.project_menu_options.append(self.permissions_menu.index('end'))
+        self.controls = ProjectControls(self)
         self.location = label(self.bar, '', size=9, color=C['muted'])
         app.transcript.bind('<Configure>', lambda event: self.resize_cards(), add='+')
         self.bar.bind('<Configure>', lambda event: self.layout_bar())
@@ -783,11 +764,7 @@ class ProjectConversation:
         if self.app.busy:
             return
         self.menu_assistant_enabled.set(self.assistant_enabled.get())
-        button = self.permissions_button
-        try:
-            self.permissions_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
-        finally:
-            self.permissions_menu.grab_release()
+        self.controls.open(self.permissions_button)
 
     def refresh(self):
         enabled = self.enabled.get()
@@ -966,6 +943,7 @@ class ProjectConversation:
         return self.app.open_project_terminal(self.workspace.get())
 
     def load(self, identity):
+        self.controls.close()
         for card in self.cards:
             card.destroy()
         self.cards, self.active = [], None
@@ -1034,17 +1012,9 @@ class ProjectConversation:
 
     def sync_busy(self):
         state = 'disabled' if self.app.busy else 'normal'
-        project_state = state if self.enabled.get() else 'disabled'
         for button in (self.chat_button, self.project_button, self.folder_button, self.permissions_button):
             button.configure(state=state)
-        for index in self.project_menu_options:
-            self.permissions_menu.entryconfigure(index, state=project_state)
-        self.permissions_menu.entryconfigure(self.write_permission_option,
-            state='disabled' if self.permission_mode.get() == 'readonly' else project_state)
-        self.permissions_menu.entryconfigure(self.web_permission_option, state=state)
-        self.permissions_menu.entryconfigure(self.assistant_permission_option,
-            state='disabled' if self.enabled.get() else state)
-        self.permissions_menu.entryconfigure(self.memory_permission_option, state=project_state)
+        self.controls.sync_state()
         for card in self.cards:
             card.sync_resume()
         if self.enabled.get():
@@ -1065,7 +1035,7 @@ class ProjectConversation:
 
     def update_card_answer(self, card, content):
         """Keep the visible conversation and subsequent model history in step with checks."""
-        previous = card.result.get('answer', '')
+        previous = card.result.get('answer', '').strip('\r\n')
         card.result = {**card.result, 'answer': content}
         app = self.app
         index = getattr(card, 'history_index', card.assistant_index)
@@ -1074,20 +1044,16 @@ class ProjectConversation:
             if index == len(app.history) - 1:
                 app.last_answer = content
         transcript = app.transcript
-        for _, name, position in transcript.dump('1.0', 'end', window=True):
-            if name == str(card.frame):
-                start = transcript.index(position + ' + 2 chars')
-                length = transcript.tk.call('string', 'length', previous)
-                end = transcript.index(f'{start} + {length} chars')
-                if transcript.get(start, end) == previous:
-                    transcript.configure(state='normal')
-                    try:
-                        transcript.delete(start, end)
-                        transcript.insert(start, content)
-                    finally:
-                        transcript.configure(state='disabled')
-                    app.format_transcript()
-                break
+        if card.answer_mark in transcript.mark_names():
+            start = transcript.index(card.answer_mark)
+            end = transcript.index(f'{start} + {len(previous)} chars')
+            if transcript.get(start, end) == previous:
+                transcript.configure(state='normal')
+                try:
+                    transcript.replace(start, end, content.strip('\r\n'), ())
+                finally:
+                    transcript.configure(state='disabled')
+                app.format_transcript()
 
     def invalidate_checks(self, workspace):
         for card in self.cards:
@@ -1232,7 +1198,8 @@ class ProjectConversation:
                 execution['executable'] = validate_selection(execution['executable'], self.permission_mode.get(), self.allow_write.get())
                 validate_task(task)
                 if resume_from:
-                    latest = str(resolve_resume(ARTIFACTS / 'project_runs', resume_from, folder))
+                    latest = str(resolve_resume(ARTIFACTS / 'project_runs', resume_from, folder,
+                                                agent_id=app.ai_id))
                     if os.path.normcase(latest) != os.path.normcase(str(resume_from)):
                         if repair_attempt:
                             raise ValueError('组件会话已有更新，自动续修已停止。请从最新任务卡继续。')
@@ -1266,7 +1233,7 @@ class ProjectConversation:
         if assistant:
             try:
                 if identity is None:
-                    identity = app.sessions.create()
+                    identity = app.sessions.create(agent_id=app.ai_id)
                 internal = assistant_workspace(identity, create=source is None)
                 if source and (source.identity != identity or Path(source.workspace) != internal):
                     raise ValueError('智能助手任务不属于此会话。')
@@ -1312,14 +1279,17 @@ class ProjectConversation:
         allow_write, use_memory = not assistant and self.allow_write.get(), not assistant and self.use_memory.get()
         allow_web = self.allow_web.get() and engine == 'builtin'
         personal_options = app.memories.snapshot(app.backend)
+        ai_id, ai_profile, knowledge = app.ai_id, dict(app.ai_profile), app.knowledge
         try:
             if identity is None:
-                identity = app.sessions.create()
+                identity = app.sessions.create(agent_id=ai_id)
             self.save_settings(session_id=identity)
             if not repair_attempt and hasattr(app, 'draft_session_id'):
-                app.sessions.append(identity, 'user', task, draft_from=app.draft_session_id)
+                app.sessions.append(identity, 'user', task, draft_from=app.draft_session_id,
+                                    draft_agent_id=app.draft_ai_id)
             else:
                 app.sessions.append(identity, 'user', task)
+            app.sessions.set('client_ai_session:' + ai_id, identity)
         except (OSError, sqlite3.Error, ValueError):
             logging.exception('Task submission could not be saved')
             app.status.set('未能保存会话，草稿会保留。')
@@ -1329,8 +1299,9 @@ class ProjectConversation:
             self.invalidate_checks(workspace)
         app.history.append({'role': 'user', 'content': task})
         app.append_heading('自动续修' if repair_attempt else '你', 'user')
+        app.chat_scroll.jump_to_latest()
         app.write(app.transcript, task + '\n\n', True)
-        app.append_heading('Free AI', 'assistant')
+        app.append_heading(ai_profile['name'], 'assistant')
         app.pending_chat, app.streamed = None, ''
         app.last_episode, app.last_tool_result = None, None
         if not repair_attempt:
@@ -1413,16 +1384,18 @@ class ProjectConversation:
                         runs_root=ARTIFACTS / 'project_runs', approve_command=approve, on_event=on_event,
                         cancel_event=app.generation_cancel, allow_write=allow_write,
                         context=context, permission_mode=permission_mode,
-                        personal_memory=app.personal_memory, read_memory=personal_options['read'])
+                        personal_memory=app.personal_memory, read_memory=personal_options['read'],
+                        agent_id=ai_id, ai_identity=ai_profile)
                 else:
                     capabilities = ({'capability_mode': 'assistant', 'csv_path': csv_path} if assistant
                                     else {'integrated_tools': True})
                     runner = ProjectAgent(workspace, model, runs_root=ARTIFACTS / 'project_runs',
                         approve_command=approve, on_event=on_event,
                         cancel_event=app.generation_cancel, allow_write=allow_write, max_steps=16,
-                        context=context, knowledge=app.knowledge, use_memory=use_memory,
+                        context=context, knowledge=knowledge, use_memory=use_memory,
                         personal_memory=app.personal_memory, read_memory=personal_options['read'],
                         write_memory=personal_options['write'], permission_mode=permission_mode, allow_web=allow_web,
+                        agent_id=ai_id, ai_identity=ai_profile,
                         **capabilities)
                 if resume_from:
                     if recovery_confirmed:
@@ -1482,14 +1455,14 @@ class ProjectConversation:
                 result['answer'] += '\n\n本轮尚未执行已保存的项目固定检查。'
             memory_notice = (app.memories.update_notice(result.get('memory_updates', []))
                              + app.memories.read_notice(result.get('memory_ids', [])))
-            if memory_notice:
-                result = {**result, 'answer': result['answer'] + memory_notice}
+            result = {**result, 'memory_notice': memory_notice}
             card.finish(result)
             app.last_answer = result['answer']
             app.last_episode = result.get('episode_id')
             app.history[card.history_index] = {'role': 'assistant', 'content': app.last_answer}
             app.pending_chat = None
-            app.write(app.transcript, app.last_answer + '\n\n', True)
+            app.start_answer(card.answer_mark)
+            app.finish_answer(app.last_answer, memory_notice=memory_notice)
             app.format_transcript()
             notice = card.status_text(result.get('status')) + '，可以在这里继续提出下一步。'
             saved = self.save_card(card)
@@ -1502,6 +1475,18 @@ class ProjectConversation:
             if not saved:
                 notice = '未能保存本轮对话和任务卡片，请保留运行记录文件夹。'
                 card.append(notice)
+            elif not repair_attempt:
+                shared_notice = app.record_shared_experience(task, app.last_answer, session_id=identity,
+                    turn_key='project:' + str(card.assistant_index), agent_id=ai_id,
+                    workspace='' if assistant else workspace, mode='assistant' if assistant else 'project',
+                    allowed=personal_options['write'] and not (assistant and csv_path),
+                    status=result.get('status', 'failed'))
+                if shared_notice:
+                    memory_notice += shared_notice
+                    result['memory_notice'] = memory_notice
+                    card.result['memory_notice'] = memory_notice
+                    self.save_card(card)
+                    app.record_memory_activity(memory_notice)
             app.status.set(notice)
             app.refresh_model_state()
             self.sync_busy()
@@ -1559,7 +1544,8 @@ class ProjectConversation:
         index = getattr(card, 'history_index', card.assistant_index)
         previous = app.history[index]['content']
         content = previous + '\n\n' + note
-        card.result = {**card.result, 'answer': content, 'continuation_available': False}
+        self.update_card_answer(card, content)
+        card.result = {**card.result, 'continuation_available': False}
         state = card.result.get('task_state') or {}
         verification = state.get('verification', {})
         if restored and verification.get('checks'):
@@ -1570,22 +1556,6 @@ class ProjectConversation:
             notice = '文件撤回已执行，但撤回说明未能保存到会话。'
             app.status.set(notice)
             card.append(notice)
-        app.history[index] = {'role': 'assistant', 'content': content}
         card.show_progress()
-        if index == len(app.history) - 1:
-            app.last_answer = content
-        transcript = app.transcript
-        for _, name, position in transcript.dump('1.0', 'end', window=True):
-            if name == str(card.frame):
-                start = transcript.index(position + ' + 2 chars')
-                length = transcript.tk.call('string', 'length', previous)
-                end = transcript.index(f'{start} + {length} chars')
-                if transcript.get(start, end) == previous:
-                    transcript.configure(state='normal')
-                    try:
-                        transcript.insert(end, '\n\n' + note)
-                    finally:
-                        transcript.configure(state='disabled')
-                break
         card.resize()
         self.refresh_summary()

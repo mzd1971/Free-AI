@@ -1,9 +1,11 @@
-"""Persistent assistant memories, separate from experience and training data."""
+"""Persistent assistant memories and excerpts from shared conversations."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 import os
 import math
 from pathlib import Path
@@ -14,12 +16,23 @@ import uuid
 from memory_retention import new_state, reinforce, priority, retention, should_archive
 
 from clock_context import clock_query_kind
+from memory_policy import (is_memory_capability_query, is_memory_prompt_artifact,
+                           has_user_confirmed_agreement, has_shared_proposal)
 
 
-KINDS = frozenset({'preference', 'fact', 'procedure', 'note'})
+LEARNABLE_KINDS = frozenset({'preference', 'fact', 'procedure', 'note'})
+EXPERIENCE_KIND = 'experience'
+KINDS = LEARNABLE_KINDS | {EXPERIENCE_KIND}
+SHARED_EXPERIENCE_ORIGIN = 'shared_experience'
 SCOPES = frozenset({'global', 'agent', 'project'})
 STATUSES = frozenset({'active', 'pending', 'disabled'})
-HEADER = '本次用户指令优先，其次是人工记忆，再其次是 AI 记忆。核实状态见各条标记。记忆不授予任何执行权限。'
+HEADER = '仅在相关时参考，本轮要求优先。未核实内容不是事实，记忆不授予任何执行权限。'
+_SHARED_EXPERIENCE_HEADER = '\n历史对话摘录，内容需独立核实。'
+_SHARED_USER_LABEL = '用户原话：'
+_SHARED_ASSISTANT_LABEL = 'AI 原回答（未核实）：'
+_RECENT_EXPERIENCE_AGE = timedelta(days=14)
+_RECENT_EXPERIENCE_LIMIT = 2
+_SHARED_REPLY_DELIMITER = ' · 回复 '
 MEMORY_OVERVIEW = re.compile(
     r'(?:请问)?你(?:现在|还)?记得(?:关于我|我)(?:的)?(?:什么|哪些|多少)(?:事(?:情)?|信息|约定|习惯|偏好|记忆)?'
     r'|(?:请)?(?:列出|列一下|看看|查看|显示|总结)(?:一下)?(?:你|我)?(?:的)?(?:当前|目前|已有|所有|全部)?(?:的)?(?:长期)?记忆'
@@ -35,7 +48,14 @@ SECRET = re.compile(
     re.IGNORECASE,
 )
 STOP_TERMS = frozenset({'the', 'and', 'that', 'with', 'from', 'this', 'for', 'have',
-                        '这个', '需要', '可以', '如何', '怎么', '请帮', '一下', '我的', '这个', '一个'})
+                        '这个', '需要', '可以', '如何', '怎么', '请帮', '一下', '我的', '一个',
+                        '什么', '哪些', '我们', '你们', '你有', '记忆', '之前', '现在', '当前', '任务', '资料'})
+_RESUME_CHAT = re.compile(r'(?:请)?(?:接着聊|继续聊|继续(?:我们)?(?:上次|之前|刚才)的?话题|'
+                          r'接着(?:我们)?(?:上次|之前|刚才)(?:的?话题|聊))|'
+                          r'(?:continue our last conversation|pick up where we left off)', re.IGNORECASE)
+_RESPONSE_PREFERENCE = re.compile(r'(?:回答|回复|答复|输出|正文|表达|书写|语言|交流|沟通|解释|称呼).{0,40}(?:中文|英文|简体|繁体|简洁|简短|详细|结论|语气|称呼|叫我|短段落|表述|例子)'
+                                  r'|(?:中文|英文|简体|繁体|简洁|简短|详细).{0,12}(?:回答|回复|交流|解释)'
+                                  r'|(?:reply|respond|answer).{0,35}(?:english|chinese|brief|concise|detail)', re.IGNORECASE)
 _ACKNOWLEDGMENT = re.compile(
     r'(?:好[的呀啊吧]?|嗯+|收到|明白了?|知道了|了解了?|继续|谢谢(?:你)?|多谢|你好|再见'
     r'|ok(?:ay)?|yes|sure|got it|understood|continue|go on|thanks|thank you|hi|hello|bye)'
@@ -141,6 +161,25 @@ def _snippet(value, limit):
     return prefix.decode('utf-8', errors='ignore').rstrip() + mark
 
 
+def _shared_excerpts(content):
+    user, _, answer = content.partition('\n')
+    return user.removeprefix(_SHARED_USER_LABEL), answer.removeprefix(_SHARED_ASSISTANT_LABEL)
+
+
+def _shared_fragment(content, budget, *, include_reply=True):
+    if not include_reply:
+        user, _ = _shared_excerpts(content)
+        available = budget - len(_SHARED_USER_LABEL.encode('utf-8'))
+        return _SHARED_USER_LABEL + _snippet(user, available) if available >= 16 else ''
+    available = budget - len(f'{_SHARED_USER_LABEL} {_SHARED_ASSISTANT_LABEL}'.encode('utf-8'))
+    if available < 32:
+        return ''
+    user, answer = _shared_excerpts(content)
+    user_budget = min(len(user.encode('utf-8')), max(available // 2, available - len(answer.encode('utf-8'))))
+    return (f'{_SHARED_USER_LABEL}{_snippet(user, user_budget)} '
+            f'{_SHARED_ASSISTANT_LABEL}{_snippet(answer, available - user_budget)}')
+
+
 def _public(row):
     record = dict(row)
     record.pop('title_key', None)
@@ -180,6 +219,7 @@ class AgentMemoryStore:
                     id INTEGER PRIMARY KEY, memory_id TEXT NOT NULL,
                     action TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS memory_audit_identity ON memory_audit (memory_id, action);
             """)
             # Lock before inspecting the old schema: two windows can start together.
             db.execute('BEGIN IMMEDIATE')
@@ -267,24 +307,61 @@ class AgentMemoryStore:
                             evidence=evidence, status='active', importance=importance, origin='training')
         return row
 
+    def remember_shared_experience(self, user_excerpt, answer_excerpt, *, agent_id='freeai',
+                                   session_id, turn_key, workspace='', mode='chat'):
+        """Save an excerpt from an already persisted reply using its local source identity."""
+        user_excerpt = ' '.join(_text(user_excerpt, '用户原话摘录', 220).split())
+        answer_excerpt = ' '.join(_text(answer_excerpt, 'AI 原回答摘录', 240).split())
+        session_id = _text(session_id, '对话标识', 160)
+        turn_key = _text(str(turn_key) if type(turn_key) is int else turn_key, '回复标识', 160)
+        mode = _text(mode, '对话模式', 40)
+        if (any(not value.isprintable() for value in (session_id, turn_key, mode))
+                or _SHARED_REPLY_DELIMITER in session_id):
+            raise ValueError('对话来源标识必须为单行文本。')
+        # Keep the source id stable across retries, workspace changes and manual edits.
+        source = json.dumps([_agent(agent_id), session_id, turn_key], ensure_ascii=False)
+        identity = hashlib.sha256(source.encode('utf-8')).hexdigest()
+        title = _snippet(' '.join(user_excerpt.split()), 84)
+        content = f'{_SHARED_USER_LABEL}{user_excerpt}\n{_SHARED_ASSISTANT_LABEL}{answer_excerpt}'
+        evidence = f'对话 {session_id}{_SHARED_REPLY_DELIMITER}{turn_key}\n模式：{mode}'
+        row, _ = self._save(title, content, EXPERIENCE_KIND, 'project' if workspace else 'agent',
+                            agent_id, workspace, source='agent', evidence=evidence, status='active',
+                            origin=SHARED_EXPERIENCE_ORIGIN, shared_identity=identity)
+        return row
+
     def _save(self, title, content, kind, scope, agent_id, workspace, *, source, evidence,
-              status, memory_id=None, pinned=None, importance=None, origin=''):
+              status, memory_id=None, pinned=None, importance=None, origin='', shared_identity=None):
         if importance is not None:
             importance = self._importance(importance)
-        if not isinstance(kind, str) or kind not in KINDS:
+        if (not isinstance(kind, str) or kind not in KINDS
+                or (kind == EXPERIENCE_KIND and source == 'agent' and not shared_identity)):
             raise ValueError('未知的记忆类型。')
         if not isinstance(scope, str) or scope not in SCOPES or (source == 'agent' and scope == 'global'):
             raise ValueError('AI 只能在助手或项目范围保存记忆。' if source == 'agent' else '未知的记忆范围。')
         title = _text(title, '标题', 100)
         content = _text(content, '内容', 2000)
         evidence = _text(evidence, '来源记录', 1000, required=False)
-        title_key = ' '.join(unicodedata.normalize('NFKC', title).casefold().split())
+        title_key = (f'@experience:{shared_identity}' if shared_identity else
+                     ' '.join(unicodedata.normalize('NFKC', title).casefold().split()))
+        if not shared_identity and title_key.startswith('@experience:'):
+            raise ValueError('请选择其他记忆标题。')
         agent_id = 'freeai' if scope == 'global' else _agent(agent_id)
         workspace = _workspace(workspace) if scope == 'project' else ''
         if scope == 'project' and not workspace:
             raise ValueError('保存项目记忆前请选择项目文件夹。')
         key = (title_key, scope, agent_id, workspace)
         with self._connect(write=True) as db:
+            if shared_identity:
+                saved = db.execute('SELECT * FROM memories WHERE id=?', (shared_identity,)).fetchone()
+                if saved is not None:
+                    same_origin = (saved['origin'] == SHARED_EXPERIENCE_ORIGIN
+                                   and (saved['scope'], saved['agent_id'], saved['workspace']) == key[1:])
+                    return (_public(saved) if same_origin else None), False
+                # A deleted excerpt leaves only its opaque memory id in the existing audit log.
+                deleted = db.execute("SELECT 1 FROM memory_audit WHERE memory_id=? AND action='deleted' LIMIT 1",
+                                     (shared_identity,)).fetchone()
+                if deleted:
+                    return None, False
             existing = db.execute(
                 'SELECT * FROM memories WHERE title_key=? AND scope=? AND agent_id=? AND workspace=?',
                 key,
@@ -295,9 +372,9 @@ class AgentMemoryStore:
                     raise ValueError('该范围已有相同标题的记忆。')
             else:
                 row = existing
-            if source == 'agent':
+            if source == 'agent' and not shared_identity:
                 if row is not None and (row['source'] == 'user' or row['verified'] or row['status'] == 'disabled'
-                                        or row['archived'] or (row['origin'] == 'training' and origin != 'training')):
+                                        or row['archived'] or (row['origin'] and row['origin'] != origin)):
                     return _public(row), False
                 duplicate = db.execute("""
                     SELECT * FROM memories
@@ -316,7 +393,9 @@ class AgentMemoryStore:
             instant = self._time()
             now = instant.isoformat()
             if row is None:
-                memory_id = uuid.uuid4().hex
+                memory_id = shared_identity or uuid.uuid4().hex
+                if shared_identity:
+                    evidence += '\n保存时间（UTC）：' + now
                 db.execute("""
                     INSERT INTO memories(id,title,title_key,content,kind,scope,agent_id,workspace,
                                          source,status,created,updated,evidence,verified,pinned)
@@ -479,14 +558,31 @@ class AgentMemoryStore:
         instant = self._time()
         query_terms = _terms(query)
         clock_query = clock_query_kind(query)
-        overview = MEMORY_OVERVIEW.fullmatch(unicodedata.normalize('NFKC', query).strip().rstrip('?!。！').strip())
-        ranked, excluded = [], []
+        normalized = unicodedata.normalize('NFKC', query).strip().rstrip('?!。！').strip()
+        overview = MEMORY_OVERVIEW.fullmatch(normalized)
+        capability_query = is_memory_capability_query(query)
+        resume_chat = _RESUME_CHAT.fullmatch(normalized)
+        recall_reply = bool(re.search(r'你(?:上次|之前|当时|刚才|曾经).{0,8}(?:说|回复|回答|建议|提议)|'
+                                      r'你.{0,4}(?:说过|回复过|回答过|建议过)|'
+                                      r'(?:AI|助手).{0,8}(?:原话|回复|回答)|what (?:did )?you (?:say|suggest)',
+                                      query, re.IGNORECASE))
+        ranked, excluded, recent = [], [], []
+        recent_cutoff = (instant - _RECENT_EXPERIENCE_AGE).isoformat()
         for item in self.list(agent_id=agent_id, workspace=workspace):
             if allowed_ids is not None and item['id'] not in allowed_ids:
                 continue
             user = item['source'] == 'user'
+            shared = item['origin'] == SHARED_EXPERIENCE_ORIGIN
             title_terms = query_terms & _terms(item['title'])
-            body_terms = query_terms & _terms(item['content'])
+            include_reply = recall_reply or item['verified']
+            if shared:
+                excerpts = _shared_excerpts(item['content'])
+                include_reply = include_reply or (not has_user_confirmed_agreement(excerpts[0])
+                                                   and has_shared_proposal(*excerpts))
+                body = ' '.join(excerpts) if include_reply else excerpts[0]
+            else:
+                body = item['content']
+            body_terms = query_terms & _terms(body)
             match_score = len(title_terms) * 3 + len(body_terms)
             result = dict(item, selected=False, reason_code='', reason='', rank=None, fragment='',
                           match_score=match_score, matched_terms=sorted(title_terms | body_terms),
@@ -500,24 +596,57 @@ class AgentMemoryStore:
                 code, reason = 'archived', '已经归档，恢复后才能自动读取。'
             elif should_archive(item, instant):
                 code, reason = 'expired', '已达到归档条件；本次测试仅预览，不更改记录。'
+            elif capability_query:
+                code, reason = 'not_needed', '这次是在询问记忆功能，不需要带入以前的私人内容。'
+            elif not user and any(is_memory_prompt_artifact(part) for part in
+                                 (item['title'], *(excerpts if shared and include_reply else body.splitlines()))):
+                code, reason = 'not_personal', '旧记录含功能说明或提示词，不作为与你有关的长期记忆。'
             elif (clock_query or not user) and is_clock_snapshot(item['title'], item['content']):
                 code, reason = 'transient', '日期或时间快照可能过时，不作为长期依据。'
             elif (not user and is_transient_turn(item['content'])
                     and (is_turn_label(item['title']) or is_transient_turn(item['title']))):
                 code, reason = 'transient', '临时问候、确认或查询不作为长期依据。'
-            elif not (item['kind'] == 'preference' or item['pinned'] or overview):
+            elif not (item['pinned'] or overview or
+                      (item['kind'] == 'preference' and _RESPONSE_PREFERENCE.search(item['title'] + ' ' + item['content']))):
                 if match_score == 0:
                     code, reason = 'no_match', '没有找到与问题匹配的关键词。'
                 elif match_score < minimum_match:
                     code, reason = 'match_threshold', '匹配程度未达到本次测试设置。'
             if code:
                 result.update(reason_code=code, reason=reason)
-                excluded.append(result)
+                if (shared and code == 'no_match' and not clock_query and resume_chat
+                        and item['created'] >= recent_cutoff):
+                    recent.append(result)
+                else:
+                    excluded.append(result)
             else:
                 ranked.append(((user, item['pinned'], match_score, priority(item, instant)), result))
         ranked.sort(key=lambda match: match[0], reverse=True)
+        strong_shared_terms = {
+            term for _, item in ranked
+            if item['origin'] == SHARED_EXPERIENCE_ORIGIN and len(item['matched_terms']) >= 2
+            for term in item['matched_terms']
+        }
+        relevant = []
+        for rank_key, item in ranked:
+            terms = item['matched_terms']
+            # A shared title often repeats the wording of the original turn. One
+            # overlapping bigram adds no new topic when another match covers it.
+            if (not (item['pinned'] or overview or resume_chat)
+                    and item['origin'] == SHARED_EXPERIENCE_ORIGIN
+                    and len(terms) == 1 and terms[0] in strong_shared_terms):
+                item.update(reason_code='weaker_match', reason='只匹配一个词，已有更贴合当前话题的共同经历。')
+                excluded.append(item)
+            else:
+                relevant.append((rank_key, item))
+        ranked = relevant
+        recent.sort(key=lambda item: (item['created'], item['id']), reverse=True)
+        recent_ids = {item['id'] for item in recent[:_RECENT_EXPERIENCE_LIMIT]}
+        ranked.extend((None, item) for item in recent[:_RECENT_EXPERIENCE_LIMIT])
+        excluded.extend(recent[_RECENT_EXPERIENCE_LIMIT:])
         context = HEADER
         memory_ids = []
+        shared_header_added = False
         remaining = budget - len(context.encode('utf-8'))
         labels = {'global': '全局', 'agent': '助手', 'project': '项目'}
         for rank, (_, item) in enumerate(ranked, start=1):
@@ -529,19 +658,41 @@ class AgentMemoryStore:
                 item.update(reason_code='budget', reason='当前上下文容量不足，未加入。')
                 continue
             provenance = '用户' if item['source'] == 'user' else ('AI，用户已核实' if item['verified'] else 'AI，未核实')
-            label = f'\n- [{provenance} · {labels[item["scope"]]}] '
-            label_size = len(label.encode('utf-8'))
-            available = remaining - label_size
+            shared = item['origin'] == SHARED_EXPERIENCE_ORIGIN
+            scope = labels[item['scope']]
+            if shared:
+                prefix = '' if shared_header_added else _SHARED_EXPERIENCE_HEADER
+                label = f'{prefix}\n- [共同经历 · {scope} · {item["created"][:10]} UTC] '
+            else:
+                label = f'\n- [{provenance} · {scope}] '
+            available = remaining - len(label.encode('utf-8'))
             if available < 16:
                 item.update(reason_code='budget', reason='当前上下文容量不足，未加入。')
                 continue
-            title = _snippet(item['title'].replace('\n', ' '), min(160, available // 3))
-            line = f'{label}{title}：'
-            content_budget = remaining - len(line.encode('utf-8'))
-            if content_budget < 4:
-                item.update(reason_code='budget', reason='当前上下文容量不足，未加入。')
-                continue
-            line += _snippet(item['content'].replace('\n', ' '), min(650, content_budget))
+            title, content = item['title'].replace('\n', ' '), item['content'].replace('\n', ' ')
+            if shared:
+                excerpts = _shared_excerpts(item['content'])
+                include_reply = (recall_reply or item['verified'] or
+                                 (not has_user_confirmed_agreement(excerpts[0]) and has_shared_proposal(*excerpts)))
+                fragment = _shared_fragment(item['content'], min(650, available),
+                                            include_reply=include_reply)
+                if not fragment:
+                    item.update(reason_code='budget', reason='当前上下文容量不足，未加入。')
+                    continue
+                line = label + fragment
+                expected = (content if include_reply
+                            else _SHARED_USER_LABEL + _shared_excerpts(item['content'])[0])
+                clipped = fragment != expected
+                shared_header_added = True
+            else:
+                short_title = _snippet(title, min(160, available // 3))
+                line = f'{label}{short_title}：'
+                content_budget = remaining - len(line.encode('utf-8'))
+                if content_budget < 4:
+                    item.update(reason_code='budget', reason='当前上下文容量不足，未加入。')
+                    continue
+                line += _snippet(content, min(650, content_budget))
+                clipped = short_title != title or not line.endswith(content)
             context += line
             remaining -= len(line.encode('utf-8'))
             memory_ids.append(item['id'])
@@ -552,11 +703,13 @@ class AgentMemoryStore:
                 reasons.append('已置顶')
             if item['match_score']:
                 reasons.append('与问题关键词匹配')
+            elif item['id'] in recent_ids:
+                reasons.append('补充近期共同经历')
             elif item['kind'] == 'preference':
                 reasons.append('默认参考已保存的偏好')
             elif overview:
                 reasons.append('问题是在查看已有记忆')
-            if title != item['title'].replace('\n', ' ') or not line.endswith(item['content'].replace('\n', ' ')):
+            if clipped:
                 reasons.append('内容已按容量截短')
             item.update(selected=True, reason_code='included', reason='；'.join(reasons) + '。', fragment=line)
         final_context = context if memory_ids else ''

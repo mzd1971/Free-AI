@@ -66,13 +66,14 @@ class APISettingsPanel:
         self.connection_buttons = []
         for title, callback, variant in [('保存设置', self.save, 'secondary'), ('测试连接', self.test_connection, 'secondary'),
                                           ('使用 API', self.enable, 'primary'), ('切回本机', app.use_local_mode, 'ghost')]:
-            button = FlatButton(buttons, title, callback, variant=variant, width=112, height=36)
+            icon = {'保存设置': 'save', '测试连接': 'globe', '使用 API': 'play', '切回本机': 'memory'}[title]
+            button = FlatButton(buttons, title, callback, icon=icon, variant=variant, width=112, height=36)
             self.connection_buttons.append(button)
             app.buttons.append(button)
         self.layout_buttons(2)
         buttons.bind('<Configure>', lambda event: self.layout_buttons(
             4 if event.width >= sum(button.winfo_reqwidth() + 8 for button in self.connection_buttons) else 2))
-        clear = FlatButton(self.body, '清除已存密钥', self.clear_key, variant='ghost', width=125, height=30, font_size=10)
+        clear = FlatButton(self.body, '清除已存密钥', self.clear_key, icon='trash', variant='ghost', width=125, height=30, font_size=10)
         clear.pack(anchor='w')
         app.buttons.append(clear)
         notice = label(self.body, textvariable=self.notice, size=10, color=C['muted'], justify='left', anchor='w')

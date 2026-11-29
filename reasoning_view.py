@@ -18,23 +18,28 @@ class ReasoningPanel(tk.Frame):
         self._replace_display = False
         self._finished = False
         self._pending = None
+        self._following = True
+        self._appended = False
         self.expanded = True
 
         self._header = FlatButton(self, '', self.toggle, variant='ghost', height=26, font_size=10,
-                                  anchor='w', icon='chevron_down', icon_side='right')
+                                  anchor='w', icon='chevron_up', icon_side='right')
         self._body = tk.Frame(self, bg=color, padx=8, pady=4)
         viewport = tk.Frame(self._body, bg=color)
         viewport.pack(fill='x')
-        tk.Frame(viewport, bg=C['line'], width=2).pack(side='left', fill='y')
+        viewport.columnconfigure(1, weight=1)
+        tk.Frame(viewport, bg=C['line'], width=2).grid(row=0, column=0, sticky='ns')
         self._display = tk.Text(viewport, height=3, width=1, wrap='word', state='disabled', takefocus=True,
                                 bg=color, fg=C['text'], bd=0, padx=8, pady=2, spacing3=2,
                                 font=ui_font(self, 10), exportselection=False,
                                 selectbackground=C['selection_bg'], selectforeground=C['selection_fg'],
                                 highlightthickness=1, highlightbackground=color, highlightcolor=C['focus'])
-        scrollbar = ttk.Scrollbar(viewport, orient='vertical', command=self._display.yview)
-        scrollbar.pack(side='right', fill='y')
-        self._display.configure(yscrollcommand=scrollbar.set)
-        self._display.pack(side='left', fill='both', expand=True)
+        self._scrollbar = ttk.Scrollbar(viewport, orient='vertical', command=self._display.yview)
+        viewport.columnconfigure(2, minsize=self._scrollbar.winfo_reqwidth())
+        self._display.configure(yscrollcommand=self._update_scrollbar)
+        self._display.grid(row=0, column=1, sticky='nsew')
+        self._display.bind('<Map>', self._restore_mapped_view, add='+')
+        self._display.bind('<Unmap>', self._save_unmapped_view, add='+')
         self._hint = label(self._body, '', size=9, color=C['muted'], anchor='w', justify='left', wraplength=210)
         self._hint.pack(fill='x', padx=(10, 0), pady=(2, 0))
         self._body.bind('<Configure>', self._wrap_hint, add='+')
@@ -48,6 +53,7 @@ class ReasoningPanel(tk.Frame):
         incoming = text[:REASONING_LIMIT - len(self._text)]
         if incoming:
             self._text += incoming
+            self._appended = True
             self._has_content = self._has_content or bool(incoming.strip())
             self._finished = False
             if self._has_content and self._pending is None:
@@ -83,6 +89,23 @@ class ReasoningPanel(tk.Frame):
         if int(self._hint.cget('wraplength')) != width:
             self._hint.configure(wraplength=width)
 
+    def _update_scrollbar(self, first, last):
+        self._scrollbar.set(first, last)
+        overflow = float(first) > 0 or float(last) < 1
+        shown = bool(self._scrollbar.winfo_manager())
+        if overflow and not shown:
+            self._scrollbar.grid(row=0, column=2, sticky='ns')
+        elif shown and not overflow:
+            self._scrollbar.grid_remove()
+
+    def _restore_mapped_view(self, _event):
+        if self._following:
+            self._display.see('end-1c')
+
+    def _save_unmapped_view(self, _event):
+        if self._body.winfo_manager():
+            self._following = self._display.yview()[1] >= 1
+
     def _flush(self):
         self._pending = None
         header_shown = bool(self._header.winfo_manager())
@@ -94,14 +117,21 @@ class ReasoningPanel(tk.Frame):
             status = '已接收' if self._finished else '接收中'
             heading = f'模型思考 · {status}' if self.expanded else f'模型思考 · {status} · 展开'
             if self._header.value != heading:
-                self._header.configure(text=heading, icon=None if self.expanded else 'chevron_down')
+                self._header.configure(text=heading, icon='chevron_up' if self.expanded else 'chevron_down')
             if not header_shown:
                 self._header.pack(anchor='w')
         elif header_shown:
             self._header.pack_forget()
 
+        if body_shown:
+            self._following = self._display.yview()[1] >= 1
+
         if body_visible:
-            if self._replace_display or self._drawn_length < len(self._text):
+            content_changed = self._replace_display or self._drawn_length < len(self._text)
+            if not self._drawn_length and self._finished and not self._appended:
+                self._following = False
+            if content_changed:
+                anchor = self._display.index('@0,0') if self._replace_display and not self._following else None
                 self._display.configure(state='normal')
                 if self._replace_display:
                     self._display.delete('1.0', 'end')
@@ -110,6 +140,8 @@ class ReasoningPanel(tk.Frame):
                 self._display.insert('end', self._text[self._drawn_length:])
                 self._display.configure(state='disabled')
                 self._drawn_length = len(self._text)
+                if anchor is not None:
+                    self._display.yview(anchor)
             hint = '模型返回的说明，仅供参考，以实际结果为准。'
             if len(self._text) == REASONING_LIMIT:
                 hint += f'已达到 {REASONING_LIMIT:,} 字符的显示上限。'
@@ -118,6 +150,8 @@ class ReasoningPanel(tk.Frame):
                 resized = True
             if not body_shown:
                 self._body.pack(fill='x')
+            if self._following and (content_changed or not body_shown):
+                self._display.see('end-1c')
         elif body_shown:
             self._body.pack_forget()
 

@@ -49,13 +49,10 @@ class TrainingIntegrationTests(unittest.TestCase):
     def test_published_result_appears_in_existing_client_and_loads_with_base(self):
         self.install_fixture('engine-cpu')
         base = self.install_fixture(BASE_MODEL_ID)
-        menu = Mock()
         app = ClientApp.__new__(ClientApp)
         app.root, app.model_button, app.api_settings = Mock(), Mock(), Mock()
         app.sessions, app.status, app.refresh_capabilities, app.select_page = Mock(), Mock(), Mock(), Mock()
         app.manager, app.busy, app.backend, app.selected_model = self.client_manager, False, 'local', None
-        app.model_button.winfo_rootx.return_value = 10
-        app.model_button.winfo_rooty.return_value = 20
         app.api_settings.public.return_value = {'model': 'fixture'}
 
         trainer = TrainerApp.__new__(TrainerApp)
@@ -69,12 +66,15 @@ class TrainingIntegrationTests(unittest.TestCase):
         title = self.trainer_manager.catalog[identity]['title']
         self.assertIn(title, trainer.status.set.call_args.args[0])
         self.assertNotIn(identity, self.client_manager.catalog)
-        with patch('client_app.tk.Menu', return_value=menu):
+        with patch('client_app.ActionPopover') as popover:
             app.model_menu()
-        command, = [call.kwargs['command'] for call in menu.add_command.call_args_list
-                    if call.kwargs['label'] == title]
+        popover.return_value.open.assert_called_once_with(app.model_button)
+        sections = popover.call_args.args[2]
+        option, = (option for _, rows in sections for option in rows if option.key == identity)
+        self.assertEqual(option.title, title)
+        self.assertEqual(option.status, '已下载')
         with patch('qwen_chat.shutdown'):
-            command()
+            option.command()
         self.assertEqual(app.selected_model, identity)
         app.sessions.set.assert_any_call('client_model', identity)
 

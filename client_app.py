@@ -1,4 +1,4 @@
-"""Free AI client: conversations and optional capabilities, without a training workspace."""
+"""Free AI: conversations, optional capabilities and an embedded training workspace."""
 import json
 import logging
 import os
@@ -6,8 +6,6 @@ import queue
 import re
 import shutil
 import sqlite3
-import subprocess
-import sys
 import threading
 import time
 import tkinter as tk
@@ -19,6 +17,8 @@ from capability_manager import PackageManager
 from model_catalog import chat_models, is_chat_model, model_name
 from app_skills import skill_catalog, get_skill, execute_skill
 from api_settings import APISettings
+from conversation_popovers import (ActionPopover, answer_options, attachment_options,
+                                   capability_options, context_options, model_options, skill_options)
 from desktop_app import DesktopApp as ExistingActions, size_text
 from epistemology import KnowledgeStore
 from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers,
@@ -30,6 +30,10 @@ from ui_preferences import TEXT_SIZES, load_text_size, save_text_size
 
 
 BUSY_DRAFT_HINT = '当前任务结束后再发送。你可以继续编辑草稿。'
+MEMORY_READ_NOTICE = r'\[长期记忆\] 本轮向模型提供了 [1-9][0-9]* 条记忆作为参考。'
+LEGACY_MEMORY_NOTICE = re.compile(
+    rf'(?:\n\n(?:{MEMORY_READ_NOTICE}|\[长期记忆\] AI 已记下：[^\r\n]+。可在“长期记忆”查看并核实。))+\Z'
+)
 
 
 class ClientApp(ExistingActions):
@@ -41,6 +45,14 @@ class ClientApp(ExistingActions):
         root._free_ai_display_scale = self.density
         px = self.px
         self.sessions = Sessions(ARTIFACTS)
+        try:
+            self.ai_profile = self.sessions.ai_profile(self.sessions.get('client_active_ai', 'freeai'))
+        except ValueError:
+            self.ai_profile = self.sessions.ai_profile()
+        self.ai_id = self.ai_profile['id']
+        self.draft_ai_id = self.ai_id
+        self._ai_panel = None
+        self._knowledge_stores = {}
         self.theme = self.sessions.get('client_theme', 'light')
         if self.theme not in CLIENT_SKINS.values():
             self.theme = 'light'
@@ -50,7 +62,7 @@ class ClientApp(ExistingActions):
         self.events, self.buttons = queue.Queue(), []
         self.busy, self.cancellable, self.downloading = False, False, None
         self.generation_cancel, self.download_cancel = threading.Event(), threading.Event()
-        self.manager, self.knowledge = PackageManager(), KnowledgeStore()
+        self.manager, self.knowledge = PackageManager(), self.knowledge_for_ai(self.ai_id)
         from agent_memory import AgentMemoryStore
         self.personal_memory = AgentMemoryStore()
         self.api_settings = APISettings(ARTIFACTS)
@@ -67,18 +79,22 @@ class ClientApp(ExistingActions):
         self.draft_session_id = None
         self._saved_draft = self._draft_save_id = self._composer_size_id = None
         self._memory_drawer = self._closing = False
+        self._pending_memory_activity = {}
         self.history, self.last_answer, self.streamed = [], '', ''
         self._reasoning_views, self._plain_reasoning_current = [], None
         self._plain_reasoning_buffer = ''
         self._reasoning_resizing = False
-        self.image_path, self.training_process = None, None
+        self.image_path = None
+        self.trainer = None
+        self._training_active = False
+        self._trainer_status_trace = None
         self.tool_mode = tk.BooleanVar(value=False)
         self.last_tool_result = None
         self.context = tk.StringVar(value=self.sessions.get('context', next(iter(CONTEXTS))))
         if self.context.get() not in CONTEXTS:
             self.context.set(next(iter(CONTEXTS)))
         self.status = tk.StringVar(value='当前使用 API；发送时会将当前对话交给所填服务商。' if self.backend == 'api'
-                                  else '先下载模型或连接 API，也可以直接使用本机小工具。' if not self.selected_model else '模型按需加载，打开应用不会启动推理。')
+                                  else '先下载模型或连接 API，也可以直接使用本机小工具。' if not self.selected_model else '模型按需加载；记忆算法可在空闲时自动评价经验。')
         self.model_state = tk.StringVar(value='未启用模型')
         self.send_key, self.shortcut_keys = load_shortcut_preferences(self.sessions)
         self.chat_hint = tk.StringVar(value=shortcut_hint(self.send_key))
@@ -98,6 +114,9 @@ class ClientApp(ExistingActions):
         brand_button.pack(side='left', padx=(0, px(9)))
         self.brand_label = label(brand, 'Free AI', size=19, bold=True, color=C.get('brand', C['text']))
         self.brand_label.pack(side='left')
+        self.ai_button = FlatButton(self.sidebar, self.ai_profile['name'] + ' ▾', self.open_ai_identities,
+            icon='memory', variant='secondary', anchor='w', height=40, font_size=11, radius=12)
+        self.ai_button.pack(fill='x', padx=px(16), pady=(0, px(10)))
         self.new_chat_button = FlatButton(self.sidebar, '新对话', self.new_conversation,
             icon='plus', variant='selected', anchor='w', height=42, font_size=11, radius=12)
         self.new_chat_button.pack(fill='x', padx=px(16), pady=(0, px(16)))
@@ -108,6 +127,9 @@ class ClientApp(ExistingActions):
             variant='ghost', anchor='w', height=40, font_size=11).pack(fill='x', padx=px(16), pady=px(2))
         FlatButton(self.sidebar, '长期记忆', self.open_memory, icon='memory',
             variant='ghost', anchor='w', height=40, font_size=11).pack(fill='x', padx=px(16), pady=px(2))
+        self.training_nav_button = FlatButton(self.sidebar, '训练工作台', self.open_training, icon='sparkle',
+            variant='ghost', anchor='w', height=40, font_size=11)
+        self.training_nav_button.pack(fill='x', padx=px(16), pady=px(2))
         bottom = tk.Frame(self.sidebar, bg=C['side'])
         bottom.pack(side='bottom', fill='x', padx=px(14), pady=px(18))
         FlatButton(bottom, '设置', lambda: self.select_page(2), icon='settings', variant='ghost',
@@ -144,7 +166,7 @@ class ClientApp(ExistingActions):
         self.progress = ttk.Progressbar(main, mode='indeterminate', length=30)
         self.host = tk.Frame(main, bg=C['bg'])
         self.host.pack(fill='both', expand=True)
-        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(3)]
+        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(4)]
         self.current_page = 0
         self.build_chat(self.pages[0])
         from project_chat import ProjectConversation
@@ -154,10 +176,13 @@ class ClientApp(ExistingActions):
         self.build_capabilities(self.pages[1])
         self.build_settings(self.pages[2])
         self.refresh_recent()
-        active = self.sessions.get(ACTIVE_DRAFT_SESSION)
+        active = self.sessions.get('client_ai_session:' + self.ai_id)
+        if active is None and self.ai_id == 'freeai':
+            active = self.sessions.get(ACTIVE_DRAFT_SESSION)
         if active == '':
             self.load_conversation(None)
-        elif isinstance(active, str) and self.sessions.has_session(active):
+        elif (isinstance(active, str) and self.sessions.has_session(active)
+              and self.sessions.session_agent(active) == self.ai_id):
             self.load_conversation(active)
         elif self.recent_rows:
             self.load_conversation(self.recent_rows[0][0])
@@ -173,11 +198,86 @@ class ClientApp(ExistingActions):
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.report_callback_exception = self.callback_error
         self.poll_id = root.after(60, self.poll)
+        from memory_algorithm_auto import MemoryAlgorithmAutomation
+        self.memory_automation = MemoryAlgorithmAutomation(self)
 
     def px(self, value):
         return round(value * self.density)
 
+    def knowledge_for_ai(self, agent_id):
+        if agent_id not in self._knowledge_stores:
+            self.sessions.ai_profile(agent_id)
+            path = None if agent_id == 'freeai' else ARTIFACTS / 'agent' / 'identities' / agent_id / 'knowledge.sqlite3'
+            self._knowledge_stores[agent_id] = KnowledgeStore(path)
+        return self._knowledge_stores[agent_id]
+
+    def can_change_ai(self):
+        automation = getattr(self, 'memory_automation', None)
+        if self.busy or (automation is not None and (automation.running or automation._probing)):
+            self.status.set('当前任务结束后再切换或编辑 AI，避免记忆保存到其他身份。')
+            return False
+        return True
+
+    def open_ai_identities(self):
+        if not self.can_change_ai():
+            return
+        if self._ai_panel is not None and self._ai_panel.winfo_exists():
+            if self._ai_panel.opened:
+                self._ai_panel.close(restore_focus=True)
+                return
+            self._ai_panel.destroy()
+        from ai_identity_panel import AIIdentityPanel
+        self._ai_panel = AIIdentityPanel(self)
+        self._ai_panel.open(self.ai_button)
+
+    def select_ai(self, agent_id):
+        if not self.can_change_ai():
+            return False
+        try:
+            self.sessions.ai_profile(agent_id)
+            active = self.sessions.get('client_ai_session:' + agent_id, '')
+            if not (isinstance(active, str) and active and self.sessions.has_session(active)
+                    and self.sessions.session_agent(active) == agent_id):
+                active = None
+            if not self.load_conversation(active, agent_id=agent_id):
+                return False
+        except (sqlite3.Error, OSError, ValueError):
+            self.status.set('无法切换 AI，当前对话和草稿仍保留。')
+            return False
+        self.select_page(0)
+        self.status.set('正在与 ' + self.ai_profile['name'] + ' 交流 · 新对话会沿用它的长期记忆。')
+        return True
+
+    def refresh_ai_identity(self):
+        self.ai_profile = self.sessions.ai_profile(self.ai_id)
+        name = self.ai_profile['name']
+        self.ai_button.configure(text=name + ' ▾')
+        self.hero_title.configure(text='与 ' + name + ' 继续交流')
+        self.hero_subtitle.configure(text='新对话，也可以延续共同经历。')
+        self.memories.refresh()
+
+    def record_shared_experience(self, message, answer, *, session_id, turn_key, agent_id,
+                                 workspace='', allowed=False, status='replied', mode='chat'):
+        if not allowed or self.generation_cancel.is_set():
+            return ''
+        try:
+            if self.sessions.session_agent(session_id) != agent_id:
+                raise ValueError('经历的身份与原对话不一致。')
+            from shared_experience import record_shared_experience
+            saved = record_shared_experience(self.personal_memory, message, answer, agent_id=agent_id,
+                session_id=session_id, turn_key=turn_key, workspace=workspace, status=status, mode=mode)
+            if saved:
+                self.memories.refresh()
+                return '\n\n[共同经历] 已记下这次交流，可在“长期记忆”查看、核实或删除。'
+        except Exception:
+            logging.exception('Unable to save shared experience')
+            return '\n\n[共同经历] 本次经历未能保存，对话记录仍然保留。'
+        return ''
+
     def select_page(self, index):
+        self._close_active_popover()
+        if index == 3:
+            self._ensure_training()
         if index == 2 and self.current_page != 2:
             self._sidebar_before_settings = bool(self.sidebar.winfo_manager())
             self.sidebar.pack_forget()
@@ -192,7 +292,13 @@ class ClientApp(ExistingActions):
         else:
             self.back_to_chat_button.pack(side='left', padx=(0, self.px(10)), before=self.sidebar_button)
         self.models_nav_button.configure(variant='selected' if index == 1 else 'ghost')
-        self.page_title.set(dict(self.recent_rows).get(self.session_id, '新的对话') if index == 0 else ['对话', '能力中心', '设置'][index])
+        self.training_nav_button.configure(variant='selected' if index == 3 else 'ghost')
+        self.page_title.set(dict(self.recent_rows).get(self.session_id, '新的对话') if index == 0 else ['对话', '能力中心', '设置', '训练工作台'][index])
+        if index == 3:
+            self.footer.pack_forget()
+            self.trainer.on_show()
+        elif not self.footer.winfo_manager():
+            self.footer.pack(side='bottom', fill='x', padx=self.px(24), pady=(self.px(2), self.px(7)), before=self.host)
         if index == 0:
             self.layout_chat()
         elif index == 2 and hasattr(self, 'settings_panel'):
@@ -235,8 +341,10 @@ class ClientApp(ExistingActions):
              highlightthickness=0, padx=20, pady=12, font=ui_font(self.root, 12), spacing1=2, spacing2=6, spacing3=5,
              selectbackground=C['selection_bg'], selectforeground=C['selection_fg'], state='disabled', height=8)
         self.transcript.pack(side='left', fill='both', expand=True)
+        from chat_scroll import ChatScroll
+        self.chat_scroll = ChatScroll(self.transcript)
         self.transcript.configure(yscrollcommand=self._transcript_scrolled)
-        transcript_scroll.configure(command=self.transcript.yview)
+        transcript_scroll.configure(command=self.chat_scroll.scroll)
         self.transcript.tag_configure('user', font=ui_font(self.root, 10, bold=True), foreground=C['accent'], spacing1=22, spacing3=10)
         self.transcript.tag_configure('assistant', foreground=C.get('secondary', C['muted']), font=ui_font(self.root, 10, bold=True), spacing1=24, spacing3=10)
         self.transcript.tag_configure('md_marker', elide=True)
@@ -244,6 +352,7 @@ class ClientApp(ExistingActions):
         self.transcript.tag_configure('md_heading', font=ui_font(self.root, 15, bold=True), spacing1=12, spacing3=6)
         self.transcript.tag_configure('md_bold', font=ui_font(self.root, 12, bold=True))
         self.transcript.tag_configure('md_code', font=ui_font(self.root, 11, family='Consolas'), background=C['side'], spacing1=2, spacing3=2)
+        self.transcript.tag_configure('answer_heading', font=ui_font(self.root, 12, bold=True), spacing1=6, spacing3=5)
         self.context_bar = tk.Frame(self.chat_stack, bg=C['bg'])
         self.context_bar.pack(fill='x', padx=6, pady=(0, 10))
         self.composer = RoundedFrame(self.chat_stack, bg=C['input'], radius=24, padding=(18, 14), border=C['line'])
@@ -330,9 +439,26 @@ class ClientApp(ExistingActions):
             self.transcript_scroll.pack(side='right', fill='y', before=self.transcript)
         elif not needed and self.transcript_scroll.winfo_manager():
             self.transcript_scroll.pack_forget()
+        self.chat_scroll.view_changed(first, last)
+
+    def write(self, widget, value, append=False):
+        if widget is not getattr(self, 'transcript', None):
+            return super().write(widget, value, append)
+        widget.configure(state='normal')
+        try:
+            if not append:
+                self.chat_scroll.reset()
+                widget.delete('1.0', 'end')
+            widget.insert('end', value)
+        finally:
+            widget.configure(state='disabled')
+        self.chat_scroll.changed(content=bool(value))
 
     def apply_text_layout(self):
         scale = text_scale(self.root)
+        if hasattr(self, 'text_size_choice'):
+            current_size = getattr(self.root, '_free_ai_text_size', 'normal')
+            self.text_size_choice.set(next(name for name, value in TEXT_SIZES.items() if value == current_size))
         self._layout_sidebar()
         if hasattr(self, 'settings_panel'):
             self.settings_panel.navigation.configure(width=round(156 * scale))
@@ -356,7 +482,7 @@ class ClientApp(ExistingActions):
                 save_text_size(choice)
                 set_text_size(self.root, choice)
                 self.apply_text_layout()
-                self.status.set('文字大小已更新。训练端下次打开也会使用这个大小。')
+                self.status.set('文字大小已更新，聊天和训练工作台共用此设置。')
             except (OSError, ValueError) as exc:
                 self.status.set('无法保存文字大小：' + str(exc))
 
@@ -431,6 +557,7 @@ class ClientApp(ExistingActions):
             self.layout_chat()
 
     def _sync_composer_activity(self):
+        self._close_active_popover()
         if self.busy:
             self.busy_draft_label.pack(fill='x', pady=(4, 0))
         else:
@@ -542,6 +669,21 @@ class ClientApp(ExistingActions):
 
     def open_memory(self):
         self.memories.toggle()
+        self._refresh_memory_activity()
+
+    def _refresh_memory_activity(self):
+        if self.memories.opened and self.current_page == 0:
+            activity = self._pending_memory_activity.pop(self.ai_id, '')
+            if activity:
+                self.memories.notice.set(activity)
+        self.memory_button.configure(text='长期记忆 · 有更新' if self.ai_id in self._pending_memory_activity else '长期记忆')
+
+    def record_memory_activity(self, notice):
+        messages = [part.removeprefix('[长期记忆] ') for part in notice.strip().split('\n\n')
+                    if part and not re.fullmatch(MEMORY_READ_NOTICE, part)]
+        if messages:
+            self._pending_memory_activity[self.ai_id] = '\n'.join(messages)
+            self._refresh_memory_activity()
 
     def toggle_project_details(self):
         if not self.project.enabled.get():
@@ -645,7 +787,7 @@ class ClientApp(ExistingActions):
         if value == self._saved_draft:
             return True
         try:
-            self.sessions.save_draft(self.draft_session_id, *value)
+            self.sessions.save_draft(self.draft_session_id, *value, agent_id=self.draft_ai_id)
         except (sqlite3.Error, OSError, ValueError):
             self.status.set('草稿未能保存，当前输入仍保留。请检查数据目录后重试。')
             return False
@@ -682,6 +824,7 @@ class ClientApp(ExistingActions):
             self.skill.set(skill_id)
             self.skill_button.configure(text=get_skill(skill_id)['title'] + ' ▾')
         self.draft_session_id = identity
+        self.draft_ai_id = self.ai_id
         self._replace_draft_text(text)
         self._refresh_draft_attachments()
         self._saved_draft = (text, self.image_path, self.skill_file, self.skill.get())
@@ -690,6 +833,7 @@ class ClientApp(ExistingActions):
         """Reset the editor after the message and draft consumption commit together."""
         self._cancel_draft_save()
         self.draft_session_id = self.session_id
+        self.draft_ai_id = self.ai_id
         self._replace_draft_text('')
         self.image_path = self.skill_file = None
         self._refresh_draft_attachments()
@@ -702,23 +846,30 @@ class ClientApp(ExistingActions):
         self.input.insert(position, ('\n\n' if position == 'end-1c' else '') + text)
         self.input.focus_set()
 
+    def _close_active_popover(self):
+        popover = getattr(self.root, '_free_ai_popover', None)
+        if popover is not None:
+            popover.close()
+
+    def _show_conversation_popover(self, anchor, title, build_options, *, build_args=(), **kwargs):
+        option_key = (build_options, build_args)
+        previous = getattr(self, '_conversation_popover', None)
+        if previous is not None:
+            old_anchor, old_options, panel = previous
+            if panel.opened and old_anchor is anchor and old_options == option_key:
+                panel.close(restore_focus=True)
+                return panel
+        sections = build_options(self, *build_args)
+        if previous is not None:
+            panel.destroy()
+        panel = ActionPopover(self.root, title, sections, **kwargs)
+        self._conversation_popover = (anchor, option_key, panel)
+        panel.open(anchor)
+        return panel
+
     def attachment_menu(self):
-        menu = tk.Menu(self.root, tearoff=0)
-        for title, action in [('添加文字资料', self.attach_text), ('添加图片', self.attach_image),
-                              ('选择 CSV 文件做统计', self.choose_skill_file),
-                              ('让助手分析 CSV', lambda: self.choose_skill_file(assistant=True)),
-                              ('移除已选文件', self.clear_attachments),
-                              ('录音转成文字', self.attach_audio), ('画一张图', self.draw_image)]:
-            menu.add_command(label=title, command=action)
-        if self.image_path and self.skill_file:
-            menu.add_command(label='仅移除图片', command=lambda: self._remove_draft_attachment('image_path'))
-            menu.add_command(label='仅移除 CSV', command=lambda: self._remove_draft_attachment('skill_file'))
-        menu.add_separator()
-        self.project.menu_assistant_enabled.set(self.project.assistant_enabled.get())
-        menu.add_checkbutton(label='自动使用工具', variable=self.project.menu_assistant_enabled,
-                             command=self.project.save_assistant_permission,
-                             state='disabled' if self.busy or self.project.enabled.get() else 'normal')
-        menu.tk_popup(self.add_button.winfo_rootx(), self.add_button.winfo_rooty()+38)
+        return self._show_conversation_popover(self.add_button, '附件与工具', attachment_options,
+            icon='plus', subtitle='添加资料，或使用本机音频和图片工具。')
 
     def mode_changed(self):
         if self.tool_mode.get() and self.project.enabled.get():
@@ -755,21 +906,8 @@ class ClientApp(ExistingActions):
         self.model_button.configure(text=model_name(self.manager.catalog, self.selected_model) if self.selected_model else '选择模型')
 
     def model_menu(self):
-        self.manager.refresh_trained_models()
-        menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label=('✓ ' if self.backend == 'api' else '') + '联网 API · ' + self.api_settings.public()['model'], command=self.enable_api)
-        menu.add_command(label='配置 API 连接', command=self.show_api_settings)
-        menu.add_separator()
-        for spec in chat_models(self.manager.catalog):
-            identity = spec['id']
-            ready = self.manager.ready(identity)
-            title = ('✓ ' if self.backend == 'local' and identity == self.selected_model else '') + model_name(self.manager.catalog, identity)
-            suffix = '' if ready else (' · 需要检查文件' if spec.get('local_training') else ' · 未下载')
-            menu.add_command(label=title + suffix,
-                command=(lambda i=identity: self.enable_model(i)) if ready else lambda: self.show_capabilities('models'))
-        menu.add_separator()
-        menu.add_command(label='查看全部模型与下载大小', command=lambda: self.show_capabilities('models'))
-        menu.tk_popup(self.model_button.winfo_rootx(), self.model_button.winfo_rooty()+36)
+        return self._show_conversation_popover(self.model_button, '选择模型', model_options, icon='grid',
+            subtitle='选择本机模型，或通过联网 API 对话。', search='搜索模型')
 
     def show_api_settings(self):
         self.select_page(2)
@@ -815,15 +953,8 @@ class ClientApp(ExistingActions):
         self.status.set('已切回本机模式。选择已下载的模型后再发送，也可以直接使用本机小工具。')
 
     def skill_menu(self, anchor=None):
-        menu = tk.Menu(self.root, tearoff=0)
-        for spec in skill_catalog():
-            menu.add_command(label=('✓ ' if self.skill.get() == spec['id'] else '') + spec['title'] +
-                             (' · 无需模型' if spec['kind'] == 'tool' else ''),
-                             command=lambda i=spec['id']: self.select_skill(i))
-        menu.add_separator()
-        menu.add_command(label='查看技能说明', command=lambda: self.show_capabilities('skills'))
-        anchor = anchor or self.skill_button
-        menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
+        return self._show_conversation_popover(anchor or self.skill_button, '选择技能', skill_options,
+            icon='sparkle', subtitle='按当前任务选择合适的技能。', search='搜索技能')
 
     def select_skill(self, identity):
         if self.busy:
@@ -878,7 +1009,7 @@ class ClientApp(ExistingActions):
             self.status.set('当前任务结束后再选择模型。')
             return
         if not is_chat_model(self.manager.catalog, identity):
-            self.status.set('请选择聊天模型，训练模型在独立训练端管理。')
+            self.status.set('请选择聊天模型，训练模型在左侧“训练工作台”管理。')
             return
         if not self.manager.ready(identity):
             self.show_capabilities('models')
@@ -919,33 +1050,18 @@ class ClientApp(ExistingActions):
                         else '模型已释放。已选择的模型会在下次发送消息时加载。')
 
     def answer_menu(self):
-        menu = tk.Menu(self.root, tearoff=0)
-        state = 'disabled' if self.busy else 'normal'
-        menu.add_command(label='对话长度…', state=state, command=lambda: self.context_menu(self.more_button))
-        if not self.project.enabled.get():
-            menu.add_command(label='选择技能…', state=state, command=lambda: self.skill_menu(self.more_button))
-        menu.add_separator()
-        ready = 'normal' if self.last_answer and not self.busy else 'disabled'
-        for title, action in [('复制回答', self.copy_answer), ('保存回答', self.export_answer),
-                              ('读给我听', self.read_aloud), ('纠正这次回答', self.open_epistemology)]:
-            menu.add_command(label=title, command=action, state=ready)
-        if self.last_tool_result:
-            menu.add_command(label='查看实际执行记录', command=lambda: self.show_details('实际执行记录', self.last_tool_result))
-        menu.tk_popup(self.more_button.winfo_rootx(), self.more_button.winfo_rooty()+36)
+        return self._show_conversation_popover(self.more_button, '更多操作', answer_options, icon='more')
 
     def context_menu(self, anchor=None):
-        menu = tk.Menu(self.root, tearoff=0)
-        for value in CONTEXTS:
-            menu.add_radiobutton(label=value, variable=self.context, value=value, command=self.change_context)
-        anchor = anchor or self.context_button
-        menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
+        return self._show_conversation_popover(anchor or self.context_button, '对话长度', context_options,
+            icon='book', subtitle='下次回答时生效，较长的上下文会占用更多内存。', width=420)
 
     def change_context(self, event=None):
         super().change_context(event)
         self.context_button.configure(text=self.context.get().split(' · ')[0] + ' ▾')
 
     def refresh_recent(self):
-        self.recent_rows = self.sessions.recent()
+        self.recent_rows = self.sessions.recent(agent_id=self.ai_id)
         if hasattr(self, 'page_title') and self.current_page == 0:
             self.page_title.set(dict(self.recent_rows).get(self.session_id, '新的对话'))
         for child in self.recent_area.body.winfo_children():
@@ -991,22 +1107,44 @@ class ClientApp(ExistingActions):
         if self.load_conversation(identity):
             self.select_page(0)
 
-    def load_conversation(self, identity):
+    def load_conversation(self, identity, *, agent_id=None):
+        self._close_active_popover()
         if not self.flush_draft():
             return False
         try:
-            draft = self.sessions.draft(identity)
+            target_ai = self.sessions.session_agent(identity) if identity else agent_id or self.ai_id
+            if target_ai != self.ai_id and not self.can_change_ai():
+                return False
+            profile = self.sessions.ai_profile(target_ai)
+            knowledge = self.knowledge_for_ai(target_ai)
+            draft = self.sessions.draft(identity, agent_id=target_ai)
             history = self.sessions.messages(identity) if identity else []
             reasoning_rows = self.sessions.reasoning(identity) if identity else {}
+            memory_notices = self.sessions.memory_notices(identity) if identity else {}
             self.sessions.set(ACTIVE_DRAFT_SESSION, identity if identity is not None else '')
+            self.sessions.set('client_active_ai', target_ai)
+            self.sessions.set('client_ai_session:' + target_ai, identity if identity is not None else '')
         except (sqlite3.Error, OSError, ValueError):
             self.status.set('无法读取对话草稿，当前输入仍保留。')
             return False
+        changed_ai = self.ai_id != target_ai
+        self.ai_id, self.ai_profile, self.knowledge = target_ai, profile, knowledge
+        if changed_ai:
+            self.memories.rows.clear()
+            self.memories.listbox.delete(0, 'end')
+            self.memories.new()
+            self.memories.retrieval.reset()
+            automation = getattr(self, 'memory_automation', None)
+            if automation is not None:
+                automation._store = None
+            if self.trainer is not None:
+                self.trainer.switch_knowledge(knowledge)
         self.session_id = identity
+        self.chat_scroll.reset()
         self.history = history
         self.last_episode = None
         self.last_tool_result = None
-        self.last_answer = next((m['content'] for m in reversed(self.history) if m['role'] == 'assistant'), '')
+        self.last_answer = ''
         self._restore_draft(identity, draft)
         project_rows = self.project.load(identity)
         self._plain_reasoning_current = None
@@ -1015,19 +1153,31 @@ class ClientApp(ExistingActions):
         self._reasoning_views.clear()
         self.write(self.transcript, '')
         for index, message in enumerate(self.history):
-            self.append_heading('你' if message['role'] == 'user' else 'Free AI', message['role'])
+            if message['role'] == 'user':
+                self.append_heading('你', 'user')
+                self.write(self.transcript, message['content'] + '\n\n', True)
+                continue
+            self.append_heading(self.ai_profile['name'], 'assistant')
+            notice, mark = memory_notices.get(index), None
             if index in project_rows:
-                self.project.restore(project_rows[index])
+                card = self.project.restore(project_rows[index])
+                notice, mark = card.result.get('memory_notice'), card.answer_mark
             elif index in reasoning_rows:
                 panel = self._mount_reasoning_view()
                 panel.set_text(reasoning_rows[index])
                 panel.finish()
-            self.write(self.transcript, message['content'] + '\n\n', True)
+            content = message['content']
+            if notice is None and (suffix := LEGACY_MEMORY_NOTICE.search(content.rstrip('\r\n'))):
+                content = content[:suffix.start()]
+            self.last_answer = content
+            self.start_answer(mark)
+            self.finish_answer(content)
         self.update_placeholder()
         self.refresh_recent()
         self.layout_chat()
         self.format_transcript()
-        self.memories.refresh()
+        self.refresh_ai_identity()
+        self._refresh_memory_activity()
         return True
 
     def _mount_reasoning_view(self, index='end-1c'):
@@ -1042,6 +1192,7 @@ class ClientApp(ExistingActions):
         self.transcript.insert(position + ' + 1 chars', '\n')
         self.transcript.configure(state='disabled')
         self._resize_reasoning_views()
+        self.chat_scroll.changed(content=True)
         return panel
 
     def _resize_reasoning_views(self):
@@ -1058,6 +1209,7 @@ class ClientApp(ExistingActions):
                     wrapper.configure(height=panel.winfo_reqheight() + 6)
         finally:
             self._reasoning_resizing = False
+        self.chat_scroll.changed()
 
     def _show_plain_reasoning(self, text):
         if not isinstance(text, str) or not text or self.pending_chat is None:
@@ -1072,6 +1224,7 @@ class ClientApp(ExistingActions):
         else:
             self._plain_reasoning_current.append(text)
         self.chat_hint.set('模型正在返回思考内容…')
+        self.chat_scroll.changed(content=True)
 
     def save_interrupted_answer(self, reason):
         if self.pending_chat is None:
@@ -1080,10 +1233,12 @@ class ClientApp(ExistingActions):
         if panel:
             panel.finish()
         self.last_answer = (self.streamed.rstrip() + '\n\n' if self.streamed else '') + '[' + reason + ']'
+        self.finish_answer(self.last_answer, streamed=True)
         self.sessions.append(self.pending_chat, 'assistant', self.last_answer,
-                             reasoning=panel.text if panel else None)
+                             reasoning=panel.text if panel else None, memory_notice='')
         self.history.append({'role': 'assistant', 'content': self.last_answer})
         self.pending_chat = None
+        self.format_transcript()
 
     def format_transcript(self):
         # Style the existing text in place: copying, persistence and undo still use its exact source.
@@ -1099,6 +1254,8 @@ class ClientApp(ExistingActions):
                 text.tag_add('cjk', f'{number}.0', f'{number}.end')
             if number in user_lines or number in assistant_lines:
                 assistant, code = number in assistant_lines, False
+                continue
+            if 'answer_heading' in text.tag_names(f'{number}.0'):
                 continue
             if not assistant:
                 continue
@@ -1124,9 +1281,41 @@ class ClientApp(ExistingActions):
         self.transcript.configure(state='normal')
         self.transcript.insert('end', text + '\n', role)
         self.transcript.configure(state='disabled')
+        self.chat_scroll.changed(content=True)
+
+    def start_answer(self, mark=None):
+        self.append_heading('回答', 'answer_heading')
+        if mark is not None:
+            self.transcript.mark_set(mark, 'end-1c')
+            self.transcript.mark_gravity(mark, 'left')
+
+    def finish_answer(self, content, *, memory_notice='', streamed=False):
+        text = self.transcript
+        content = content.strip('\r\n')
+        text.configure(state='normal')
+        try:
+            if streamed and self.streamed != content:
+                text.delete('plain_answer_start', 'end-1c')
+            if not streamed or self.streamed != content:
+                text.insert('end', content, ())
+            if streamed:
+                text.mark_unset('plain_answer_start', 'reasoning_insert')
+            text.insert('end', '\n\n', ())
+        finally:
+            text.configure(state='disabled')
+        if memory_notice:
+            self.record_memory_activity(memory_notice)
+        self.chat_scroll.changed(content=True)
 
     def send_or_stop(self):
         self.stop_generation() if self.busy else self.send_chat()
+
+    def stop_generation(self):
+        if self._training_active and self.trainer is not None:
+            self.trainer.stop_training()
+            self.status.set(self.trainer.status.get())
+            return
+        super().stop_generation()
 
     def send_chat(self):
         if self.busy:
@@ -1198,32 +1387,40 @@ class ClientApp(ExistingActions):
         tool_mode = self.tool_mode.get()
         personal_options = self.memories.snapshot(self.backend)
         model_id = self.selected_model
+        ai_id, ai_profile = self.ai_id, dict(self.ai_profile)
+        knowledge = self.knowledge
         try:
-            identity = self.session_id or self.sessions.create()
+            identity = self.session_id or self.sessions.create(agent_id=ai_id)
             self.project.save_settings(session_id=identity)
-            self.sessions.append(identity, 'user', message, draft_from=self.draft_session_id)
+            self.sessions.append(identity, 'user', message, draft_from=self.draft_session_id,
+                                 draft_agent_id=self.draft_ai_id)
+            self.sessions.set('client_ai_session:' + ai_id, identity)
         except (sqlite3.Error, OSError, ValueError):
             self.status.set('消息未能保存，草稿仍保留。请检查数据目录后重试。')
             return
         self.session_id = identity
+        self.chat_scroll.jump_to_latest()
         self.clear_submitted_draft()
         self.pending_chat, self.streamed = identity, ''
         self.last_episode, self.last_tool_result = None, None
         self.history.append({'role': 'user', 'content': message})
         self.append_heading('你', 'user')
         self.write(self.transcript, message + '\n\n', True)
-        self.append_heading('Free AI', 'assistant')
+        self.append_heading(ai_profile['name'], 'assistant')
         self._plain_reasoning_current = None
         self._plain_reasoning_buffer = ''
         self.transcript.mark_set('reasoning_insert', 'end-1c')
         self.transcript.mark_gravity('reasoning_insert', 'left')
+        self.start_answer('plain_answer_start')
         self.layout_chat()
         self.refresh_recent()
         self.chat_hint.set('正在准备回答…')
         started = time.monotonic()
         def token(value):
+            visible = value if self.streamed.strip('\r\n') else value.lstrip('\r\n')
             self.streamed += value
-            self.write(self.transcript, value, True)
+            if visible:
+                self.write(self.transcript, visible, True)
             self.chat_hint.set(f'正在回答 · {time.monotonic()-started:.1f} 秒')
         def work():
             if clock_reply is not None:
@@ -1233,20 +1430,22 @@ class ClientApp(ExistingActions):
                 return {**result, 'tool_details': result}
             from qwen_chat import chat
             if tool_mode:
-                from agent_lab import run_agent
+                from agent_lab import ExperienceStore, run_agent
                 result = run_agent(message, api_memory if use_api else True, planner=lambda prompt: chat(prompt, use_memory=False,
                     context=context, model_id=model_id, api_client=api_client, api_use_memory=False,
-                    cancel_event=self.generation_cancel), knowledge=self.knowledge)
+                    cancel_event=self.generation_cancel, memory_agent_id=ai_id, ai_identity=ai_profile), knowledge=knowledge,
+                    store=ExperienceStore(knowledge.path.with_name('experience.sqlite3')) if ai_id != 'freeai' else None)
                 answer = result.get('answer', result.get('observation', '工具未返回结果。'))
                 if not isinstance(answer, str):
                     answer = json.dumps(answer, ensure_ascii=False, indent=2)
                 status = '已核验' if result.get('verified') else '工具执行完成，内容仍需检查' if result.get('tool_execution_verified') else '尚未核验'
                 return {**result, 'answer': answer + '\n\n' + status, 'tool_details': result}
-            return chat(message, history, memory_store=self.knowledge, return_details=True, context=context,
+            return chat(message, history, memory_store=knowledge, return_details=True, context=context,
                         image_path=picture, model_id=model_id, skill_id=skill_id, cancel_event=self.generation_cancel,
                         api_client=api_client, api_use_memory=api_memory,
                         personal_memory=self.personal_memory, read_personal_memory=personal_options['read'],
                         write_personal_memory=personal_options['write'], memory_evidence='对话：' + identity,
+                        memory_agent_id=ai_id, ai_identity=ai_profile,
                         on_memory_stage=lambda: self.events.put(('update', lambda _: self.chat_hint.set('回答已生成，正在整理可长期记住的信息…'), None)),
                         on_reasoning=lambda value: self.events.put(('update', self._show_plain_reasoning, value)),
                         on_token=lambda value: self.events.put(('update', token, value)))
@@ -1258,19 +1457,25 @@ class ClientApp(ExistingActions):
                     self._plain_reasoning_current = self._mount_reasoning_view('reasoning_insert')
                 self._plain_reasoning_current.set_text(canonical_reasoning)
             self.last_tool_result = result.get('tool_details')
-            if not self.streamed:
-                self.write(self.transcript, self.last_answer, True)
             memory_notice = ''
             if not direct_tool and not tool_mode:
                 memory_notice = self.memories.chat_notice(result, message, backend='api' if use_api else 'local')
-            if memory_notice:
-                self.last_answer += memory_notice
-                self.write(self.transcript, memory_notice, True)
-            self.write(self.transcript, '\n\n', True)
             panel = self._plain_reasoning_current
             if panel:
                 panel.finish()
-            self.sessions.append(identity, 'assistant', self.last_answer, reasoning=panel.text if panel else None)
+            message_id = self.sessions.append(identity, 'assistant', self.last_answer,
+                                             reasoning=panel.text if panel else None, memory_notice=memory_notice)
+            if not direct_tool and not tool_mode:
+                shared_notice = self.record_shared_experience(message, self.last_answer, session_id=identity,
+                    turn_key=message_id, agent_id=ai_id,
+                    allowed=personal_options['write'] and not picture and not skill_file)
+                if shared_notice:
+                    memory_notice += shared_notice
+                    try:
+                        self.sessions.set_memory_notice(identity, message_id, memory_notice)
+                    except (sqlite3.Error, OSError, ValueError):
+                        logging.exception('Unable to persist shared experience notice')
+            self.finish_answer(self.last_answer, memory_notice=memory_notice, streamed=True)
             self.history.append({'role': 'assistant', 'content': self.last_answer})
             self.format_transcript()
             self.pending_chat = None
@@ -1315,14 +1520,16 @@ class ClientApp(ExistingActions):
         area.pack(fill='both', expand=True, padx=24, pady=(8, 16))
         self.cap_area, self.cap_host = area, area.body
         label(self.cap_host, '挑选模型和技能', size=24, bold=True).pack(anchor='w', pady=(8, 8))
-        cap_intro = label(self.cap_host, '模型按需下载，也可以联网搜索 Hugging Face。打开应用不会自动加载模型。', color=C['muted'], justify='left', anchor='w')
+        cap_intro = label(self.cap_host, '模型按需下载，也可以联网搜索 Hugging Face。聊天和经验评价会使用所选模型。', color=C['muted'], justify='left', anchor='w')
         cap_intro.pack(fill='x', pady=(0, 16))
         cap_intro.bind('<Configure>', lambda event: cap_intro.configure(wraplength=max(80, event.width)))
         tabs = tk.Frame(self.cap_host, bg=C['bg'])
         tabs.pack(fill='x', pady=(0, 12))
         self.cap_tabs = {}
-        for section, title in [('models', '聊天模型'), ('hf-models', '联网找模型'), ('skills', '技能'), ('extensions', '扩展能力')]:
-            button = FlatButton(tabs, title, lambda s=section: self.show_capabilities(s), variant='ghost', width=120, height=36)
+        for section, title, icon in [('models', '聊天模型', 'grid'), ('hf-models', '联网找模型', 'globe'),
+                                      ('skills', '技能', 'sparkle'), ('extensions', '扩展能力', 'plus')]:
+            button = FlatButton(tabs, title, lambda s=section: self.show_capabilities(s), icon=icon,
+                                variant='ghost', width=120, height=36)
             button.pack(side='left', padx=(0, 8))
             self.cap_tabs[section] = button
         def layout_tabs(event=None):
@@ -1347,7 +1554,7 @@ class ClientApp(ExistingActions):
         label(self.download_panel.body, textvariable=self.download_status, size=11, wraplength=790, justify='left', anchor='w').pack(fill='x')
         self.download_progress = ttk.Progressbar(self.download_panel.body, maximum=100)
         self.download_progress.pack(fill='x', pady=(12, 8))
-        self.pause_button = FlatButton(self.download_panel.body, '暂停下载', self.download_cancel.set, variant='ghost', width=105, height=32, state='disabled', font_size=10)
+        self.pause_button = FlatButton(self.download_panel.body, '暂停下载', self.download_cancel.set, icon='stop', variant='ghost', width=105, height=32, state='disabled', font_size=10)
         self.pause_button.pack(anchor='e')
         self.space = tk.StringVar()
         label(self.cap_host, textvariable=self.space, size=10, color=C['muted'], wraplength=800, anchor='w', justify='left').pack(anchor='w', pady=(10, 16))
@@ -1398,12 +1605,12 @@ class ClientApp(ExistingActions):
                     ('本机小工具 · 无需模型' if spec['kind'] == 'tool' else 'AI 工作方式 · 需要模型') + '\n' + spec['input_hint'])
                 chosen = self.skill.get() == spec['id']
                 FlatButton(right, '使用中' if chosen else '使用', lambda i=spec['id']: self.select_skill(i),
-                           variant='selected' if chosen else 'secondary', width=90, height=34).pack()
+                           icon='check' if chosen else 'play', variant='selected' if chosen else 'secondary', width=90, height=34).pack()
         else:
             if self.cap_section == 'models':
                 identities = [spec['id'] for spec in chat_models(self.manager.catalog)]
                 FlatButton(self.cap_cards, '不下载模型 · 配置 API 连接', self.show_api_settings,
-                           variant='accent', width=270, height=36).pack(anchor='w', pady=(0, 10))
+                           icon='globe', variant='accent', width=270, height=36).pack(anchor='w', pady=(0, 10))
                 label(self.cap_cards, '下载大小包含尚未安装的基础组件。内存建议按日常短对话估算，长对话会占用更多。',
                       size=11, color=C['muted'], wraplength=800, justify='left').pack(anchor='w', pady=(0, 12))
             else:
@@ -1432,22 +1639,21 @@ class ClientApp(ExistingActions):
                 if row['installed']:
                     if is_model:
                         FlatButton(actions, '停用' if chosen else '使用', self.disable_model if chosen else lambda i=identity: self.enable_model(i),
-                                   variant='secondary', width=64, height=34, font_size=11).pack(side='left')
-                    FlatButton(actions, '管理', lambda i=identity: self.capability_menu(i), variant='ghost', width=65, height=34, font_size=11).pack(side='left')
+                                   icon='stop' if chosen else 'play', variant='secondary', width=64, height=34, font_size=11).pack(side='left')
+                    self.capability_manage_button(actions, identity)
                 else:
                     if row.get('local_training'):
                         base_id = row['base_model_id']
                         missing_base = not self.manager.ready(base_id)
                         FlatButton(actions, '下载配套模型' if missing_base else '重新发布成果',
                                    (lambda i=base_id: self.start_download(i)) if missing_base else self.open_training,
-                                   variant='secondary', width=140, height=34, font_size=11,
+                                   icon='download' if missing_base else 'grid', variant='secondary', width=140, height=34, font_size=11,
                                    state='disabled' if self.downloading else 'normal').pack(side='left')
-                        FlatButton(actions, '管理', lambda i=identity: self.capability_menu(i),
-                                   variant='ghost', width=65, height=34, font_size=11).pack(side='left')
+                        self.capability_manage_button(actions, identity)
                         continue
                     FlatButton(actions, '继续' if row['status'] == 'paused' else '下载', lambda i=identity: self.start_download(i),
-                               variant='secondary', width=72, height=34, font_size=11, state='disabled' if self.downloading else 'normal').pack(side='left')
-                    FlatButton(actions, '详情', lambda i=identity: self.package_details(i), variant='ghost', width=60, height=34, font_size=11).pack(side='left')
+                               icon='download', variant='secondary', width=72, height=34, font_size=11, state='disabled' if self.downloading else 'normal').pack(side='left')
+                    FlatButton(actions, '详情', lambda i=identity: self.package_details(i), icon='info', variant='ghost', width=60, height=34, font_size=11).pack(side='left')
         self.cap_area.bind_wheel(self.cap_host)
         disk_path = self.manager.root
         while not disk_path.exists() and disk_path.parent != disk_path:
@@ -1478,14 +1684,16 @@ class ClientApp(ExistingActions):
             (f"量化文件：{row.get('quantized_source', row['source'])}\n" if is_chat_model(self.manager.catalog, identity) else '') +
             '\n下载会校验完整性。模型目录中的配置建议不代表所有模型都已在本机实测。')
 
-    def capability_menu(self, identity):
+    def capability_manage_button(self, parent, identity):
+        button = FlatButton(parent, '管理', icon='settings', variant='ghost', height=34, font_size=11)
+        button.configure(command=lambda: self.capability_menu(identity, button))
+        button.pack(side='left')
+        return button
+
+    def capability_menu(self, identity, anchor):
         row = self.package_rows[identity]
-        menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label='检查完整性', command=lambda: self.submit('正在检查文件', lambda: self.manager.verify(identity), lambda value: self.status.set('完整性检查：' + str(value))))
-        menu.add_command(label='来源与许可', command=lambda: self.package_details(identity))
-        menu.add_separator()
-        menu.add_command(label='移除这项能力', command=lambda: self.remove_capability(identity))
-        menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+        return self._show_conversation_popover(anchor, '管理模型与扩展', capability_options,
+            build_args=(identity,), icon='settings', subtitle=row['title'])
 
     def remove_capability(self, identity):
         if self.busy or self.downloading:
@@ -1510,11 +1718,16 @@ class ClientApp(ExistingActions):
             self.status.set(str(exc))
 
     def start_download(self, identity):
+        if self._training_active:
+            self.status.set('训练工作台有任务正在进行，请结束或停止后再下载。')
+            return
         self.select_page(1)
         if self.downloading:
             self.status.set('已有下载在进行，暂停或完成后可准备其他能力。')
             return
         self.downloading = identity
+        if self.trainer is not None:
+            self.trainer.sync_host_busy()
         self.download_cancel.clear()
         self.pause_button.configure(state='normal')
         self.download_status.set('正在准备下载…')
@@ -1530,6 +1743,8 @@ class ClientApp(ExistingActions):
 
     def download_finished(self, message):
         self.downloading = None
+        if self.trainer is not None:
+            self.trainer.sync_host_busy()
         self.download_status.set(message)
         self.pause_button.configure(state='disabled')
         self.refresh_capabilities()
@@ -1569,34 +1784,70 @@ class ClientApp(ExistingActions):
             self.status.set('暂时无法打开模型文件夹，请检查磁盘是否连接以及文件夹权限。')
 
     def open_training(self):
-        if self.busy:
-            self.status.set('请先停止当前任务。')
-            return
-        self.release_model()
-        exe = ROOT / 'Free AI Trainer.exe'
-        command = [str(exe)] if exe.exists() else [str(Path(sys.executable).with_name('pythonw.exe')), '-E', '-s', '-B', '-X', 'utf8', str(ROOT / 'free_ai_bootstrap.py'), '--trainer']
-        self.training_process = subprocess.Popen(command, cwd=ROOT, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        self.status.set('已打开独立训练端。')
+        self.select_page(3)
 
-    def submit(self, title, work, done, cancellable=False):
-        if self.busy:
+    def _ensure_training(self):
+        if self.trainer is None:
+            from trainer_app import TrainerApp
+            self.trainer = TrainerApp(self.root, parent=self.pages[3], client=self)
+            self._trainer_status_trace = self.trainer.status.trace_add('write', self._training_status_changed)
+
+    def _training_status_changed(self, *_):
+        # Completion callbacks can refine the outcome after releasing the task lock.
+        if self._training_active or not self.busy:
+            self.status.set('训练工作台 · ' + self.trainer.status.get())
+
+    def training_state_changed(self, trainer):
+        """Use the existing client task lock for a job owned by the training page."""
+        if trainer is not self.trainer:
             return
-        self.busy, self.cancellable = True, cancellable
+        was_active = self._training_active
+        if not trainer.busy and not was_active:
+            return
+        self._training_active = self.busy = trainer.busy
+        self.cancellable = trainer.busy and trainer.cancellable
+        self.training_nav_button.configure(text='训练工作台 · 运行中' if trainer.busy else '训练工作台')
+        self.status.set('训练工作台 · ' + trainer.status.get())
+        self._sync_task_controls()
+        if not trainer.busy:
+            try:
+                self.manager.refresh_trained_models()
+                if self.current_page == 1:
+                    self.refresh_capabilities()
+                else:
+                    self.refresh_model_state()
+            except Exception:
+                # A directory refresh must not consume the trainer's completion
+                # callback, which saves results and releases dataset requests.
+                logging.exception('Unable to refresh models after training task')
+
+    def _sync_task_controls(self):
         self._sync_composer_activity()
+        self.ai_button.configure(state='disabled' if self.busy else 'normal')
         self.project.sync_busy()
         if hasattr(self, 'settings_panel'):
             self.settings_panel.sync_busy()
         if hasattr(self, 'hf_model_panel'):
             self.hf_model_panel.sync_busy()
         self.memories.sync_busy()
+        self.send_button.configure(text='', icon=('stop' if self.cancellable else 'more') if self.busy else 'arrow_up',
+                                   state='disabled' if self.busy and not self.cancellable else 'normal')
+        if self.busy and self.cancellable:
+            self.stop_task_button.pack(side='right')
+        else:
+            self.stop_task_button.pack_forget()
+        for button in self.buttons:
+            button.configure(state='disabled' if self.busy else 'normal')
+        if self.trainer is not None:
+            self.trainer.sync_host_busy()
+
+    def submit(self, title, work, done, cancellable=False):
+        if self.busy:
+            return
+        self.busy, self.cancellable = True, cancellable
+        self._sync_task_controls()
         self.generation_cancel.clear()
         self.status.set(title + '…')
-        self.send_button.configure(text='', icon='stop' if cancellable else 'more',
-                                   state='normal' if cancellable else 'disabled')
-        if cancellable:
-            self.stop_task_button.pack(side='right')
-        for button in self.buttons:
-            button.configure(state='disabled')
         def worker():
             try:
                 self.events.put(('done', done, work()))
@@ -1613,24 +1864,13 @@ class ClientApp(ExistingActions):
                     handler(payload)
                     continue
                 self.busy = False
-                self._sync_composer_activity()
-                self.project.sync_busy()
-                if hasattr(self, 'settings_panel'):
-                    self.settings_panel.sync_busy()
-                if hasattr(self, 'hf_model_panel'):
-                    self.hf_model_panel.sync_busy()
-                self.memories.sync_busy()
-                self.send_button.configure(text='', icon='arrow_up', state='normal')
-                self.stop_task_button.pack_forget()
-                for button in self.buttons:
-                    button.configure(state='normal')
+                self._sync_task_controls()
                 if kind == 'error':
                     reason = '已停止，已有内容已保存。' if self.generation_cancel.is_set() else str(payload)
                     self.status.set(reason)
                     self.chat_hint.set(reason)
                     if self.pending_chat:
                         self.save_interrupted_answer(reason)
-                        self.write(self.transcript, '\n[' + reason + ']\n\n', True)
                     self.refresh_model_state()
                 else:
                     self.status.set('已完成')
@@ -1645,14 +1885,27 @@ class ClientApp(ExistingActions):
             self.poll_id = self.root.after(60, self.poll)
 
     def close(self):
+        self._close_active_popover()
         if not self.flush_draft():
+            return
+        if self.trainer is not None and self.trainer.busy:
+            if self.trainer.stop_training() is False:
+                return
+            self.status.set('正在停止训练工作台中的任务。结束后可以关闭，已有记录会保留。')
             return
         if self.busy:
             self.generation_cancel.set()
             self.status.set('正在停止，请稍候再关闭。')
             return
         self._closing = True
+        self.chat_scroll.dispose()
+        self.memory_automation.dispose()
         self.download_cancel.set()
+        if self.trainer is not None:
+            if self._trainer_status_trace is not None:
+                self.trainer.status.trace_remove('write', self._trainer_status_trace)
+                self._trainer_status_trace = None
+            self.trainer.dispose()
         from qwen_chat import shutdown
         shutdown()
         self.root.after_cancel(self.poll_id)

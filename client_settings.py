@@ -9,7 +9,7 @@ from coding_tools import load_preferences, save_preferences
 from keyboard_shortcuts import DEFAULT_SEND_KEY, DEFAULT_SHORTCUTS, SEND_KEYS, SHORTCUT_FORMAT, SHORTCUTS
 from paths import ARTIFACTS, ROOT
 from project_chat import PERMISSION_LABELS
-from ui_kit import CLIENT_SKINS, COLORS as C, FONT, FlatButton, RoundedFrame, ScrollArea, label, ui_font
+from ui_kit import CLIENT_SKINS, COLORS as C, FlatButton, Icon, RoundedFrame, ScrollArea, label, ui_font
 from ui_preferences import TEXT_SIZES
 
 
@@ -22,6 +22,18 @@ CATEGORIES = {
     'storage': '文件位置',
     'about': '关于',
 }
+
+CATEGORY_ICONS = {
+    'general': 'shield',
+    'coding': 'code',
+    'models': 'memory',
+    'appearance': 'sparkle',
+    'shortcuts': 'keyboard',
+    'storage': 'folder',
+    'about': 'info',
+}
+
+PERMISSION_ICONS = {'standard': 'shield', 'readonly': 'eye', 'automatic': 'terminal'}
 
 PERMISSION_DESCRIPTIONS = {
     'standard': '助手可以查看项目，按文件工具设置修改文件；运行每条命令前会征求你的确认。',
@@ -52,7 +64,8 @@ class SettingsPanel(tk.Frame):
         self.category_buttons = {}
         for key, title in CATEGORIES.items():
             button = FlatButton(navigation, title, lambda key=key: self.select_category(key),
-                                variant='ghost', anchor='w', height=38, font_size=11, radius=10)
+                                icon=CATEGORY_ICONS[key], variant='ghost', anchor='w',
+                                height=38, font_size=11, radius=10)
             button.pack(fill='x', padx=8, pady=3)
             self.category_buttons[key] = button
 
@@ -130,10 +143,13 @@ class SettingsPanel(tk.Frame):
     def register_section(self, category, widget, keywords):
         self.sections[category].append((widget, f'{CATEGORIES[category]} {keywords}'.casefold()))
 
-    def card(self, category, title, description='', keywords=''):
+    def card(self, category, title, description='', keywords='', *, icon=None):
         card = RoundedFrame(self.body, padding=(22, 18), radius=16)
         self.register_section(category, card, f'{title} {description} {keywords}')
-        label(card.body, title, size=13, bold=True).pack(anchor='w')
+        heading = tk.Frame(card.body, bg=C['surface'])
+        heading.pack(fill='x')
+        Icon(heading, icon or CATEGORY_ICONS[category], color=C['accent']).pack(side='left', padx=(0, 8))
+        label(heading, title, size=13, bold=True).pack(side='left')
         if description:
             self.description(card.body, description).pack(fill='x', pady=(6, 0))
         return card.body
@@ -157,8 +173,8 @@ class SettingsPanel(tk.Frame):
         row.pack(fill='x', pady=(12, 0))
         row.columnconfigure(0, weight=1, uniform='action')
         row.columnconfigure(1, weight=1, uniform='action')
-        for index, (title, callback) in enumerate(entries):
-            FlatButton(row, title, self.action(title, callback), width=154, height=34, font_size=10).grid(
+        for index, (title, icon, callback) in enumerate(entries):
+            FlatButton(row, title, self.action(title, callback), icon=icon, height=34, font_size=10).grid(
                 row=index // 2, column=index % 2, sticky='ew', padx=(0, 8), pady=(0, 5))
 
     def build_permissions(self):
@@ -167,7 +183,7 @@ class SettingsPanel(tk.Frame):
         self.permission_buttons = {}
         for mode, title in PERMISSION_LABELS.items():
             button = FlatButton(body, title, lambda mode=mode: self.change_permission(mode),
-                                variant='secondary', anchor='w', height=36, font_size=11)
+                                icon=PERMISSION_ICONS[mode], variant='secondary', anchor='w', height=36, font_size=11)
             button.pack(fill='x', pady=(10, 2))
             self.permission_buttons[mode] = button
             self.description(body, PERMISSION_DESCRIPTIONS[mode]).pack(fill='x', padx=16)
@@ -185,7 +201,7 @@ class SettingsPanel(tk.Frame):
         self.harness.sync_busy()
         for key, button in self.permission_buttons.items():
             button.configure(variant='selected' if key == mode else 'secondary',
-                             text=('✓  ' if key == mode else '') + PERMISSION_LABELS[key],
+                             icon='check' if key == mode else PERMISSION_ICONS[key],
                              state='disabled' if busy else 'normal')
         access = ('当前可以修改项目文件。' if mode != 'readonly' and self.app.project.allow_write.get()
                   else '当前文件工具不能修改项目。')
@@ -196,12 +212,12 @@ class SettingsPanel(tk.Frame):
         memories = self.app.memories
         memory = self.card('general', '长期记忆',
                            '把长期偏好、事实和做法保存为外置上下文。AI 可以直接保存，稍后由你核实。',
-                           '记忆 自动记忆 外置上下文 联网授权 置顶 每次都参考')
+                           '记忆 自动记忆 外置上下文 联网授权 置顶 每次都参考', icon='memory')
         self.description(memory, textvariable=memories.mode_state).pack(fill='x', pady=(8, 2))
         self.memory_options = memories.build_options(memory)
         self.description(memory, '授权联网读写后，相关记忆可能会发给所选服务商，自动整理可能增加费用。').pack(
             fill='x', pady=(4, 0))
-        FlatButton(memory, '管理长期记忆', memories.show, variant='ghost', height=32, font_size=11).pack(
+        FlatButton(memory, '管理长期记忆', memories.show, icon='memory', variant='ghost', height=32, font_size=11).pack(
             anchor='w', pady=(6, 0))
 
     def build_coding_tools(self):
@@ -223,7 +239,7 @@ class SettingsPanel(tk.Frame):
 
         self.editor_path_row = tk.Frame(tools, bg=C['surface'])
         label(self.editor_path_row, '程序路径', size=11).pack(side='left', padx=(0, 12))
-        FlatButton(self.editor_path_row, '浏览…', self.choose_editor_path, width=66, height=30, font_size=10).pack(
+        FlatButton(self.editor_path_row, '浏览…', self.choose_editor_path, icon='folder', height=30, font_size=10).pack(
             side='right', padx=(6, 0))
         ttk.Entry(self.editor_path_row, textvariable=self.editor_path, state='readonly', width=12, font=ui_font(self.app.root, 10)).pack(
             side='left', fill='x', expand=True)
@@ -231,21 +247,22 @@ class SettingsPanel(tk.Frame):
         self.path_anchor.pack(fill='x')
         self.update_editor_path()
 
-        FlatButton(tools, '保存偏好', self.save_coding_tools, variant='primary', width=102, height=34, font_size=11).pack(
+        FlatButton(tools, '保存偏好', self.save_coding_tools, icon='check', variant='primary', height=34, font_size=11).pack(
             anchor='w', pady=(10, 5))
         self.description(tools, textvariable=self.coding_notice).pack(fill='x')
 
         from harness_panel import HarnessPanel
         project = self.card('coding', '项目执行方式', keywords='Free AI 内置 DeepSeek Harness dsh.exe '
-                            '安装执行组件 检查连接 官方说明 打开当前项目 用编辑器打开项目 在项目中打开终端 工作区')
+                            '安装执行组件 检查连接 官方说明 打开当前项目 用编辑器打开项目 在项目中打开终端 工作区',
+                            icon='terminal')
         self.harness = HarnessPanel(self.app, project, self.description)
         self.harness.pack(fill='x')
         ttk.Separator(project).pack(fill='x', pady=12)
         label(project, '打开当前项目', size=13, bold=True).pack(anchor='w')
         self.description(project, '请先在项目对话中选择文件夹。').pack(fill='x')
         self.description(project, textvariable=self.app.project.workspace).pack(fill='x')
-        self.actions(project, [('用编辑器打开项目', self.app.open_project_in_editor),
-                               ('在项目中打开终端', self.app.open_project_terminal)])
+        self.actions(project, [('用编辑器打开项目', 'edit', self.app.open_project_in_editor),
+                               ('在项目中打开终端', 'terminal', self.app.open_project_terminal)])
 
     def update_editor_path(self):
         if EDITORS[self.editor.get()] == 'custom':
@@ -282,13 +299,13 @@ class SettingsPanel(tk.Frame):
             fill='x', pady=(0, 8))
         models = self.card('models', '模型占用', '需要推理时才加载模型。释放内存会保留模型选择，停用模型会清除选择。',
                            '本地模型 释放模型 停用模型 下载 能力中心')
-        self.actions(models, [('释放模型', app.release_model), ('停用模型', app.disable_model),
-                              ('查看可下载模型', lambda: app.show_capabilities('models'))])
+        self.actions(models, [('释放模型', 'memory', app.release_model), ('停用模型', 'stop', app.disable_model),
+                              ('查看可下载模型', 'download', lambda: app.show_capabilities('models'))])
 
     def build_appearance(self):
         app = self.app
         text_body = self.card('appearance', '文字大小', '立即调整文字和控件大小，不会清空草稿。客户端与训练端共用此偏好。',
-                              '字体 缩放 标准 大 特大 全屏 阅读')
+                              '字体 缩放 标准 大 特大 全屏 阅读', icon='eye')
         current_size = getattr(app.root, '_free_ai_text_size', 'normal')
         app.text_size_choice = tk.StringVar(self, next((name for name, value in TEXT_SIZES.items() if value == current_size), '标准'))
         app.text_size_picker = ttk.Combobox(text_body, values=list(TEXT_SIZES), textvariable=app.text_size_choice,
@@ -308,11 +325,12 @@ class SettingsPanel(tk.Frame):
     def build_storage(self):
         app = self.app
         records = self.card('storage', '聊天和训练记录', str(ARTIFACTS), '数据 打开记录文件夹 更改记录位置')
-        self.actions(records, [('打开记录文件夹', lambda: os.startfile(ARTIFACTS)), ('更改记录位置', app.choose_storage)])
-        models = self.card('storage', '模型和扩展', str(app.manager.root), '模型文件夹 模型位置 安装')
+        self.actions(records, [('打开记录文件夹', 'folder', lambda: os.startfile(ARTIFACTS)),
+                               ('更改记录位置', 'edit', app.choose_storage)])
+        models = self.card('storage', '模型和扩展', str(app.manager.root), '模型文件夹 模型位置 安装', icon='memory')
         self.description(models, '模型位置可在安装时选择，默认为 FreeAI 文件夹内的 models 目录。').pack(
             fill='x', pady=(6, 0))
-        self.actions(models, [('打开模型文件夹', app.open_model_folder)])
+        self.actions(models, [('打开模型文件夹', 'folder', app.open_model_folder)])
 
     def build_shortcuts(self):
         body = self.card('shortcuts', '聊天输入', 'Shift+Enter 始终换行。选择 Ctrl+Enter 发送时，Enter 也可以换行。',
@@ -325,7 +343,7 @@ class SettingsPanel(tk.Frame):
         self.send_key_control.set(f'{self.app.send_key} 发送')
         self.send_key_control.bind('<<ComboboxSelected>>', self.change_send_key)
         self.send_key_control.pack(side='left', padx=(0, 8))
-        FlatButton(controls, '恢复默认快捷键', self.reset_shortcuts, variant='ghost',
+        FlatButton(controls, '恢复默认快捷键', self.reset_shortcuts, icon='refresh', variant='ghost',
                    height=32, font_size=10).pack(side='left')
         self.shortcuts_notice = tk.StringVar(self)
         self.description(body, textvariable=self.shortcuts_notice).pack(fill='x', pady=(4, 0))
@@ -348,7 +366,7 @@ class SettingsPanel(tk.Frame):
             entry.insert(0, key)
             entry.grid(row=0, column=1, padx=(0, 8))
             entry.bind('<Return>', lambda event, item=item: self.change_shortcut(item))
-            FlatButton(row, '保存', lambda item=item: self.change_shortcut(item),
+            FlatButton(row, '保存', lambda item=item: self.change_shortcut(item), icon='check',
                        height=32, width=58, font_size=10).grid(row=0, column=2)
             notice = tk.StringVar(self, f'默认 {item.keys}')
             self.description(body, textvariable=notice).pack(fill='x', pady=(4, 0))
@@ -396,7 +414,21 @@ class SettingsPanel(tk.Frame):
                 self.refresh_shortcut_entry(item)
 
     def build_about(self):
-        about = self.card('about', 'Free AI', '版本 2.8.0', '使用说明 帮助')
-        self.actions(about, [('使用说明', lambda: os.startfile(ROOT / '使用说明.md'))])
-        trainer = self.card('about', '独立训练端', '在 Free AI Trainer 中准备资料、训练、评估与改进经验。', '打开训练端')
-        self.actions(trainer, [('打开训练端', self.app.open_training)])
+        about = self.card('about', 'Free AI', '版本 2.8.0', '使用说明 帮助 项目简介 项目愿景 数据自主 人工智能主体')
+        for title, text in (
+            ('为什么做 Free AI',
+             '我们希望每个人都能掌握自己的数据和 AI 记忆。聊天、约定和一起积累的经验可以留在自己手里，'
+             '换模型或服务时也能接着用，少依赖大公司的平台。'),
+            ('现在可以做什么',
+             '聊天和长期记忆保存在你的电脑上。你可以选择本地模型或在线服务，也可以查看、修改或删除记忆。'
+             '同一个 AI 换了模型，仍可保留身份和已保存的经历。'),
+            ('我们希望探索什么',
+             '我们想通过长期对话和一起做事，探索真正的人工智能主体。'
+             'AI 能不能延续自己的经历，从成功和失败中学习，并在遇到新证据时修正判断？这是我们想继续验证的研究问题。'),
+        ):
+            label(about, title, size=11, bold=True).pack(anchor='w', pady=(12, 3))
+            self.description(about, text).pack(fill='x')
+        self.actions(about, [('使用说明', 'info', lambda: os.startfile(ROOT / '使用说明.md'))])
+        trainer = self.card('about', '训练工作台', '在同一窗口准备资料、训练、比较结果与改进经验。也可从左侧直接进入。',
+                            '训练工作台 打开训练端', icon='grid')
+        self.actions(trainer, [('进入训练工作台', 'grid', self.app.open_training)])

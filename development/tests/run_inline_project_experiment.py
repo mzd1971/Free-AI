@@ -68,7 +68,7 @@ def main():
         return card
 
     try:
-        with patch.object(tk, 'Toplevel', side_effect=AssertionError('Unexpected extra window')), \
+        with patch('ui_popover.Popover.open', side_effect=AssertionError('Unexpected extra window')), \
              patch.object(ActivityCard, 'event', trace):
             app = ClientApp(root)
             app.manager = PackageManager(root=ROOT / 'models')

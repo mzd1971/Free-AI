@@ -1,4 +1,4 @@
-"""A focused training workspace. Model libraries run only in the training interpreter."""
+"""The standalone and embedded workbench for local training."""
 import json
 import logging
 import os
@@ -18,7 +18,7 @@ from epistemology_ui import EpistemologyPanel
 import training_desktop as bridge
 import training_extension as extension
 from ui_kit import (
-    COLORS, CLIENT_LIGHT_COLORS, FlatButton, RoundedFrame, ScrollArea, background, label,
+    COLORS, CLIENT_LIGHT_COLORS, FlatButton, Icon, RoundedFrame, ScrollArea, background, label,
     set_text_size, setup_theme, text_scale, ui_font,
 )
 from ui_preferences import TEXT_SIZES, load_text_size, save_text_size
@@ -130,23 +130,24 @@ class TrainingKnowledgePanel(EpistemologyPanel):
         self.summary_scope_notice = (
             '让 AI 总结时，使用客户端当前选择的模型或 API。若选择 API，将把所选这一条记录的题目、'
             '结果与反馈发送到配置服务；其他记录和聊天不会发送。')
-        app.wrap_label(page, self.summary_scope_notice, size=11, color=app.colors['muted']).pack(
-            fill='x', pady=(0, 6), before=self.notebook)
+        self.summary_scope_label = app.wrap_label(page, self.summary_scope_notice, size=11, color=app.colors['muted'])
+        self.summary_scope_label.pack(fill='x', pady=(0, 6), before=self.notebook)
 
     def _summary_notice(self, message):
         self.notice.set(message)
         self.app.status.set(message)
 
     def _propose_model(self):
-        if self.app.busy:
-            self.app.status.set('当前任务还在进行，请先等待结束或停止。')
+        app = self.app
+        if not app._task_available():
             return
         identity = self.selected_episode
-        if self.app.settings.get('client_backend') == 'api':
+        backend = app.client.backend if app.embedded else app.settings.get('client_backend')
+        if backend == 'api':
             self._propose_api(identity)
             return
-        model_id = self.app.settings.get('client_model')
-        if not is_chat_model(self.app.manager.catalog, model_id) or not self.app.manager.ready(model_id):
+        model_id = app.client.selected_model if app.embedded else app.settings.get('client_model')
+        if not is_chat_model(app.manager.catalog, model_id) or not app.manager.ready(model_id):
             self._summary_notice('AI 总结需要客户端的文字模型。请先在 Free AI 客户端下载并选择模型；手工纠错仍可使用。')
             return
         def work():
@@ -155,10 +156,11 @@ class TrainingKnowledgePanel(EpistemologyPanel):
             from qwen_chat import chat, shutdown
             try:
                 return propose_with_model(self.store, [identity],
-                    lambda prompt: chat(prompt, use_memory=False, model_id=model_id, cancel_event=self.app.cancel_event))
+                    lambda prompt: chat(prompt, use_memory=False, model_id=model_id, cancel_event=app.cancel_event))
             finally:
-                shutdown()
-        self.app.submit('正在整理待确认建议', work, lambda _: self._finish(
+                if not app.embedded:
+                    shutdown()
+        app.submit('正在整理待确认建议', work, lambda _: self._finish(
             '建议已保存，核对适用条件与检查方法后才能启用。', identity), cancellable=True)
 
     def _propose_api(self, identity):
@@ -173,21 +175,23 @@ class TrainingKnowledgePanel(EpistemologyPanel):
         except ValueError as exc:
             self._summary_notice(str(exc))
             return
-        settings = APISettings(ARTIFACTS)
-        key_help = ('训练端不能使用客户端仅本次保留的密钥。请回 Free AI 客户端填写密钥，'
-                    '勾选“记住密钥”并保存连接，再回来总结；手工纠错仍可使用。')
+        embedded = self.app.embedded
+        settings = self.app.client.api_settings if embedded else APISettings(ARTIFACTS)
         try:
             # One atomic snapshot keeps a credential bound to its destination
             # even when the client edits its connection at the same time.
             profile, key = settings.connection()
-            if not profile['remember_key'] or not key:
+            if not key or (not embedded and not profile['remember_key']):
+                key_help = ('请在客户端的 API 设置填写密钥并保存连接；手工纠错仍可使用。' if embedded else
+                            '训练端需要已保存的密钥。请回 Free AI 客户端填写密钥，'
+                            '勾选“记住密钥”并保存连接，再回来总结；手工纠错仍可使用。')
                 self._summary_notice(key_help)
                 return
             client = APIClient(profile['base_url'], profile['model'], key,
                 max_output_tokens=profile['max_output_tokens'],
                 thinking=profile['thinking'] if profile['provider'] == 'deepseek' else None)
         except APISettingsError:
-            self._summary_notice('训练端无法读取已保存的 API 密钥。请回客户端重新填写并保存；手工纠错仍可使用。')
+            self._summary_notice('无法读取 API 密钥。请在客户端重新填写并保存；手工纠错仍可使用。')
             return
         except (APIError, ValueError):
             self._summary_notice('API 配置暂不可用，请回客户端检查地址、模型和密钥并保存后重试。')
@@ -212,10 +216,82 @@ class TrainingKnowledgePanel(EpistemologyPanel):
 
 
 class TrainerApp:
-    def __init__(self, root):
+    def __init__(self, root, *, parent=None, client=None):
         self.colors = COLORS
         self.root = root
-        self.settings = Sessions(ARTIFACTS)
+        self.parent = parent if parent is not None else root
+        self.client = client
+        self.embedded = client is not None
+        if self.embedded:
+            self.settings = client.sessions
+            self.theme = client.theme
+            self.manager = client.manager
+            self.knowledge = client.knowledge
+        else:
+            self.settings = Sessions(ARTIFACTS)
+            self.manager = PackageManager()
+            self.knowledge = KnowledgeStore()
+            self._setup_standalone()
+        self._disposed = False
+        self._root_bindings = []
+        self._variable_traces = []
+        self._layout_after_id = self.poll_id = None
+        self._controls_locked = None
+        self.control_rows = []
+        self.busy = self.cancellable = False
+        self.events = queue.Queue()
+        self.cancel_event = threading.Event()
+        self.stop_path = None
+        self.current_job = None
+        self.buttons = []
+        self.stop_buttons = []
+        self.pages = []
+        self.nav = []
+        selected_model = self.settings.get('trainer_model', '')
+        self.trainer_model = tk.StringVar(root, value=selected_model if selected_model == 'legacy-training-model' else '')
+        self.status = tk.StringVar(root, value='先选择训练模型，再检查练习题。')
+        if self.embedded:
+            try:
+                extension.prepare_starter_data()
+            except OSError:
+                logging.exception('Unable to prepare starter training data')
+                self.status.set('练习题样例暂时无法准备，可以选择自己的数据文件夹。')
+        saved_dataset = self.settings.get('trainer_dataset')
+        try:
+            dataset_path = saved_dataset if isinstance(saved_dataset, str) and Path(saved_dataset).is_dir() else str(DATA_ROOT)
+        except (OSError, ValueError):
+            dataset_path = str(DATA_ROOT)
+        self.dataset = tk.StringVar(root, value=dataset_path)
+        self.checked_dataset = None
+        self.adapter = tk.StringVar(root)
+        self.epochs = tk.StringVar(root, value='1')
+        self.learning_rate = tk.StringVar(root, value='0.0001')
+        self.agent_target = tk.BooleanVar(root, value=False)
+        self.phase = tk.StringVar(root, value='等待开始')
+        self.data_notice = tk.StringVar(root, value='练习题和检查题分开保存。')
+        self.preparation_notice = tk.StringVar(root)
+        self.result_notice = tk.StringVar(root, value='完成后可查看验收结论与回答对比。')
+        self.result = None
+        self.run_rows = {}
+        self.finetune_details = None
+        self.training_details = None
+        self.last_episode = None
+        self._build()
+        self.trace_write(self.dataset, self._dataset_changed)
+        self.trace_write(self.phase, lambda *_: self.refresh_studio())
+        if not self.embedded:
+            root.protocol('WM_DELETE_WINDOW', self.close)
+            root.report_callback_exception = self.callback_error
+        self.sync_host_busy()
+        self.refresh_runs()
+        self.select_page(0)
+        self.poll_id = root.after(80, self.poll)
+        if not self.embedded:
+            from memory_algorithm_auto import MemoryAlgorithmAutomation
+            self.memory_automation = MemoryAlgorithmAutomation(self)
+
+    def _setup_standalone(self):
+        root = self.root
         theme_choice = self.settings.get('trainer_theme', 'client')
         if theme_choice not in TRAINER_THEMES.values():
             theme_choice = 'client'
@@ -229,50 +305,6 @@ class TrainerApp:
         self.theme_choice = tk.StringVar(root, value=next(name for name, value in TRAINER_THEMES.items() if value == theme_choice))
         self.theme_notice = tk.StringVar(root)
         self.text_size = tk.StringVar(root, value=next(name for name, value in TEXT_SIZES.items() if value == preference))
-        self.control_rows = []
-        self.busy = False
-        self.events = queue.Queue()
-        self.cancel_event = threading.Event()
-        self.stop_path = None
-        self.current_job = None
-        self.buttons = []
-        self.stop_buttons = []
-        self.pages = []
-        self.nav = []
-        self.manager = PackageManager()
-        self.knowledge = KnowledgeStore()
-        selected_model = self.settings.get('trainer_model', '')
-        self.trainer_model = tk.StringVar(value=selected_model if selected_model == 'legacy-training-model' else '')
-        self.status = tk.StringVar(value='先选择训练模型，再检查练习题。')
-        saved_dataset = self.settings.get('trainer_dataset')
-        try:
-            dataset_path = saved_dataset if isinstance(saved_dataset, str) and Path(saved_dataset).is_dir() else str(DATA_ROOT)
-        except (OSError, ValueError):
-            dataset_path = str(DATA_ROOT)
-        self.dataset = tk.StringVar(value=dataset_path)
-        self.checked_dataset = None
-        self.adapter = tk.StringVar()
-        self.epochs = tk.StringVar(value='1')
-        self.learning_rate = tk.StringVar(value='0.0001')
-        self.agent_target = tk.BooleanVar(value=False)
-        self.phase = tk.StringVar(value='等待开始')
-        self.data_notice = tk.StringVar(value='练习题和检查题分开保存。')
-        self.preparation_notice = tk.StringVar()
-        self.result_notice = tk.StringVar(value='完成后可查看验收结论与回答对比。')
-        self.result = None
-        self.run_rows = {}
-        self.finetune_details = None
-        self.training_details = None
-        self.last_episode = None
-        self._build()
-        self.dataset.trace_add('write', self._dataset_changed)
-        self.phase.trace_add('write', lambda *_: self.refresh_studio())
-        root.protocol('WM_DELETE_WINDOW', self.close)
-        root.report_callback_exception = self.callback_error
-        self.refresh_setup()
-        self.refresh_runs()
-        self.select_page(0)
-        self.poll_id = root.after(80, self.poll)
 
     def frame(self, parent, color=None, **kwargs):
         return tk.Frame(parent, bg=color or self.colors['bg'], **kwargs)
@@ -285,7 +317,13 @@ class TrainerApp:
         self._knowledge_page(self.knowledge_scroll.body)
         for page in self.pages:
             page.bind_wheel(page.body)
-        self.root.bind('<<FreeAITextSizeChanged>>', self._queue_reflow, add='+')
+        self.bind_root('<<FreeAITextSizeChanged>>', self._queue_reflow)
+
+    def bind_root(self, event, callback):
+        self._root_bindings.append((event, self.root.bind(event, callback, add='+')))
+
+    def trace_write(self, variable, callback):
+        self._variable_traces.append((variable, variable.trace_add('write', callback)))
 
     def refresh_studio(self, **kwargs):
         from trainer_studio import refresh_studio
@@ -319,14 +357,17 @@ class TrainerApp:
         self.theme_notice_label.pack(fill='x', pady=(0, 8), before=self.page_holder)
 
     def _queue_reflow(self, event=None):
-        if getattr(self, '_layout_after_id', None):
+        if self._disposed:
+            return
+        if self._layout_after_id is not None:
             self.root.after_cancel(self._layout_after_id)
         self._layout_after_id = self.root.after_idle(self.reflow)
 
     def reflow(self):
         self._layout_after_id = None
         from trainer_studio import arrange_studio
-        self._resize_sidebar()
+        if not self.embedded:
+            self._resize_sidebar()
         arrange_studio(self)
         for row in self.control_rows:
             row.reflow()
@@ -353,17 +394,20 @@ class TrainerApp:
         self.wrap_label(page, title, size=26, bold=True).pack(fill='x')
         self.wrap_label(page, subtitle, size=11, color=self.colors['muted']).pack(fill='x', pady=(5, 18))
 
-    def card(self, parent, title):
+    def card(self, parent, title, *, icon):
         container = RoundedFrame(parent, bg=self.colors['surface'], radius=14,
                                  padding=(20, 16), border=self.colors['card_border'])
         container.pack(fill='x', pady=(0, 14))
         box = container.body
         box.container = container
-        self.wrap_label(box, title, size=14, bold=True).pack(fill='x', pady=(0, 10))
+        heading = self.frame(box, self.colors['surface'])
+        heading.pack(fill='x', pady=(0, 10))
+        Icon(heading, icon, color=self.colors['accent']).pack(side='left', padx=(0, 8))
+        self.wrap_label(heading, title, size=14, bold=True).pack(side='left', fill='x', expand=True)
         return box
 
-    def button(self, parent, text, command, variant='secondary', width=None):
-        button = FlatButton(parent, text=text, command=command, variant=variant, width=width, height=38)
+    def button(self, parent, text, command, variant='secondary', width=None, *, icon=None):
+        button = FlatButton(parent, text=text, command=command, icon=icon, variant=variant, width=width, height=38)
         if isinstance(parent, ControlRow):
             parent.reflow()
         else:
@@ -442,16 +486,22 @@ class TrainerApp:
         self.record_stats = self.frame(page)
         self.record_stats.pack(fill='x', pady=(0, 12))
         self.record_tiles = []
-        for key, caption in (('all', '全部训练'), ('passed', '验收通过'), ('review', '待核实'), ('failed', '未通过 / 未完成')):
+        for key, caption, icon, color in (('all', '全部训练', 'copy', 'accent'),
+                                          ('passed', '验收通过', 'check', 'success'),
+                                          ('review', '待核实', 'eye', 'muted'),
+                                          ('failed', '未通过 / 未完成', 'close', 'muted')):
             tile = RoundedFrame(self.record_stats, bg=self.colors['surface'], radius=12,
                                 border=self.colors['card_border'], padding=(16, 11))
-            label(tile.body, textvariable=self.record_totals[key], size=23, bold=True,
-                  color=self.colors['accent'] if key == 'passed' else self.colors['text']).pack(anchor='w')
-            label(tile.body, caption, size=10, color=self.colors['muted']).pack(anchor='w', pady=(3, 0))
+            metric = self.frame(tile.body, self.colors['surface'])
+            metric.pack(fill='x')
+            Icon(metric, icon, color=self.colors[color]).pack(side='right')
+            label(metric, textvariable=self.record_totals[key], size=23, bold=True,
+                  color=self.colors['success'] if key == 'passed' else self.colors['text']).pack(side='left')
+            self.wrap_label(tile.body, caption, size=10, color=self.colors['muted']).pack(fill='x', pady=(3, 0))
             self.record_tiles.append(tile)
         self.record_stats.bind('<Configure>', self._arrange_record_stats)
         self._arrange_record_stats()
-        library = self.card(page, '训练历史')
+        library = self.card(page, '训练历史', icon='clock')
         toolbar = self.button_row(library)
         toolbar.pack(fill='x', pady=(0, 12))
         self.record_filter = tk.StringVar(value='全部记录')
@@ -459,9 +509,9 @@ class TrainerApp:
             values=('全部记录', '验收通过', '需要核实', '验收未通过', '未完成'), width=12,
             font=ui_font(self.root, 11), style='Studio.TCombobox')
         self.record_filter_picker.bind('<<ComboboxSelected>>', lambda event: self.refresh_runs())
-        self.button(toolbar, '刷新', self.refresh_runs, variant='ghost', width=75)
-        self.button(toolbar, '查看文件', self.open_selected_run, variant='ghost', width=100)
-        self.button(toolbar, '验收说明', self.acceptance_help, variant='ghost', width=100)
+        self.button(toolbar, '刷新', self.refresh_runs, icon='refresh', variant='ghost')
+        self.button(toolbar, '查看文件', self.open_selected_run, icon='folder', variant='ghost')
+        self.button(toolbar, '验收说明', self.acceptance_help, icon='info', variant='ghost')
         self.run_tree = self.tree(library, columns=('status', 'name'), show='headings', height=5)
         self.run_tree.heading('status', text='验收状态')
         self.run_tree.column('status', width=130, minwidth=90, stretch=False)
@@ -475,18 +525,20 @@ class TrainerApp:
                         color=self.colors['muted']).pack(fill='x', pady=(0, 18))
         empty_actions = self.button_row(self.records_empty)
         empty_actions.pack(fill='x', pady=(0, 18))
-        self.button(empty_actions, '前往训练工作室', lambda: self.select_page(0), variant='accent', width=190)
-        self.button(empty_actions, '显示全部记录', self.clear_record_filter, variant='ghost', width=155)
+        self.button(empty_actions, '前往训练工作室', lambda: self.select_page(0), icon='grid', variant='accent')
+        self.button(empty_actions, '显示全部记录', self.clear_record_filter, icon='copy', variant='ghost')
         self.result_area = self.frame(page)
-        summary_card = self.card(self.result_area, '验收结果')
+        summary_card = self.card(self.result_area, '验收结果', icon='checklist')
         self.record_summary = tk.StringVar(value='选择一条训练记录，查看验收依据。')
         self.wrap_label(summary_card, textvariable=self.record_summary, size=11).pack(fill='x', pady=(2, 10))
         result_tools = self.button_row(summary_card)
         result_tools.pack(fill='x')
-        self.publish_button = self.button(result_tools, '加入客户端模型', self.publish_result, variant='primary', width=185)
+        self.publish_button = self.button(result_tools, '加入客户端模型', self.publish_result,
+                                          icon='plus', variant='primary')
         self.publish_button.configure(state='disabled')
-        self.button(result_tools, '详细检查结果', lambda: self.show_details('训练详细记录', self.finetune_details), variant='ghost', width=150)
-        answers = self.card(self.result_area, '回答对比')
+        self.button(result_tools, '详细检查结果', lambda: self.show_details('训练详细记录', self.finetune_details),
+                    icon='checklist', variant='ghost')
+        answers = self.card(self.result_area, '回答对比', icon='sidebar')
         self.question = tk.StringVar()
         self.question_picker = ttk.Combobox(answers, textvariable=self.question, state='readonly',
                                             font=ui_font(self.root, 11), style='Studio.TCombobox')
@@ -532,6 +584,22 @@ class TrainerApp:
         self.heading(page, '经验库', '保存实际结果，核对依据，把一次纠错变成可复用的做法。')
         self.knowledge_panel = TrainingKnowledgePanel(self, page)
         self.knowledge_panel.notice.set('训练结果与客户端的使用记录会保存在同一个经验库中。选择记录后即可纠错。')
+        from memory_algorithm_panel import MemoryAlgorithmPanel
+        self.memory_algorithm = MemoryAlgorithmPanel(self, self.knowledge_panel.notebook)
+        self.knowledge_panel.notebook.add(self.memory_algorithm.frame, text='记忆算法')
+        self.knowledge_panel.notebook.bind('<<NotebookTabChanged>>', self._knowledge_tab_changed, add='+')
+
+    def _knowledge_tab_changed(self, event=None):
+        panel = self.knowledge_panel
+        scoring = panel.notebook.select() == str(self.memory_algorithm.frame)
+        for widget, padding in ((panel.flow_heading, (0, 5)), (panel.flow_description, 0),
+                                (panel.summary_scope_label, (0, 6))):
+            if scoring:
+                widget.pack_forget()
+            elif not widget.winfo_manager():
+                widget.pack(fill='x', pady=padding, before=panel.notebook)
+        if scoring:
+            self.memory_algorithm.on_show()
 
     def select_page(self, index):
         from trainer_studio import PAGE_TITLES
@@ -543,11 +611,51 @@ class TrainerApp:
         for number, button in enumerate(self.nav):
             button.configure(variant='selected' if number == index else 'ghost')
         self.page_index = index
-        self.page_caption.set(PAGE_TITLES[index])
+        if not self.embedded:
+            self.page_caption.set(PAGE_TITLES[index])
         if index == 1:
             self.refresh_runs()
-        elif index == 2 and not self.busy:
+        elif index == 2 and not (self.busy or self.host_busy):
             self.knowledge_panel.refresh()
+            self._knowledge_tab_changed()
+
+    def switch_knowledge(self, knowledge):
+        """Drop selections and cached scores when the host selects another AI."""
+        if self.knowledge is knowledge:
+            return
+        self.knowledge = knowledge
+        self.last_episode = None
+        panel = self.knowledge_panel
+        panel.store = knowledge
+        panel.episodes.clear()
+        panel.rules.clear()
+        panel.selected_episode = panel.export_details = None
+        panel.episode_tree.delete(*panel.episode_tree.get_children())
+        panel.rule_tree.delete(*panel.rule_tree.get_children())
+        panel.episode_hint.set('尚未选择使用记录')
+        for widget in (panel.original, panel.rule_detail, panel.correction, panel.lesson, panel.replace_lesson):
+            state = widget.cget('state')
+            self.write(widget, '')
+            widget.configure(state=state)
+        for variable in (panel.scope, panel.replace_scope, panel.replace_domain):
+            variable.set('')
+        panel.notice.set('经验库属于当前 AI；切换 AI 后分别保存。')
+        judge = self.memory_algorithm
+        judge.store = None
+        judge.summary = {}
+        judge._fill_results([])
+        for variable in judge.metrics.values():
+            variable.set('—')
+
+    def on_show(self):
+        if self.embedded:
+            self.switch_knowledge(self.client.knowledge)
+        self.sync_host_busy()
+        self.refresh_setup()
+        if self.page_index == 2:
+            if not (self.busy or self.host_busy):
+                self.knowledge_panel.refresh()
+            self._knowledge_tab_changed()
 
     def toggle_parameters(self):
         if self.parameters.winfo_manager():
@@ -585,10 +693,11 @@ class TrainerApp:
         self.preparation_notice.set('本地微调 · 模型约 1.5 GB' +
                                     (' · 训练工具需另行下载数 GB' if not tools_ready else ''))
         self.tools_button.configure(text='训练工具已就绪' if tools_ready else '准备训练工具')
+        working = self.busy or self.host_busy
         self.model_button.configure(text='模型已下载' if model_ready else '下载模型',
-                                    state='disabled' if model_ready or self.busy else 'normal')
+                                    state='disabled' if model_ready or working else 'normal')
         self.use_model_button.configure(text='已选用' if selected else '选用模型',
-                                       state='normal' if model_ready and not selected and not self.busy else 'disabled')
+                                       state='normal' if model_ready and not selected and not working else 'disabled')
         self._queue_reflow()
         self.refresh_studio(tools_ready=tools_ready, model_ready=model_ready)
 
@@ -627,6 +736,8 @@ class TrainerApp:
                     lambda _: self.refresh_setup(), cancellable=True)
 
     def check_data(self):
+        if not self._task_available():
+            return
         directory = self.dataset.get()
         self.checked_dataset = None
         def done(counts):
@@ -640,7 +751,7 @@ class TrainerApp:
         self.submit('正在检查练习题', lambda: bridge.inspect_data(directory), done)
 
     def finetune(self):
-        if self.busy:
+        if not self._task_available():
             return
         if self.trainer_model.get() != 'legacy-training-model':
             self.refresh_setup()
@@ -653,11 +764,12 @@ class TrainerApp:
             self.select_page(0)
             self.status.set('请先准备训练工具和独立的入门模型。')
             return
-        from compute_guard import busy_reason
-        occupied = busy_reason()
-        if occupied:
-            self.status.set(occupied + ' 请先在客户端设置中释放模型。')
-            return
+        if not self.embedded:
+            from compute_guard import busy_reason
+            occupied = busy_reason()
+            if occupied:
+                self.status.set(occupied + ' 请先在客户端设置中释放模型。')
+                return
         stop_path = ARTIFACTS / ('stop-' + uuid4().hex + '.flag')
         settings = (self.dataset.get(), self.epochs.get(), self.learning_rate.get(),
                     self.adapter.get().strip(), self.agent_target.get(), stop_path)
@@ -674,6 +786,10 @@ class TrainerApp:
                 command[0] = str(interpreter)
                 if self.cancel_event.is_set():
                     return {'cancelled': True}
+                if self.embedded:
+                    self._prepare_training_compute()
+                    if self.cancel_event.is_set():
+                        return {'cancelled': True}
                 return bridge.train_process(command, lambda event: self.events.put(('update', self.training_event, event)))
             except Exception as exc:
                 try:
@@ -699,6 +815,21 @@ class TrainerApp:
                 self.result_notice.set('结果已保存 · ' + acceptance_label(loaded['acceptance']))
                 self.refresh_runs()
         self.submit('正在训练，显卡暂由训练工作台使用', work, done, kind='training', cancellable=True)
+
+    @staticmethod
+    def _prepare_training_compute():
+        from compute_guard import busy_reason
+
+        occupied = busy_reason()
+        if occupied:
+            import qwen_chat
+
+            lease = getattr(qwen_chat._runtime, '_compute_lease', None)
+            if lease is not None and lease.kind == 'inference' and lease.held:
+                qwen_chat.shutdown()
+                occupied = busy_reason()
+        if occupied:
+            raise RuntimeError(occupied)
 
     def training_event(self, event):
         if self.training_details is not None:
@@ -729,18 +860,32 @@ class TrainerApp:
 
     def stop_training(self):
         if not self.busy:
+            if self._can_stop_host_task():
+                self.client.stop_generation()
             return
-        self.cancel_event.set()
+        if self.cancel_event.is_set():
+            return True
         if self.current_job == 'training' and self.stop_path:
-            self.stop_path.parent.mkdir(parents=True, exist_ok=True)
-            self.stop_path.touch()
+            try:
+                self.stop_path.parent.mkdir(parents=True, exist_ok=True)
+                self.stop_path.touch()
+            except OSError:
+                logging.exception('Unable to write training stop request')
+                self.status.set('停止请求未送达：请检查训练数据目录是否可写，然后再次点击停止。')
+                self.sync_host_busy()
+                return False
             self.status.set('已请求安全停止，等待当前训练或检查步骤结束。')
         elif self.current_job == 'hf-dataset':
             self.status.set('正在停止数据请求，未完成的导入不会选作训练数据。')
+        elif self.current_job == 'memory-judge':
+            self.status.set('正在停止经验评价，已经完成的评分会保留。')
         else:
             self.status.set('正在停止准备任务，已下载的文件会保留。')
+        self.cancel_event.set()
         self._set_stop('disabled')
+        self.dataset_panel.sync_busy()
         self.refresh_studio()
+        return True
 
     def _set_stop(self, state):
         for button in self.stop_buttons:
@@ -838,7 +983,7 @@ class TrainerApp:
 
     def _refresh_publish_button(self):
         if hasattr(self, 'publish_button'):
-            eligible = (not self.busy and self.result is not None
+            eligible = (not (self.busy or getattr(self, 'host_busy', False)) and self.result is not None
                         and self.result.get('acceptance', {}).get('status') == 'passed')
             self.publish_button.configure(state='normal' if eligible else 'disabled')
 
@@ -908,82 +1053,156 @@ class TrainerApp:
             os.startfile(self.run_rows[selected[0]]['path'])
 
     def show_details(self, title, value):
-        window = tk.Toplevel(self.root)
+        window = tk.Toplevel(self.body)
         window.title(title)
         window.geometry('900x620')
         window.configure(bg=self.colors['bg'])
         text = self.text(window, height=20)
         self.write(text, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
-    def submit(self, title, work, done, *, kind='task', cancellable=False):
+    @property
+    def host_busy(self):
+        return self.embedded and bool(self.client.busy or self.client.downloading)
+
+    def _can_stop_host_task(self):
+        return self.embedded and self.client.busy and getattr(self.client, 'cancellable', False)
+
+    def sync_host_busy(self):
+        if self._disposed:
+            return
+        locked = self.busy or self.host_busy
+        if locked != self._controls_locked:
+            self._controls_locked = locked
+            for button in self.buttons:
+                button.configure(state='disabled' if locked else 'normal')
+            self._refresh_publish_button()
+            self.refresh_setup()
+        stop_enabled = (self.cancellable and not self.cancel_event.is_set()) if self.busy else self._can_stop_host_task()
+        self._set_stop('normal' if stop_enabled else 'disabled')
+        if self.embedded:
+            status = self.status
+            if self.host_busy and not self.busy:
+                name = 'status' if self.client.busy else 'download_status'
+                status = getattr(self.client, name, status)
+            self.footer_status.configure(textvariable=status)
+        self.dataset_panel.sync_busy()
+
+        if hasattr(self, 'memory_algorithm'):
+            self.memory_algorithm.sync_busy()
+
+    def _task_available(self):
+        if self._disposed:
+            return False
         if self.busy:
             self.status.set('当前任务还在进行，请先等待结束或停止。')
-            return
-        self.busy = True
-        if hasattr(self, 'dataset_panel'):
-            self.dataset_panel.sync_busy()
+            return False
+        if self.host_busy:
+            self.status.set('客户端正在下载，请等下载结束或暂停后再试。' if self.client.downloading else
+                            '客户端正在处理任务，请等任务结束或停止后再试。')
+            return False
+        return True
+
+    def _notify_host(self):
+        if self.embedded:
+            self.client.training_state_changed(self)
+
+    def submit(self, title, work, done, *, kind='task', cancellable=False):
+        if not self._task_available():
+            return False
+        self.busy, self.cancellable = True, cancellable
         self.current_job = kind
         self.cancel_event.clear()
         self.status.set(title)
         self.phase.set('等待开始')
-        for button in self.buttons:
-            button.configure(state='disabled')
-        self._set_stop('normal' if cancellable else 'disabled')
+        self._notify_host()
+        self.sync_host_busy()
         self.refresh_studio()
         def run():
             try:
                 self.events.put(('done', done, work()))
             except Exception as exc:
                 self.events.put(('error', None, exc))
-        threading.Thread(target=run, name='freeai-training-task', daemon=True).start()
+        try:
+            threading.Thread(target=run, name='freeai-training-task', daemon=True).start()
+        except RuntimeError as exc:
+            self._finish_task('error', None, exc)
+            return False
+        return True
+
+    def _finish_task(self, kind, callback, value):
+        self.busy = self.cancellable = False
+        self.current_job = None
+        self.stop_path = None
+        try:
+            self.status.set(str(value) if kind == 'error' else '本次操作已完成。')
+        finally:
+            # Some completions submit another step, such as dataset preview.
+            self._notify_host()
+        self.sync_host_busy()
+        if kind == 'error':
+            self.phase.set('已停止' if self.cancel_event.is_set() else '本次任务未完成')
+            self.write(self.log, '\n' + str(value) + '\n', True)
+            from trainer_studio import set_log_visible
+            set_log_visible(self, True)
+        else:
+            callback(value)
+        self._refresh_publish_button()
+        self.refresh_setup()
 
     def poll(self):
+        self.poll_id = None
         try:
             while True:
                 kind, callback, value = self.events.get_nowait()
                 if kind == 'update':
                     callback(value)
                     continue
-                self.busy = False
-                if hasattr(self, 'dataset_panel'):
-                    self.dataset_panel.sync_busy()
-                self.current_job = None
-                self.stop_path = None
-                self._set_stop('disabled')
-                for button in self.buttons:
-                    button.configure(state='normal')
-                if kind == 'error':
-                    message = str(value)
-                    self.status.set(message)
-                    self.phase.set('已停止' if self.cancel_event.is_set() else '本次任务未完成')
-                    self.write(self.log, '\n' + message + '\n', True)
-                    from trainer_studio import set_log_visible
-                    set_log_visible(self, True)
-                else:
-                    self.status.set('本次操作已完成。')
-                    callback(value)
-                self._refresh_publish_button()
-                self.refresh_setup()
+                self._finish_task(kind, callback, value)
         except queue.Empty:
             pass
         except Exception as exc:
             self.status.set('界面更新未完成：' + str(exc))
             logging.exception('Trainer callback failed')
-        self.poll_id = self.root.after(80, self.poll)
+        finally:
+            if not self._disposed:
+                self.poll_id = self.root.after(80, self.poll)
 
     def callback_error(self, kind, value, traceback):
         logging.error('Trainer UI error', exc_info=(kind, value, traceback))
         self.status.set(str(value))
 
     def close(self):
+        if self.embedded:
+            self.client.close()
+            return
         if self.busy:
-            self.stop_training()
+            if self.stop_training() is False:
+                return
             self.status.set('正在停止当前任务。结束后可以关闭，训练记录会保留。')
             return
-        self.root.after_cancel(self.poll_id)
-        if getattr(self, '_layout_after_id', None):
-            self.root.after_cancel(self._layout_after_id)
+        self.dispose()
         self.root.destroy()
+
+    def dispose(self):
+        """Release UI callbacks and widgets after the host has stopped any work."""
+        if self._disposed:
+            return
+        self._disposed = True
+        automation = getattr(self, 'memory_automation', None)
+        if automation is not None:
+            automation.dispose()
+        self.memory_algorithm.dispose()
+        for after_id in (self.poll_id, self._layout_after_id):
+            if after_id is not None:
+                self.root.after_cancel(after_id)
+        self.poll_id = self._layout_after_id = None
+        for event, callback_id in self._root_bindings:
+            self.root.unbind(event, callback_id)
+        self._root_bindings.clear()
+        for variable, trace_id in self._variable_traces:
+            variable.trace_remove('write', trace_id)
+        self._variable_traces.clear()
+        self.body.destroy()
 
 
 def main():

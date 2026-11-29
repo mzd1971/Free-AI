@@ -28,7 +28,7 @@ class NativeSettingsScenario(unittest.TestCase):
         root = tk.Tk()
         self.addCleanup(root.destroy)
         root.withdraw()
-        with patch.object(tk, 'Toplevel', side_effect=AssertionError('settings opened another window')):
+        with patch('ui_popover.Popover.open', side_effect=AssertionError('settings opened another window')):
             app = ClientApp(root)
         self.addCleanup(lambda: root.after_cancel(app.poll_id))
         callback_errors = []
@@ -64,10 +64,12 @@ class NativeSettingsScenario(unittest.TestCase):
         app.select_page(2)
         self.assertEqual(list(panel.category_buttons),
                          ['general', 'coding', 'models', 'appearance', 'shortcuts', 'storage', 'about'])
+        self.assertEqual([button.cget('icon') for button in panel.category_buttons.values()],
+                         ['shield', 'code', 'memory', 'sparkle', 'keyboard', 'folder', 'info'])
         self.assertEqual(visible_sections(), {'general': 2})
         self.assertEqual(panel.heading.cget('text'), '常规与权限')
         self.assertEqual(app.project.permission_mode.get(), 'standard')
-        self.assertTrue(panel.permission_buttons['standard'].cget('text').startswith('✓'))
+        self.assertEqual(panel.permission_buttons['standard'].cget('icon'), 'check')
 
         for query in ('长期记忆', '外置上下文', '记忆'):
             panel.query.set(query)
@@ -123,7 +125,8 @@ class NativeSettingsScenario(unittest.TestCase):
         panel.category_buttons['general'].invoke()
         panel.permission_buttons['readonly'].invoke()
         self.assertEqual(app.sessions.project_settings(first)['permission_mode'], 'readonly')
-        self.assertTrue(panel.permission_buttons['readonly'].cget('text').startswith('✓'))
+        self.assertEqual(panel.permission_buttons['readonly'].cget('icon'), 'check')
+        self.assertEqual(panel.permission_buttons['standard'].cget('icon'), 'shield')
         release = threading.Event()
         app.submit('测试进行中', release.wait, lambda result: None)
         try:
@@ -143,7 +146,7 @@ class NativeSettingsScenario(unittest.TestCase):
         app.load_conversation(second)
         self.assertEqual(app.project.permission_mode.get(), 'standard')
         app.load_conversation(first)
-        self.assertTrue(panel.permission_buttons['readonly'].cget('text').startswith('✓'))
+        self.assertEqual(panel.permission_buttons['readonly'].cget('icon'), 'check')
         panel.permission_buttons['automatic'].invoke()
         self.assertEqual(app.sessions.project_settings(first)['permission_mode'], 'automatic')
         self.assertEqual(app.sessions.project_settings(second), {})

@@ -65,10 +65,15 @@ class AgentWorkflowTests(unittest.TestCase):
             [('read_file', {'path': 'src/code.py'}), ('replace_text', change), ('replace_text', change)],
             [('replace_text', change)], '编辑完成。',
         )
-        result = agent.run('定位文本，然后完成修复。')
+        task = '定位文本，然后完成修复。'
+        result = agent.run(task)
         self.assertEqual(result['status'], 'completed', result)
-        self.assertIn('ROOT_RULE', self.model.calls[0][-1]['content'])
-        self.assertNotIn('LOCAL_RULE', self.model.calls[0][-1]['content'])
+        request = self.model.calls[0]
+        self.assertEqual(request[-1], {'role': 'user', 'content': task})
+        self.assertEqual(request[0]['role'], 'system')
+        background = json.loads(request[0]['content'].rsplit('\n参考资料（JSON 字符串）：\n', 1)[1])
+        self.assertIn('ROOT_RULE', background)
+        self.assertNotIn('LOCAL_RULE', background)
         self.assertEqual(self.results('search_text')[0]['matches'], [
             {'path': 'src/code.py', 'line': 1, 'text': 'value = "测试命中"'},
         ])
@@ -119,10 +124,11 @@ class AgentWorkflowTests(unittest.TestCase):
         original_artifacts = {file.name: file.read_bytes() for file in run.iterdir()}
         self.events.clear()
         self.approvals.clear()
+        task = '继续验证之前的修复。'
         resumed = self.agent(
             [('read_file', {'path': 'status.txt'})], [('run_command', CHECK)], [('run_command', CHECK)],
             '已通过指定验证。', decisions=(False, True),
-        ).run('继续验证之前的修复。', resume_from=first['run_dir'])
+        ).run(task, resume_from=first['run_dir'])
         self.assertEqual(resumed['status'], 'completed', resumed)
         self.assertNotEqual(resumed['run_dir'], first['run_dir'])
         self.assertEqual(resumed['task_state']['parent_run'], run.name)
@@ -133,7 +139,12 @@ class AgentWorkflowTests(unittest.TestCase):
         self.assertEqual(source.read_text(encoding='utf-8'), 'ready')
         self.assertEqual([v['status'] for v in self.results('run_command')], ['denied', 'exited'])
         self.assertEqual([v['argv'] for v in self.approvals], [CHECK['argv'], CHECK['argv']])
-        self.assertIn('status.txt', self.model.calls[0][-1]['content'])
+        request = self.model.calls[0]
+        self.assertEqual(request[-1], {'role': 'user', 'content': task})
+        self.assertEqual(request[0]['role'], 'system')
+        background = json.loads(request[0]['content'].rsplit('\n参考资料（JSON 字符串）：\n', 1)[1])
+        self.assertIn(GOAL, background)
+        self.assertIn('status.txt', background)
         self.assertEqual({file.name: file.read_bytes() for file in run.iterdir()}, original_artifacts)
 
     def test_compaction_retains_goal_plan_and_early_edit(self):

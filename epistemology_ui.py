@@ -35,9 +35,11 @@ class EpistemologyPanel:
         self.responsive = responsive
         self.episodes, self.rules = {}, {}
         self.selected_episode = None
-        self._copy(page, '实际使用 → 你的反馈 → 可复用做法 → 下次自动查找',
-                   size=14, bold=True).pack(fill='x', pady=(0, 5))
-        self._copy(page, '覆盖编程、写作、电脑环境、教 AI 学习等问题；新建议经你确认后才会使用，也可以随时修正。').pack(fill='x')
+        self.flow_heading = self._copy(page, '实际使用 → 你的反馈 → 可复用做法 → 下次自动查找',
+                                       size=14, bold=True)
+        self.flow_heading.pack(fill='x', pady=(0, 5))
+        self.flow_description = self._copy(page, '覆盖编程、写作、电脑环境、教 AI 学习等问题；新建议经你确认后才会使用，也可以随时修正。')
+        self.flow_description.pack(fill='x')
         self.notebook = ttk.Notebook(page)
         self.notebook.pack(fill='both', expand=True, pady=8)
         self.practice_page = ttk.Frame(self.notebook, padding=6)

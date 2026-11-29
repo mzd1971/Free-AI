@@ -37,15 +37,12 @@ InfoBeforeFile={#SourceRoot}\安装说明.txt
 [Languages]
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 [Tasks]
-Name: "desktopicon"; Description: "Free AI — 日常聊天与使用能力（推荐）"; GroupDescription: "桌面快捷方式："; Flags: checkedonce
-Name: "trainerdesktopicon"; Description: "Free AI 训练端 — 准备数据、训练与查看进步（可选）"; GroupDescription: "桌面快捷方式："; Flags: unchecked
+Name: "desktopicon"; Description: "Free AI — 聊天、项目助手与训练工作台"; GroupDescription: "桌面快捷方式："; Flags: checkedonce
 [Files]
 Source: "{#StageRoot}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
 Name: "{group}\Free AI"; Filename: "{app}\Free AI.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\free-ai.ico"
-Name: "{group}\Free AI 训练端"; Filename: "{app}\Free AI Trainer.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\free-ai.ico"
 Name: "{autodesktop}\Free AI"; Filename: "{app}\Free AI.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\free-ai.ico"; Tasks: desktopicon
-Name: "{autodesktop}\Free AI 训练端"; Filename: "{app}\Free AI Trainer.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\free-ai.ico"; Tasks: trainerdesktopicon
 [Run]
 Filename: "{app}\Free AI.exe"; Description: "打开 Free AI"; Flags: nowait postinstall skipifsilent
 [Code]

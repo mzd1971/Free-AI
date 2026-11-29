@@ -52,14 +52,15 @@ class NativeTypographyScenario(unittest.TestCase):
                 self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), root.winfo_rooty() + root.winfo_height())
             self.assertGreater(app.transcript.winfo_height(), 110)
             self.assertLess(app.chat_stack.winfo_width(), 1250)
-            # Length and skills are now reachable through the overflow menu,
+            # Length and skills are reachable through the graphical overflow panel,
             # instead of taking space away from the model and send controls.
-            with patch('tkinter.Menu.tk_popup'):
-                app.answer_menu()
-                menus = [widget for widget in root.winfo_children() if isinstance(widget, tk.Menu)]
-                self.assertTrue(any(menu.entrycget(index, 'label') == '对话长度…'
-                                    for menu in menus for index in range((menu.index('end') or 0) + 1)
-                                    if menu.type(index) == 'command'))
+            root.focus_force()
+            panel = app.answer_menu()
+            root.update()
+            self.assertTrue(panel.opened)
+            self.assertEqual(panel.rows['context'].option.title, '对话长度')
+            self.assertTrue(panel.rows['context'].option.enabled)
+            panel.close()
         self.assertEqual(app.input.get('1.0', 'end').strip(), '不要丢失这段未发送的需求')
         self.assertEqual(app.transcript.get('1.0', 'end'), before)
         self.assertEqual(app.api_panel.model.get(), 'unsaved-model-draft')
@@ -77,7 +78,7 @@ class NativeTypographyScenario(unittest.TestCase):
         self.assertIs(panel, app.hf_model_panel)
         self.assertEqual(panel.query.get(), 'Qwen small')
         self.assertTrue(panel.winfo_viewable())
-        self.assertEqual(len(app.pages), 3)
+        self.assertEqual(len(app.pages), 4)
         self.assertFalse(errors, errors)
 
 

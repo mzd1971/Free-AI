@@ -34,7 +34,7 @@ class HuggingFacePanel(tk.Frame):
         search = tk.Frame(body, bg=C['surface'])
         search.pack(fill='x', pady=(10, 4))
         label(search, '模型名称', size=11).pack(side='left', padx=(0, 8))
-        self.search_button = FlatButton(search, '搜索', self.search, variant='primary', width=70, height=34, font_size=11)
+        self.search_button = FlatButton(search, '搜索', self.search, icon='search', variant='primary', width=70, height=34, font_size=11)
         self.search_button.pack(side='right', padx=(8, 0))
         self.entry = ttk.Entry(search, textvariable=self.query, width=12)
         self.entry.pack(side='left', fill='x', expand=True)
@@ -51,10 +51,10 @@ class HuggingFacePanel(tk.Frame):
         file_header = tk.Frame(self.files_area, bg=C['surface'])
         file_header.pack(fill='x', pady=(0, 4))
         label(file_header, 'GGUF 文件', size=11, bold=True).pack(side='left')
-        self.open_button = FlatButton(file_header, '打开仓库', self._open_repository,
+        self.open_button = FlatButton(file_header, '打开仓库', self._open_repository, icon='globe',
                                       variant='ghost', width=88, height=30, font_size=10)
         self.open_button.pack(side='right')
-        self.reload_button = FlatButton(file_header, '重新读取', self._load_files,
+        self.reload_button = FlatButton(file_header, '重新读取', self._load_files, icon='refresh',
                                         variant='ghost', width=88, height=30, font_size=10)
         self.reload_button.pack(side='right')
         self.file_tree = self._table(self.files_area, height=5, columns=(
@@ -66,7 +66,7 @@ class HuggingFacePanel(tk.Frame):
         self._wrap(self.files_area, textvariable=self.files_message).pack(fill='x', pady=(5, 0))
         self._wrap(self.files_area, textvariable=self.file_detail).pack(fill='x')
         self._wrap(self.files_area, textvariable=self.download_message).pack(fill='x')
-        self.download_button = FlatButton(self.files_area, '下载选中文件', self._download,
+        self.download_button = FlatButton(self.files_area, '下载选中文件', self._download, icon='download',
                                           variant='primary', width=132, height=34, font_size=11)
         self.download_button.pack(anchor='e', pady=(5, 0))
         self.sync_busy()

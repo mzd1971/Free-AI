@@ -100,10 +100,10 @@ class MemoryLearningTests(unittest.TestCase):
             prompts.append(json.loads(prompt.splitlines()[-1]))
             return json.dumps([candidate()])
 
-        long_message = '文' * 1000 + MESSAGE
+        long_message = '以后请用中文回复，' + '文' * 1000
         result = learn_from_turn(long_message, '答' * 301, generator, self.store)
-        self.assertEqual(prompts, [{'用户消息': '文' * 1000}])
-        self.assertIn('文' * 400, self.store.get(result[0]['id'])['evidence'])
+        self.assertEqual(prompts, [{'用户消息': long_message[:1000]}])
+        self.assertTrue(self.store.get(result[0]['id'])['evidence'].endswith(long_message[:400]))
         self.assertNotIn(MESSAGE, self.store.get(result[0]['id'])['evidence'])
         self.assertEqual(self.learn(candidate(title='长' * 101)), [])
         self.assertEqual(self.learn(candidate(title='长' * 100, content='请用中文交流'))[0]['title'], '长' * 100)
@@ -117,8 +117,9 @@ class MemoryLearningTests(unittest.TestCase):
         self.assertFalse(record['verified'])
         self.assertIn(original, record['evidence'])
         self.assertNotIn('青石 742', record['evidence'])
-        result = self.learn(item, message=original, answer='青石 742')
-        self.assertEqual(self.store.get(result[0]['id'])['content'], original)
+        self.assertEqual(record['content'], original)
+        exact = self.learn(item, message=original, answer='青石 742', agent_id='another')
+        self.assertEqual(self.store.get(exact[0]['id'])['evidence'], '用户原话：' + original)
 
     def test_invalid_extraction_and_store_failure_can_be_reported(self):
         errors = []

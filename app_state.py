@@ -1,6 +1,7 @@
 """Persistent conversations and preferences, independent of training artifacts."""
 import json
 import sqlite3
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ PROJECT_PERMISSION_MODES = frozenset({'standard', 'readonly', 'automatic'})
 PROJECT_SETTING_TYPES = {'enabled': bool, 'workspace': str, 'allow_write': bool, 'use_memory': bool,
                          'permission_mode': str, 'allow_web': bool, 'assistant_enabled': bool}
 REASONING_LIMIT = 24_000
-PROJECT_RESULT_FIELDS = ('status', 'answer', 'reasoning', 'run_dir', 'changes', 'episode_id', 'memory_updates', 'memory_ids', 'engine',
+PROJECT_RESULT_FIELDS = ('status', 'answer', 'reasoning', 'memory_notice', 'run_dir', 'changes', 'episode_id', 'memory_updates', 'memory_ids', 'engine',
                          'task_state', 'continuation_available', 'permission_mode',
                          'snapshot_dir', 'snapshot', 'acceptance', 'fixed_check', 'allow_web', 'web_sources',
                          'capability_mode', 'csv_attachment')
@@ -18,14 +19,31 @@ PROJECT_RECORD_LIMIT = 512 * 1024
 PROJECT_STATE_FIELDS = ('task', 'status', 'phase', 'parent_run', 'uncertain')
 
 CONTEXTS = {'日常聊天 · 4K': 4096, '阅读长文 · 16K': 16384, '深入讨论 · 32K': 32768}
+DEFAULT_AI_ID = 'freeai'
 ACTIVE_DRAFT_SESSION = 'client_active_session'
+_AI_PROFILE_FIELDS = ('id', 'name', 'description', 'created', 'updated')
 _KEEP_DRAFT = object()
 _EMPTY_DRAFT = ('', None, None, None)
 
 
-def _draft_key(identity):
+def _profile_details(name, description):
+    if not isinstance(name, str) or any(unicodedata.category(char) in ('Cc', 'Cs') for char in name):
+        raise ValueError('AI 名称无效。')
+    name = name.strip()
+    if not 1 <= len(name) <= 40:
+        raise ValueError('AI 名称须为 1 至 40 个字符。')
+    if not isinstance(description, str):
+        raise ValueError('AI 描述须为 1000 个字符以内的有效文本。')
+    description = description.replace('\r\n', '\n')
+    if len(description) > 1000 or any(char not in '\n\t' and unicodedata.category(char) in ('Cc', 'Cs')
+                                      for char in description):
+        raise ValueError('AI 描述须为 1000 个字符以内的有效文本。')
+    return name, description
+
+
+def _draft_key(identity, agent_id):
     if identity is None:
-        return ''
+        return '' if agent_id == DEFAULT_AI_ID else f'new-ai:{agent_id}'
     if not isinstance(identity, str) or not identity:
         raise ValueError('草稿会话无效。')
     return identity
@@ -62,11 +80,15 @@ class Sessions:
         self.path = directory / 'conversations.sqlite3'
         self._known_drafts = {}
         with self.connect() as db:
-            db.executescript('''CREATE TABLE IF NOT EXISTS sessions(
-                id TEXT PRIMARY KEY, title TEXT, updated TEXT);
+            db.executescript('''BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS sessions(
+                    id TEXT PRIMARY KEY, title TEXT, updated TEXT);
                 CREATE TABLE IF NOT EXISTS messages(
                 id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
                 CREATE TABLE IF NOT EXISTS messages_reasoning(
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS messages_memory_notices(
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                     text TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -81,7 +103,22 @@ class Sessions:
                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     assistant_index INTEGER NOT NULL, result_json TEXT NOT NULL,
                     workspace TEXT NOT NULL, activity TEXT NOT NULL,
-                    PRIMARY KEY(session_id, assistant_index));''')
+                    PRIMARY KEY(session_id, assistant_index));
+                CREATE TABLE IF NOT EXISTS profiles(
+                    id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL,
+                    created TEXT NOT NULL, updated TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS session_identity(
+                    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    agent_id TEXT NOT NULL REFERENCES profiles(id));
+                CREATE INDEX IF NOT EXISTS session_identity_agent ON session_identity(agent_id);''')
+            now = self.now()
+            db.execute('INSERT OR IGNORE INTO profiles VALUES(?,?,?,?,?)',
+                       (DEFAULT_AI_ID, 'Free AI', '', now, now))
+            db.execute('''INSERT INTO session_identity(session_id,agent_id)
+                          SELECT id, ? FROM sessions
+                          WHERE NOT EXISTS (SELECT 1 FROM session_identity WHERE session_id=sessions.id)''',
+                       (DEFAULT_AI_ID,))
+
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15)
@@ -91,16 +128,74 @@ class Sessions:
                 yield db
         finally:
             db.close()
-    def create(self):
+
+    @staticmethod
+    def _ai_profile(db, agent_id):
+        if not isinstance(agent_id, str) or not agent_id:
+            raise ValueError('AI 身份无效。')
+        row = db.execute('SELECT id,name,description,created,updated FROM profiles WHERE id=?', (agent_id,)).fetchone()
+        if row is None:
+            raise ValueError('AI 身份不存在。')
+        return dict(zip(_AI_PROFILE_FIELDS, row))
+
+    def ai_profiles(self):
+        with self.connect() as db:
+            rows = db.execute('SELECT id,name,description,created,updated FROM profiles ORDER BY id != ?, created, id',
+                              (DEFAULT_AI_ID,)).fetchall()
+        return [dict(zip(_AI_PROFILE_FIELDS, row)) for row in rows]
+
+    def ai_profile(self, agent_id=DEFAULT_AI_ID):
+        with self.connect() as db:
+            return self._ai_profile(db, agent_id)
+
+    def create_ai(self, name, description=''):
+        name, description = _profile_details(name, description)
+        now = self.now()
+        row = (uuid.uuid4().hex, name, description, now, now)
+        with self.connect() as db:
+            db.execute('INSERT INTO profiles VALUES(?,?,?,?,?)', row)
+        return dict(zip(_AI_PROFILE_FIELDS, row))
+
+    def update_ai(self, agent_id, name, description):
+        name, description = _profile_details(name, description)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            profile = self._ai_profile(db, agent_id)
+            now = self.now()
+            db.execute('UPDATE profiles SET name=?, description=?, updated=? WHERE id=?',
+                       (name, description, now, agent_id))
+        return dict(profile, name=name, description=description, updated=now)
+
+    @staticmethod
+    def _session_agent(db, identity):
+        if not isinstance(identity, str) or not identity:
+            raise ValueError('会话无效。')
+        row = db.execute('SELECT agent_id FROM session_identity WHERE session_id=?', (identity,)).fetchone()
+        if row is None:
+            raise ValueError('会话不存在。')
+        return row[0]
+
+    def session_agent(self, session_id):
+        with self.connect() as db:
+            return self._session_agent(db, session_id)
+
+    def create(self, agent_id=DEFAULT_AI_ID):
         identity = uuid.uuid4().hex
         with self.connect() as db:
+            self._ai_profile(db, agent_id)
             db.execute('INSERT INTO sessions VALUES(?,?,?)', (identity, '新的对话', self.now()))
+            db.execute('INSERT INTO session_identity VALUES(?,?)', (identity, agent_id))
         return identity
     @staticmethod
     def now():
         return datetime.now(timezone.utc).isoformat()
-    def recent(self):
+    def recent(self, agent_id=None):
         with self.connect() as db:
+            if agent_id is not None:
+                self._ai_profile(db, agent_id)
+                return db.execute('''SELECT sessions.id,title FROM sessions
+                                     JOIN session_identity ON session_identity.session_id=sessions.id
+                                     WHERE agent_id=? ORDER BY updated DESC LIMIT 50''', (agent_id,)).fetchall()
             return db.execute('SELECT id,title FROM sessions ORDER BY updated DESC LIMIT 50').fetchall()
     def messages(self, identity):
         with self.connect() as db:
@@ -116,24 +211,53 @@ class Sessions:
               WHERE role='assistant' ORDER BY message_index''', (identity,)).fetchall()
         return dict(rows)
 
+    def memory_notices(self, identity):
+        with self.connect() as db:
+            rows = db.execute('''WITH indexed_messages AS (
+                SELECT id, row_number() OVER (ORDER BY id) - 1 AS message_index
+                FROM messages WHERE session_id=?
+            ) SELECT message_index, text FROM indexed_messages
+              JOIN messages_memory_notices ON messages_memory_notices.message_id=indexed_messages.id
+              ORDER BY message_index''', (identity,)).fetchall()
+        return dict(rows)
+
+    def set_memory_notice(self, session_id, message_id, text):
+        if (not isinstance(session_id, str) or not session_id or type(message_id) is not int
+                or not -(2 ** 63) <= message_id < 2 ** 63 or not isinstance(text, str)):
+            raise ValueError('长期记忆提示无效。')
+        with self.connect() as db:
+            written = db.execute("""INSERT OR REPLACE INTO messages_memory_notices(message_id,text)
+                SELECT messages.id, ? FROM messages JOIN sessions ON messages.session_id=sessions.id
+                WHERE messages.id=? AND sessions.id=? AND messages.role='assistant'""", (text, message_id, session_id))
+            if written.rowcount != 1:
+                raise ValueError('长期记忆提示必须关联本会话的助手消息。')
+
     def has_session(self, identity):
         with self.connect() as db:
             return db.execute('SELECT 1 FROM sessions WHERE id=?', (identity,)).fetchone() is not None
 
-    def draft(self, identity):
-        key = _draft_key(identity)
+    def _check_draft_agent(self, db, identity, agent_id):
+        if identity is None:
+            self._ai_profile(db, agent_id)
+        elif self._session_agent(db, identity) != agent_id:
+            raise ValueError('草稿的 AI 身份与会话不同。')
+
+    def draft(self, identity, *, agent_id=DEFAULT_AI_ID):
+        key = _draft_key(identity, agent_id)
         with self.connect() as db:
+            self._check_draft_agent(db, identity, agent_id)
             row = db.execute('SELECT text,image_path,skill_file,skill_id FROM conversation_drafts WHERE draft_key=?',
                              (key,)).fetchone()
         self._known_drafts[key] = row or _EMPTY_DRAFT
         return self._known_drafts[key]
 
-    def save_draft(self, identity, text, image_path=None, skill_file=None, skill_id=None):
-        key = _draft_key(identity)
+    def save_draft(self, identity, text, image_path=None, skill_file=None, skill_id=None, *, agent_id=DEFAULT_AI_ID):
+        key = _draft_key(identity, agent_id)
         if not isinstance(text, str) or any(value is not None and not isinstance(value, str)
                                            for value in (image_path, skill_file, skill_id)):
             raise ValueError('草稿格式无效。')
         with self.connect() as db:
+            self._check_draft_agent(db, identity, agent_id)
             if text or image_path or skill_file:
                 snapshot = (text, image_path, skill_file, skill_id)
                 db.execute('INSERT OR REPLACE INTO conversation_drafts VALUES(?,?,?,?,?,?)',
@@ -143,24 +267,31 @@ class Sessions:
                 db.execute('DELETE FROM conversation_drafts WHERE draft_key=?', (key,))
         self._known_drafts[key] = snapshot
 
-    def append(self, identity, role, content, *, draft_from=_KEEP_DRAFT, reasoning=None):
+    def append(self, identity, role, content, *, draft_from=_KEEP_DRAFT, draft_agent_id=DEFAULT_AI_ID,
+               reasoning=None, memory_notice=None):
         if role not in ('user', 'assistant') or not isinstance(content, str):
             raise ValueError('Invalid conversation message')
         if reasoning is not None:
             if role != 'assistant':
                 raise ValueError('模型思考只能随助手消息保存。')
             reasoning = _bounded_reasoning(reasoning)
+        if memory_notice is not None and (role != 'assistant' or not isinstance(memory_notice, str)):
+            raise ValueError('长期记忆提示只能随助手消息保存。')
         if draft_from is not _KEEP_DRAFT and (role != 'user' or draft_from not in (None, identity)):
             raise ValueError('只能随发送的用户消息清除对应草稿。')
-        draft_key = _draft_key(draft_from) if draft_from is not _KEEP_DRAFT else None
+        draft_key = _draft_key(draft_from, draft_agent_id) if draft_from is not _KEEP_DRAFT else None
         with self.connect() as db:
-            if not db.execute('SELECT id FROM sessions WHERE id=?', (identity,)).fetchone():
-                raise ValueError('Conversation does not exist')
+            agent_id = self._session_agent(db, identity)
+            if draft_key is not None and draft_agent_id != agent_id:
+                raise ValueError('草稿的 AI 身份与会话不同。')
             message = db.execute('INSERT INTO messages(session_id,role,content) VALUES(?,?,?)',
                                  (identity, role, content))
             if reasoning:
                 db.execute('INSERT INTO messages_reasoning(message_id,text) VALUES(?,?)',
                            (message.lastrowid, reasoning))
+            if memory_notice is not None:
+                db.execute('INSERT INTO messages_memory_notices(message_id,text) VALUES(?,?)',
+                           (message.lastrowid, memory_notice))
             db.execute('UPDATE sessions SET updated=? WHERE id=?', (self.now(), identity))
             if role == 'user':
                 db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的对话'", (content.replace('\n', ' ')[:22], identity))
@@ -219,6 +350,8 @@ class Sessions:
     def _encode_project_run(result, workspace, activity):
         public = {field: result[field] for field in PROJECT_RESULT_FIELDS if field in result}
         reasoning = _bounded_reasoning(public.pop('reasoning')) if 'reasoning' in public else ''
+        if 'memory_notice' in public and not isinstance(public['memory_notice'], str):
+            raise ValueError('长期记忆提示必须为文本。')
         if 'capability_mode' in public and public['capability_mode'] not in ('assistant', 'project'):
             raise ValueError('助手能力范围无效。')
         if 'csv_attachment' in public and type(public['csv_attachment']) is not bool:

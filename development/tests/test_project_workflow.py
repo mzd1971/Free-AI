@@ -57,7 +57,7 @@ def exercise(test):
             'from pathlib import Path; Path("value.py").write_text("value = 1\\n"); '
             'Path("new.txt").write_text("created"); Path("old.txt").unlink()']
     with patch.object(app.manager, 'ready', return_value=True), patch('local_project_model.LocalProjectModel') as model:
-        model.return_value = FixtureModel([('run_command', {'argv': edit})])
+        model.return_value = FixtureModel([('run_command', {'argv': edit})], final='已执行修改。✅\U0001f680')
         draft('通过命令修改项目')
         app.send_chat()
         settle()
@@ -85,6 +85,7 @@ def exercise(test):
         test.assertTrue(first.can_resume())
         test.assertIn('AssertionError', first.activity)
         test.assertIn('AssertionError', app.history[-1]['content'])
+        test.assertIn('回答\n' + app.history[-1]['content'], app.transcript.get('1.0', 'end'))
         test.assertIn('AssertionError', app.sessions.messages(identity)[-1]['content'])
 
         model.return_value = FixtureModel([
@@ -136,6 +137,7 @@ def exercise(test):
         test.assertEqual((workspace / 'old.txt').read_text(), 'original')
         test.assertEqual((workspace / 'new.txt').read_text(), 'user changed it')
         test.assertIn('new.txt', first.activity)
+        test.assertIn('回答\n' + app.history[first.assistant_index]['content'], app.transcript.get('1.0', 'end'))
 
         app.project.set_permission_mode('readonly')
         with patch('project_verification.run_verification') as blocked:

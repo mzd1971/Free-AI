@@ -30,12 +30,14 @@ class NativeRetrievalScenario(unittest.TestCase):
         app = ClientApp(root)
         self.addCleanup(app.close)
         store = app.personal_memory
-        primary = store.remember('构建脚本', '从仓库根目录执行构建脚本。', evidence='用户原话：执行构建脚本。')
-        disabled = store.remember('旧版构建脚本', '过去使用单独的脚本。')
+        agent_id = app.sessions.create_ai('构建助手')['id']
+        self.assertTrue(app.select_ai(agent_id))
+        primary = store.remember('构建脚本', '从仓库根目录执行构建脚本。', agent_id=agent_id, evidence='用户原话：执行构建脚本。')
+        disabled = store.remember('旧版构建脚本', '过去使用单独的脚本。', agent_id=agent_id)
         store.set_status(disabled['id'], 'disabled')
         project = scratch / 'first-project'
-        store.remember('项目构建脚本', '在项目目录执行。', scope='project', workspace=project)
-        store.remember('其他项目脚本', '属于其他项目。', scope='project', workspace=scratch / 'second-project')
+        store.remember('项目构建脚本', '在项目目录执行。', scope='project', agent_id=agent_id, workspace=project)
+        store.remember('其他项目脚本', '属于其他项目。', scope='project', agent_id=agent_id, workspace=scratch / 'second-project')
         app.project.assistant_enabled.set(False)
         set_text_size(root, 'extra_large')
         root.geometry(f'{app.px(940)}x{app.px(640)}+9000+9000')
@@ -67,21 +69,22 @@ class NativeRetrievalScenario(unittest.TestCase):
             with sqlite3.connect(store.path) as conn:
                 return conn.execute('SELECT COUNT(*) FROM memory_audit').fetchone()[0]
 
-        before = store.list()
+        before = store.list(agent_id=agent_id)
         audit_before = audit_count()
         query = '怎样执行构建脚本？'
         preview.query.set(query)
-        expected = store.preview_call(query, budget=1400)
+        expected = store.preview_call(query, agent_id=agent_id, budget=1400)
         with patch.object(store, 'preview_call', wraps=store.preview_call) as call:
             preview.test_button.invoke()
-            call.assert_called_once_with(query, workspace='', budget=1400, max_items=None, minimum_match=1)
+            call.assert_called_once_with(query, agent_id=agent_id, workspace='', budget=1400,
+                                         max_items=None, minimum_match=1)
         self.assertEqual(preview.context_text.get('1.0', 'end-1c'), expected['context'])
         self.assertIn('预览采用 1 条', preview.summary.get())
         details = preview.items_text.get('1.0', 'end-1c')
         for phrase in ('已采用', '未采用', '旧版构建脚本', '已停用', '用户原话：执行构建脚本。'):
             self.assertIn(phrase, details)
         self.assertNotIn('项目构建脚本', details)
-        self.assertEqual(store.list(), before)
+        self.assertEqual(store.list(agent_id=agent_id), before)
         self.assertEqual(audit_count(), audit_before)
 
         with patch.object(preview, 'clipboard_clear') as clear, patch.object(preview, 'clipboard_append') as copy:
@@ -98,7 +101,8 @@ class NativeRetrievalScenario(unittest.TestCase):
         self.assertFalse(preview.results.winfo_manager())
         with patch.object(store, 'preview_call', wraps=store.preview_call) as call:
             preview.test_button.invoke()
-            call.assert_called_once_with(query, workspace='', budget=1400, max_items=3, minimum_match=6)
+            call.assert_called_once_with(query, agent_id=agent_id, workspace='', budget=1400,
+                                         max_items=3, minimum_match=6)
             app.busy = True
             panel.sync_busy()
             self.assertEqual(preview.test_button.cget('state'), 'disabled')

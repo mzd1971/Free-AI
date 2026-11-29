@@ -40,12 +40,11 @@ class NativeProjectWebScenario(unittest.TestCase):
         with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
             project.folder_button.invoke()
         self.assertTrue(project.permissions_button.winfo_manager())
-        with patch.object(project.permissions_menu, 'tk_popup') as popup:
+        with patch.object(project.controls, 'open') as open_controls:
             project.permissions_button.invoke()
-            popup.assert_called_once()
-        menu = project.permissions_menu
-        option = '允许联网查资料'
-        self.assertEqual(menu.entrycget(option, 'state'), 'normal')
+            open_controls.assert_called_once_with(project.permissions_button)
+        web_switch = project.controls.switches['web']
+        self.assertEqual(web_switch.cget('state'), 'normal')
         self.assertFalse(project.allow_web.get())
 
         def send(task):
@@ -83,7 +82,7 @@ class NativeProjectWebScenario(unittest.TestCase):
             self.assertIs(card.result['allow_web'], False)
             web.assert_not_called()
 
-            menu.invoke(option)
+            web_switch.invoke()
             self.assertTrue(project.allow_web.get())
             self.assertIs(app.sessions.project_settings(first)['allow_web'], True)
             self.assertIn('内置执行可自动搜索和读取公开网页', app.chat_hint.get())
@@ -115,8 +114,8 @@ class NativeProjectWebScenario(unittest.TestCase):
 
             web.return_value.fetch.side_effect = fetch
             send('搜索公开网页并查阅参考文档')
-            self.assertEqual(menu.entrycget(option, 'state'), 'disabled')
-            menu.invoke(option)
+            self.assertEqual(web_switch.cget('state'), 'disabled')
+            web_switch.invoke()
             self.assertTrue(project.menu_allow_web.get())
             project.menu_allow_web.set(False)
             project.save_web_permission()
@@ -142,7 +141,7 @@ class NativeProjectWebScenario(unittest.TestCase):
             finally:
                 release.set()
             card = settle()
-            self.assertEqual(menu.entrycget(option, 'state'), 'normal')
+            self.assertEqual(web_switch.cget('state'), 'normal')
             self.assertIs(runner.call_args.kwargs['allow_web'], True)
             self.assertEqual(card.result['status'], 'unfinished')
             self.assertTrue({'web_search', 'web_fetch'} <= model.return_value.tool_names[0])
@@ -194,7 +193,7 @@ class NativeProjectWebScenario(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             app.sessions.set_project_settings(first, {'allow_web': 'true'})
-        menu.invoke(option)
+        web_switch.invoke()
         self.assertIs(app.sessions.project_settings(first)['allow_web'], False)
 
 

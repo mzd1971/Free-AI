@@ -81,7 +81,7 @@ def main():
                    and '青石742' in re.sub(r'\s+', '', row['content'])]
         report['learned'] = learned
         report['checks']['chat_model_saved_memory'] = bool(learned)
-        report['checks']['notice_in_chat'] = '[长期记忆] AI 已记下' in app.last_answer
+        report['checks']['notice_in_chat'] = '[长期记忆] AI 已记下' in app.transcript.get('1.0', 'end')
         report['checks']['saved_active_unverified'] = bool(learned) and all(
             row['status'] == 'active' and not row['verified'] for row in learned)
         # Close the native app and its SQLite store, then construct a new app.

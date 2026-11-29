@@ -21,7 +21,7 @@ def focus_input(app):
 
 
 def stop_task(app):
-    if app.current_page != 0 or not app.busy or not app.cancellable:
+    if app.current_page not in (0, 3) or not app.busy or not app.cancellable:
         return False
     app.stop_generation()
 
@@ -47,7 +47,7 @@ SHORTCUTS = (
     Shortcut('workspace', 'Ctrl+Shift+O', '选择这段对话要处理的项目文件夹',
              lambda app: app.project.choose_workspace()),
     Shortcut('copy_answer', 'Ctrl+Shift+C', '复制当前对话里最后一条回答', lambda app: app.copy_answer()),
-    Shortcut('stop', 'Esc', '在聊天页停止正在运行且可取消的任务', stop_task),
+    Shortcut('stop', 'Esc', '在聊天或训练页停止正在运行且可取消的任务', stop_task),
     Shortcut('shortcuts', 'F1', '查看快捷键', show_shortcuts),
 )
 

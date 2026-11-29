@@ -136,7 +136,12 @@ class UnifiedAgentTests(unittest.TestCase):
         self.assertIn('calculate', blocked['answer'])
         self.assertNotIn('已经完成', blocked['answer'])
         self.assertEqual(blocked['task_state']['failed_utilities'], ['calculate'])
-        self.assertIn('calculate', self.model.calls[0][-1]['content'])
+        request = self.model.calls[0]
+        self.assertEqual(request[-1], {'role': 'user', 'content': '继续任务。'})
+        self.assertEqual(request[0]['role'], 'system')
+        background = json.loads(request[0]['content'].rsplit('\n参考资料（JSON 字符串）：\n', 1)[1])
+        self.assertIn('计算给定算式，并在必要时修正算式。', background)
+        self.assertIn('calculate', background)
 
         third = self.agent([('calculate', {'expression': '42 / 2'})], '结果是 21。')
         finished = third.run('继续任务。', resume_from=blocked['run_dir'])
@@ -180,7 +185,12 @@ class UnifiedAgentTests(unittest.TestCase):
         self.assertEqual(write.call_args.kwargs['scope'], 'agent')
         self.assertEqual([row['title'] for row in result['memory_updates']], ['时间格式'])
         self.assertIn(allowed['id'], result['memory_ids'])
-        self.assertNotIn('PROJECT_SPECIFIC_MEMORY', self.model.calls[0][-1]['content'])
+        request = self.model.calls[0]
+        self.assertEqual(request[-1], {'role': 'user', 'content': '按我的回答偏好作答，并记住我喜欢 24 小时制。'})
+        self.assertEqual(request[0]['role'], 'system')
+        background = json.loads(request[0]['content'].rsplit('\n参考资料（JSON 字符串）：\n', 1)[1])
+        self.assertIn(allowed['content'], background)
+        self.assertNotIn('PROJECT_SPECIFIC_MEMORY', background)
         self.assertEqual([row.get('status') for row in self.results('remember_memory')][1:3], ['skipped'] * 2)
 
     def test_web_sources_and_local_calculation_share_one_loop(self):

@@ -339,6 +339,36 @@ _BUTTON_ICON_PATHS = {
         (4, 16, 4, 5, 6, 3, 16, 3),
     ),
     'panel': (_PANEL_OUTLINE, (15, 4, 15, 20)),
+    'close': ((6, 6, 18, 18), (6, 18, 18, 6)),
+    'chevron_up': ((6, 15, 12, 9, 18, 15),),
+    'download': ((12, 3, 12, 15), (7, 10, 12, 15, 17, 10), (4, 16, 4, 21, 20, 21, 20, 16)),
+    'play': ((7, 4, 20, 12, 7, 20, 7, 4),),
+    'refresh': ((20, 9, 17, 5, 12, 3, 7, 5, 4, 10), (20, 3, 20, 9, 14, 9),
+                (4, 15, 7, 19, 12, 21, 17, 19, 20, 14), (4, 21, 4, 15, 10, 15)),
+    'check': ((5, 12, 10, 17, 20, 6),),
+    'info': ((12, 11, 12, 17), (12, 7, 12, 7.2)),
+    'keyboard': ((3, 5, 21, 5, 21, 19, 3, 19, 3, 5), (7, 9, 7.1, 9), (12, 9, 12.1, 9),
+                 (17, 9, 17.1, 9), (7, 13, 7.1, 13), (12, 13, 12.1, 13), (17, 13, 17.1, 13), (8, 16, 16, 16)),
+    'clock': ((12, 6, 12, 12, 16, 14),),
+    'file': ((5, 3, 14, 3, 20, 9, 20, 21, 5, 21, 5, 3), (14, 3, 14, 9, 20, 9), (9, 13, 16, 13), (9, 17, 16, 17)),
+    'image': (_PANEL_OUTLINE, (4, 17, 10, 11, 14, 15, 17, 12, 20, 16), (15, 8, 15.2, 8)),
+    'microphone': ((9, 4, 12, 2, 15, 4, 15, 12, 12, 14, 9, 12, 9, 4),
+                   (5, 10, 5, 13, 8, 17, 16, 17, 19, 13, 19, 10), (12, 17, 12, 22), (8, 22, 16, 22)),
+    'volume': ((3, 9, 7, 9, 12, 5, 12, 19, 7, 15, 3, 15, 3, 9), (16, 8, 18, 12, 16, 16), (19, 5, 22, 12, 19, 19)),
+    'trash': ((4, 6, 20, 6), (9, 6, 9, 3, 15, 3, 15, 6), (6, 6, 7, 21, 17, 21, 18, 6), (10, 10, 10, 17), (14, 10, 14, 17)),
+    'search': ((15, 15, 21, 21),),
+    'book': ((12, 5, 7, 3, 3, 4, 3, 20, 7, 19, 12, 21, 17, 19, 21, 20, 21, 4, 17, 3, 12, 5, 12, 21),),
+    'save': ((5, 3, 17, 3, 21, 7, 21, 21, 3, 21, 3, 3, 5, 3), (7, 3, 7, 9, 16, 9, 16, 3), (7, 21, 7, 14, 17, 14, 17, 21)),
+
+    'shield': ((12, 3, 20, 6, 19, 14, 16, 18, 12, 21, 8, 18, 5, 14, 4, 6, 12, 3), (8, 11, 11, 14, 16, 9)),
+    'eye': ((2, 12, 6, 7, 12, 5, 18, 7, 22, 12, 18, 17, 12, 19, 6, 17, 2, 12),
+            (9, 12, 10, 9.5, 14, 9.5, 15, 12, 14, 14.5, 10, 14.5, 9, 12)),
+    'terminal': (_PANEL_OUTLINE, (7, 9, 10, 12, 7, 15), (12, 15, 17, 15)),
+    'code': ((8, 7, 3, 12, 8, 17), (16, 7, 21, 12, 16, 17), (14, 4, 10, 20)),
+    'edit': ((5, 15, 16, 4, 20, 8, 9, 19, 4, 20, 5, 15), (13, 7, 17, 11)),
+    'globe': ((12, 3, 18, 5, 21, 12, 18, 19, 12, 21, 6, 19, 3, 12, 6, 5, 12, 3),
+              (12, 3, 8, 8, 8, 16, 12, 21, 16, 16, 16, 8, 12, 3), (3, 12, 21, 12)),
+    'checklist': ((4, 6, 6, 8, 9, 4), (12, 6, 20, 6), (4, 13, 6, 15, 9, 11), (12, 13, 20, 13), (5, 20, 20, 20)),
 }
 
 
@@ -349,7 +379,11 @@ def _paint_button_icon(canvas, icon, left, top, size, color):
         coords = [(top if index % 2 else left) + value * unit for index, value in enumerate(path)]
         canvas.create_line(coords, fill=color, width=stroke, capstyle='round',
                            joinstyle='round', tags='button-icon')
-    if icon == 'settings':
+    if icon in ('info', 'clock', 'search'):
+        edge = 17 if icon == 'search' else 21
+        canvas.create_oval(left + 3 * unit, top + 3 * unit, left + edge * unit, top + edge * unit,
+                           outline=color, width=stroke, tags='button-icon')
+    elif icon == 'settings':
         canvas.create_oval(left + 9 * unit, top + 9 * unit, left + 15 * unit, top + 15 * unit,
                            outline=color, width=stroke, tags='button-icon')
     elif icon == 'more':
@@ -357,6 +391,49 @@ def _paint_button_icon(canvas, icon, left, top, size, color):
             canvas.create_oval(left + (x - 1.45) * unit, top + 10.55 * unit,
                                left + (x + 1.45) * unit, top + 13.45 * unit,
                                fill=color, outline='', tags='button-icon')
+
+
+class Icon(tk.Canvas):
+    """A noninteractive vector icon that follows layout density."""
+
+    def __init__(self, parent, icon, *, size=18, color=None, bg=None):
+        self.icon, self.color, self.size = icon, color or COLORS['accent'], size
+        self._icon_scale = max(display_scale(parent), float(parent.tk.call('tk', 'scaling')) / (96 / 72))
+        pixels = round(size * self._icon_scale)
+        super().__init__(parent, width=pixels, height=pixels, bg=bg or background(parent),
+                         bd=0, highlightthickness=0, takefocus=False)
+        self.bind('<Configure>', self.draw)
+
+    def draw(self, event=None):
+        self.delete('all')
+        size = min(self.winfo_width(), self.winfo_height())
+        if size > 1:
+            _paint_button_icon(self, self.icon, (self.winfo_width() - size) / 2,
+                               (self.winfo_height() - size) / 2, size, self.color)
+
+    def configure(self, cnf=None, **options):
+        if isinstance(cnf, str):
+            return super().configure(cnf, **options)
+        options = {**(cnf or {}), **options}
+        if not options:
+            return super().configure()
+        for name in ('icon', 'color'):
+            if name in options:
+                setattr(self, name, options.pop(name))
+        if 'size' in options:
+            self.size = options.pop('size')
+            pixels = round(self.size * self._icon_scale)
+            options.update(width=pixels, height=pixels)
+        if options:
+            super().configure(**options)
+        self.draw()
+
+    config = configure
+
+    def cget(self, name):
+        if name in ('icon', 'color', 'size'):
+            return getattr(self, name)
+        return super().cget(name)
 
 
 class FlatButton(tk.Canvas):

@@ -40,12 +40,13 @@ class HuggingFaceDatasetPanel(tk.Frame):
         self._columns = ()
         self._pending = False
         self._query_version = 0
+        self._traces = []
 
         header = tk.Frame(self, bg=background(self))
         header.pack(fill='x')
         heading = label(header, 'Hugging Face 训练数据', size=12, bold=True, anchor='w')
         website = tk.Frame(header, bg=background(self))
-        self.website_button = FlatButton(website, '数据集官网', lambda: webbrowser.open(DATASET_HOME),
+        self.website_button = FlatButton(website, '数据集官网', lambda: webbrowser.open(DATASET_HOME), icon='globe',
                                          variant='ghost', font_size=10, height=30)
         self.website_button.pack(side='right')
         self._responsive_row(header, heading, website)
@@ -53,7 +54,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
         search = tk.Frame(self, bg=background(self))
         search.pack(fill='x', pady=(6, 4))
         label(search, '数据集', size=11).pack(side='left', padx=(0, 8))
-        self.search_button = FlatButton(search, '搜索', self.search, variant='primary', height=32, font_size=11)
+        self.search_button = FlatButton(search, '搜索', self.search, icon='search', variant='primary', height=32, font_size=11)
         self.search_button.pack(side='right', padx=(8, 0))
         self.query_entry = ttk.Combobox(search, textvariable=self.query, width=12,
                                         values=tuple(f'{title} · {repository}' for title, repository, _ in RECOMMENDED_DATASETS))
@@ -69,19 +70,23 @@ class HuggingFaceDatasetPanel(tk.Frame):
         self._build_preview()
         self.footer = tk.Frame(self, bg=background(self))
         self.footer.pack(fill='x', pady=(2, 0))
-        self.stop_button = FlatButton(self.footer, '停止', self._stop, height=30, font_size=11)
+        self.stop_button = FlatButton(self.footer, '停止', self._stop, icon='stop', height=30, font_size=11)
         self.status_label = self._wrap(self.footer, textvariable=self.status)
         self.status_label.pack(side='left', fill='x', expand=True)
 
-        self.query.trace_add('write', self._query_changed)
-        self.config_name.trace_add('write', self._config_changed)
-        self.split_name.trace_add('write', self._split_changed)
-        self.import_count.trace_add('write', self._mapping_changed)
-        for variable in self.fields.values():
-            variable.trace_add('write', self._mapping_changed)
+        callbacks = [(self.query, self._query_changed), (self.config_name, self._config_changed),
+                     (self.split_name, self._split_changed), (self.import_count, self._mapping_changed)]
+        callbacks.extend((variable, self._mapping_changed) for variable in self.fields.values())
+        self._traces.extend((variable, variable.trace_add('write', callback)) for variable, callback in callbacks)
         self._show_repositories(list(self._recommendation_records.values()))
         self.search_message.set('下面是推荐数据集。可直接选择，也可搜索更多。')
         self.sync_busy()
+
+    def destroy(self):
+        for variable, trace_id in self._traces:
+            variable.trace_remove('write', trace_id)
+        self._traces.clear()
+        super().destroy()
 
     @staticmethod
     def _wrap(parent, **kwargs):
@@ -133,7 +138,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
     def _build_source(self):
         header = tk.Frame(self.details, bg=background(self))
         header.pack(fill='x', pady=(0, 3))
-        self.open_button = FlatButton(header, '打开仓库', self._open_repository,
+        self.open_button = FlatButton(header, '打开仓库', self._open_repository, icon='globe',
                                       variant='ghost', height=30, font_size=10)
         self.open_button.pack(side='right')
         self._wrap(header, textvariable=self.source_description).pack(side='left', fill='x', expand=True)
@@ -141,10 +146,10 @@ class HuggingFaceDatasetPanel(tk.Frame):
         config, self.config_box = self._choice(self.choices, '子集', self.config_name)
         split, self.split_box = self._choice(self.choices, '划分', self.split_name)
         action = tk.Frame(self.choices, bg=background(self))
-        self.preview_button = FlatButton(action, '预览样本', self._load_preview, height=30, font_size=10)
+        self.preview_button = FlatButton(action, '预览样本', self._load_preview, icon='eye', height=30, font_size=10)
         self.preview_button.pack(anchor='e')
         self._responsive_row(self.choices, config, split, action)
-        self.reload_button = FlatButton(self.details, '重试读取子集', self._load_splits, height=30, font_size=10)
+        self.reload_button = FlatButton(self.details, '重试读取子集', self._load_splits, icon='refresh', height=30, font_size=10)
 
     def _build_preview(self):
         self.preview_area = tk.Frame(self.details, bg=background(self))
@@ -183,7 +188,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
         label(count, f'{hf_datasets.MIN_IMPORT_ROWS}–{hf_datasets.MAX_IMPORT_ROWS} 源行', size=10,
               color=C['muted']).pack(side='left', padx=(6, 0))
         action = tk.Frame(controls, bg=background(self))
-        self.import_button = FlatButton(action, '下载训练数据', self._import_dataset,
+        self.import_button = FlatButton(action, '下载训练数据', self._import_dataset, icon='download',
                                         variant='primary', height=32, font_size=11)
         self.import_button.pack(anchor='e')
         self._responsive_row(controls, count, action)
@@ -200,7 +205,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
         self.sync_busy()
 
     def _working(self):
-        return self.app.busy or self._pending
+        return self.app.busy or self._pending or getattr(self.app, 'host_busy', False)
 
     def _selection(self):
         config = self.config_name.get()
@@ -274,7 +279,8 @@ class HuggingFaceDatasetPanel(tk.Frame):
             finally:
                 self.sync_busy()
 
-        self.app.submit(title, execute, finish, kind='hf-dataset', cancellable=True)
+        if self.app.submit(title, execute, finish, kind='hf-dataset', cancellable=True) is False:
+            self._pending = False
         self.sync_busy()
 
     def _stop(self):

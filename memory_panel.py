@@ -7,7 +7,7 @@ from memory_retrieval_panel import MemoryRetrievalPanel
 from ui_controls import SwitchRow
 from ui_kit import COLORS as C, FlatButton, RoundedFrame, ScrollArea, label, ui_font
 
-KINDS = {'偏好': 'preference', '事实': 'fact', '做法': 'procedure', '备忘': 'note'}
+KINDS = {'偏好': 'preference', '事实': 'fact', '做法': 'procedure', '备忘': 'note', '共同经历': 'experience'}
 SCOPES = {'这个助手': 'agent', '所有助手': 'global', '当前项目': 'project'}
 IMPORTANCE = {'普通': 0.5, '重要': 0.7}
 
@@ -18,6 +18,7 @@ class MemoryPanel:
         self._view = 'manage'
         self.rows = []
         self._source_evidence = ''
+        self._source_session = None
         self.read_enabled = tk.BooleanVar(value=app.sessions.get('personal_memory_read', True))
         self.auto_enabled = tk.BooleanVar(value=app.sessions.get('personal_memory_auto', True))
         self.remote_enabled = tk.BooleanVar(value=app.sessions.get('personal_memory_remote', False))
@@ -26,20 +27,25 @@ class MemoryPanel:
         self.frame = RoundedFrame(app.pages[0], bg=C['surface'], padding=12, radius=14)
         top = tk.Frame(self.frame.body, bg=C['surface'])
         top.pack(fill='x')
-        label(top, '长期记忆', size=14, bold=True, color=C.get('brand', C['text'])).pack(side='left')
-        FlatButton(top, '×', self.toggle, width=28, height=28, variant='ghost').pack(side='right')
+        self.heading = label(top, '长期记忆', size=14, bold=True, color=C.get('brand', C['text']))
+        self.heading.pack(side='left', fill='x', expand=True)
+        FlatButton(top, '', self.toggle, icon='close', width=28, height=28, variant='ghost').pack(side='right')
         tabs = tk.Frame(self.frame.body, bg=C['surface'])
         tabs.pack(fill='x', pady=(10, 8))
-        self.manage_tab = FlatButton(tabs, '管理', lambda: self._switch_view('manage'), variant='selected',
+        self.manage_tab = FlatButton(tabs, '管理', lambda: self._switch_view('manage'), icon='memory', variant='selected',
                                      height=28, font_size=10)
         self.manage_tab.pack(side='left')
-        self.retrieval_tab = FlatButton(tabs, '检索测试', lambda: self._switch_view('retrieval'), variant='ghost',
+        self.experiences_tab = FlatButton(tabs, '共同经历', lambda: self._switch_view('experiences'), icon='book',
+                                         variant='ghost', height=28, font_size=10)
+        self.experiences_tab.pack(side='left', padx=(4, 0))
+        self.retrieval_tab = FlatButton(tabs, '检索测试', lambda: self._switch_view('retrieval'), icon='search', variant='ghost',
                                         height=28, font_size=10)
         self.retrieval_tab.pack(side='left', padx=(4, 0))
         self.management = tk.Frame(self.frame.body, bg=C['surface'])
         self.management.pack(fill='both', expand=True)
         self.retrieval = MemoryRetrievalPanel(
-            self.frame.body, preview=lambda *args, **kwargs: app.personal_memory.preview_call(*args, **kwargs),
+            self.frame.body, preview=lambda *args, **kwargs: app.personal_memory.preview_call(
+                *args, agent_id=app.ai_id, **kwargs),
             workspace=self.workspace, route=self._retrieval_route,
         )
         footer = tk.Frame(self.management, bg=C['surface'])
@@ -72,7 +78,7 @@ class MemoryPanel:
         self.listbox.bind('<<ListboxSelect>>', self.select)
         tools = tk.Frame(host, bg=C['surface'])
         tools.pack(fill='x', pady=(5, 6))
-        FlatButton(tools, '+ 新记忆', self.new, variant='ghost', height=30, font_size=10).pack(side='left')
+        FlatButton(tools, '新记忆', self.new, icon='plus', variant='ghost', height=30, font_size=10).pack(side='left')
         self.status_button = FlatButton(tools, '停用', self.change_status, variant='ghost', height=30, width=66, font_size=10)
         self.status_button.pack(side='right')
         self.restore_button = FlatButton(host, '恢复记忆', self.restore, variant='secondary', height=28,
@@ -87,6 +93,8 @@ class MemoryPanel:
         self.source_button = FlatButton(self.source_actions, '查看来源', self.toggle_source, variant='ghost',
                                         height=28, font_size=10, state='disabled')
         self.source_button.pack(side='left', padx=(5, 0))
+        self.conversation_button = FlatButton(host, '回到原对话', self.open_source_conversation,
+            icon='arrow_left', variant='secondary', height=28, font_size=10)
         self.source_frame = tk.Frame(host, bg=C['surface'])
         source_view = tk.Frame(self.source_frame, bg=C['input'])
         source_view.pack(fill='x')
@@ -127,9 +135,9 @@ class MemoryPanel:
         self.pin_scope_note.pack(fill='x', pady=(0, 5))
         actions = tk.Frame(footer, bg=C['surface'])
         actions.pack(fill='x')
-        self.save_button = FlatButton(actions, '保存记忆', self.save, variant='primary', height=32, font_size=10)
+        self.save_button = FlatButton(actions, '保存记忆', self.save, icon='save', variant='primary', height=32, font_size=10)
         self.save_button.pack(side='left')
-        self.delete_button = FlatButton(actions, '删除', self.delete, variant='ghost', height=32, width=100, font_size=10)
+        self.delete_button = FlatButton(actions, '删除', self.delete, icon='trash', variant='ghost', height=32, width=100, font_size=10)
         self.delete_button.pack(side='right')
         self.notice = tk.StringVar(value='AI 记忆会标明来源，你可以编辑、停用或删除。')
         self._wrapped(footer, textvariable=self.notice).pack(fill='x', pady=(9, 12))
@@ -198,7 +206,8 @@ class MemoryPanel:
         if app.project.enabled.get():
             from harness_settings import load_preferences
             if load_preferences(app.sessions)['engine'] == 'harness':
-                self.mode_state.set(f'Harness（{mode}）· 读取{reading} · 暂不支持自动保存')
+                writing = '自动记录共同经历' if options['write'] else '自动保存关闭'
+                self.mode_state.set(f'Harness（{mode}）· 读取{reading} · {writing}')
                 return
         else:
             from app_skills import get_skill
@@ -245,7 +254,8 @@ class MemoryPanel:
         hidden, shown = (self.management, self.retrieval) if testing else (self.retrieval, self.management)
         hidden.pack_forget()
         shown.pack(fill='both', expand=True)
-        self.manage_tab.configure(variant='ghost' if testing else 'selected')
+        self.manage_tab.configure(variant='selected' if view == 'manage' else 'ghost')
+        self.experiences_tab.configure(variant='selected' if view == 'experiences' else 'ghost')
         self.retrieval_tab.configure(variant='selected' if testing else 'ghost')
         self.sync_busy()
         self.refresh()
@@ -253,6 +263,8 @@ class MemoryPanel:
             self.retrieval.query_input.focus_set()
 
     def refresh(self):
+        name = self.app.ai_profile['name']
+        self.heading.configure(text=(name if len(name) <= 15 else name[:14] + '…') + ' · 长期记忆')
         self.refresh_mode()
         if not self.opened:
             return
@@ -262,9 +274,14 @@ class MemoryPanel:
         try:
             workspace = self.workspace()
             if not self.app.busy:
-                self.app.personal_memory.maintain(workspace=workspace)
-            self.rows = self.app.personal_memory.list(workspace=workspace, include_archived=True)
+                self.app.personal_memory.maintain(agent_id=self.app.ai_id, workspace=workspace)
+            self.rows = self.app.personal_memory.list(agent_id=self.app.ai_id, workspace=workspace, include_archived=True)
+            if self._view == 'experiences':
+                self.rows = [row for row in self.rows if row['kind'] == 'experience']
         except Exception:
+            self.rows.clear()
+            self.listbox.delete(0, 'end')
+            self.new()
             self.notice.set('暂时无法读取记忆，请检查记录文件夹。')
             return
         self.listbox.delete(0, 'end')
@@ -301,12 +318,13 @@ class MemoryPanel:
         self.verify_button.configure(state=verify)
         restore = 'normal' if not self.app.busy and selected and selected['archived'] else 'disabled'
         self.restore_button.configure(state=restore)
+        self.conversation_button.configure(state=state)
 
     def new(self):
         self.identity, self.delete_pending = None, None
         self.title.set('')
         self.content.delete('1.0', 'end')
-        self.kind.set('偏好')
+        self.kind.set('共同经历' if self._view == 'experiences' else '偏好')
         self.scope.set('当前项目' if self.workspace() else '这个助手')
         self.importance.set('普通')
         self.restore_button.pack_forget()
@@ -316,6 +334,8 @@ class MemoryPanel:
         self.pin_enabled.set(False)
         self.verify_button.configure(text='核实这条', state='disabled')
         self._source_evidence = ''
+        self._source_session = None
+        self.conversation_button.pack_forget()
         self.close_source()
         self.source_button.configure(state='disabled')
         self.delete_button.configure(text='删除')
@@ -340,6 +360,20 @@ class MemoryPanel:
         self.sync_busy()
 
     def _show_provenance(self, row):
+        from shared_experience import experience_session_id
+
+        self._source_session = None
+        session = experience_session_id(row)
+        if session and row['agent_id'] == self.app.ai_id:
+            try:
+                if self.app.sessions.session_agent(session) == self.app.ai_id:
+                    self._source_session = session
+            except ValueError:
+                pass
+        if self._source_session:
+            self.conversation_button.pack(anchor='w', after=self.source_actions, pady=(0, 5))
+        else:
+            self.conversation_button.pack_forget()
         source = ('你定义的记忆' if row['source'] == 'user'
                   else 'AI 记下 · 已核实' if row['verified'] else 'AI 记下 · 尚未核实')
         evidence = row['evidence']
@@ -367,6 +401,16 @@ class MemoryPanel:
         self.source_text.delete('1.0', 'end')
         self.source_text.insert('1.0', self._source_evidence)
         self.source_text.configure(state='disabled')
+
+    def open_source_conversation(self):
+        if self.app.busy or not self._source_session:
+            return
+        try:
+            if self.app.sessions.session_agent(self._source_session) != self.app.ai_id:
+                return
+            self.app.choose_session(self._source_session)
+        except ValueError:
+            self.notice.set('原对话已不在本机，记忆摘录仍然保留。')
 
     def close_source(self):
         self.source_frame.pack_forget()
@@ -452,6 +496,7 @@ class MemoryPanel:
         try:
             row = self.app.personal_memory.save_user(self.title.get(), self.content.get('1.0', 'end-1c'),
                 kind=KINDS[self.kind.get()], scope=SCOPES[self.scope.get()], workspace=self.workspace(),
+                agent_id=self.app.ai_id,
                 memory_id=self.identity, pinned=self.pin_enabled.get(),
                 importance=None if self.identity else IMPORTANCE[self.importance.get()])
             self.identity = row['id']

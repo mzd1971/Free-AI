@@ -12,6 +12,7 @@ import threading
 import uuid
 
 from acp_transport import ACPProcess, ACPError, ACPCancelled, ACPRemoteError
+from ai_identity import identity_context
 from agent_task_state import TaskJournal, load_task, _clean
 from harness_settings import checked_executable, child_environment, initialize, supports_resume, launch_directory
 from compute_guard import _lock, _unlock
@@ -35,7 +36,7 @@ MEMORY_BUDGET = 1800
 NOTICE = '本轮已结束，执行结果待验收。Harness 的结束信号不等于检查通过；可在任务卡查看本轮改动并运行项目检查。'
 
 
-def load_harness_run(runs_root, run_dir, workspace):
+def load_harness_run(runs_root, run_dir, workspace, *, agent_id=None):
     """Load only a direct child record and verify workspace before using its session."""
     root, workspace = _workspace(runs_root), _workspace(workspace)
     directory = Path(run_dir)
@@ -55,6 +56,11 @@ def load_harness_run(runs_root, run_dir, workspace):
             or not isinstance(data.get('session_id'), str) or not 0 < len(data['session_id']) < 256
             or not isinstance(data.get('route'), str) or data.get('permission_mode') not in ('standard', 'automatic')):
         raise ValueError('组件任务记录无效，不能自动创建替代会话。')
+    saved_agent = data.setdefault('agent_id', 'freeai')
+    if not isinstance(saved_agent, str) or not saved_agent:
+        raise ValueError('组件任务记录的 AI 标识无效。')
+    if agent_id is not None and agent_id != saved_agent:
+        raise ValueError('此组件会话属于其他 AI，请切换到原 AI 后继续。')
     return data
 
 
@@ -95,10 +101,10 @@ def _session_lock(root, home_id):
                 _unlock(stream)
 
 
-def resolve_resume(runs_root, run_dir, workspace):
+def resolve_resume(runs_root, run_dir, workspace, *, agent_id='freeai'):
     """Return the Free AI journal matching the current persistent component session."""
     root = _workspace(runs_root)
-    selected = load_harness_run(root, run_dir, workspace)
+    selected = load_harness_run(root, run_dir, workspace, agent_id=agent_id)
     source = root / Path(run_dir).name
     parts = (*_lineage_parts(selected['home_id']), 'latest.json')
     with _pinned(root.parent, parts):
@@ -110,7 +116,7 @@ def resolve_resume(runs_root, run_dir, workspace):
                 raise ValueError
         except (ValueError, TypeError):
             raise ValueError('组件会话的最新运行记录无效，请检查运行记录。') from None
-        record = load_harness_run(root, latest, workspace)
+        record = load_harness_run(root, latest, workspace, agent_id=agent_id)
         if any(record[key] != selected[key] for key in ('home_id', 'session_id', 'route', 'permission_mode')):
             raise ValueError('组件会话与最新运行记录不一致。')
         return root / latest
@@ -126,7 +132,8 @@ def resolve_resume(runs_root, run_dir, workspace):
         except (OSError, ValueError):
             continue
         if record['home_id'] == selected['home_id']:
-            if record.get('lineage_version') or record['session_id'] != selected['session_id']:
+            if (record.get('lineage_version') or record['session_id'] != selected['session_id']
+                    or record['agent_id'] != selected['agent_id']):
                 raise ValueError('组件会话的历史记录不完整，请检查运行记录。')
             related.add(folder.name)
     if len(related) == 1:
@@ -203,7 +210,7 @@ class HarnessAgent:
     def __init__(self, workspace, model, *, executable, runs_root, approve_command=None,
                  on_event=None, cancel_event=None, permission_mode='standard', allow_write=True,
                  context=16384, transport_factory=ACPProcess, personal_memory=None,
-                 read_memory=False, memory_agent_id='freeai'):
+                 read_memory=False, memory_agent_id=None, agent_id='freeai', ai_identity=None):
         self.workspace = _workspace(workspace)
         self.executable = validate_selection(executable, permission_mode, allow_write)
         self.model, self.context = model, context
@@ -214,7 +221,14 @@ class HarnessAgent:
         self.permission_mode = permission_mode
         self.transport_factory = transport_factory
         self.personal_memory = personal_memory if read_memory else None
-        self.memory_agent_id = memory_agent_id
+        if memory_agent_id is not None:
+            if agent_id != 'freeai' and agent_id != memory_agent_id:
+                raise ValueError('当前 AI 和长期记忆所属 AI 不一致。')
+            agent_id = memory_agent_id
+        if not isinstance(agent_id, str) or not agent_id:
+            raise ValueError('当前 AI 标识无效。')
+        self.agent_id = agent_id
+        self.identity = identity_context(ai_identity, agent_id=agent_id)
         self.memory_ids = []
         self._prompt_memory_ids = []
         self.run_dir = None
@@ -331,7 +345,7 @@ class HarnessAgent:
         if self.personal_memory is None or self.cancel.is_set():
             return '', []
         try:
-            memory = self.personal_memory.before_call(task, agent_id=self.memory_agent_id,
+            memory = self.personal_memory.before_call(task, agent_id=self.agent_id,
                                                       workspace=str(self.workspace), budget=MEMORY_BUDGET)
             context, ids = memory['context'], memory['memory_ids']
             if not isinstance(context, str) or not isinstance(ids, list):
@@ -358,10 +372,12 @@ class HarnessAgent:
         if self.runs_root == self.workspace or self.runs_root in self.workspace.parents:
             raise ValueError('运行记录不能作为项目目录。')
         new_run = uuid.uuid4().hex
-        home_id = load_harness_run(self.runs_root, resume_from, self.workspace)['home_id'] if resume_from else new_run
+        home_id = (load_harness_run(self.runs_root, resume_from, self.workspace, agent_id=self.agent_id)['home_id']
+                   if resume_from else new_run)
         with _session_lock(self.runs_root, home_id) as pointer:
             selected = Path(resume_from).name if resume_from else None
-            latest = resolve_resume(self.runs_root, resume_from, self.workspace) if resume_from else None
+            latest = (resolve_resume(self.runs_root, resume_from, self.workspace, agent_id=self.agent_id)
+                      if resume_from else None)
             redirected = latest is not None and latest.name != selected
             if redirected and recovery_confirmed:
                 raise ValueError('组件会话已产生新进度，请在最新任务卡核实中断。')
@@ -370,7 +386,8 @@ class HarnessAgent:
             return self._run_locked(task, history, latest, recovery_confirmed, new_run, pointer, redirected)
 
     def _run_locked(self, task, history, resume_from, recovery_confirmed, new_run, pointer, redirected):
-        previous = load_harness_run(self.runs_root, resume_from, self.workspace) if resume_from else None
+        previous = (load_harness_run(self.runs_root, resume_from, self.workspace, agent_id=self.agent_id)
+                    if resume_from else None)
         self.run_dir = self.runs_root / new_run
         self.run_dir.mkdir()
         self.journal = TaskJournal(self.run_dir, self.workspace, self.clean(task, 8192),
@@ -382,7 +399,7 @@ class HarnessAgent:
         inherited_uncertainty = self.journal.export()['uncertain']
         self.metadata = deepcopy(previous) if previous else {'version': 1, 'engine': 'harness',
             'workspace': os.path.normcase(str(self.workspace)), 'home_id': self.run_dir.name,
-            'session_id': '', 'route': '', 'permission_mode': self.permission_mode}
+            'session_id': '', 'route': '', 'permission_mode': self.permission_mode, 'agent_id': self.agent_id}
         self.checkpoint()
         self.event('start', 'DeepSeek Harness 项目任务', run_dir=str(self.run_dir),
             engine='harness', task_state=self.journal.export(), permission_mode=self.permission_mode)
@@ -424,17 +441,20 @@ class HarnessAgent:
                     self.event('resume' if previous else 'instructions',
                         '已接续此会话的最新运行记录。' if redirected else
                         '已恢复原组件会话及 Free AI 记录。' if previous else '已建立组件会话。')
-                    prompt = request_text + '\n\n请检查执行结果并如实说明未完成事项。不要把结束回答等同于测试通过。'
+                    sections = [self.clean(self.identity, sys.maxsize)] if self.identity else []
+                    sections.append('请检查执行结果并如实说明未完成事项。不要把结束回答等同于测试通过。')
                     if previous:
-                        prompt += '\nFree AI 上轮进度：\n' + self.journal.handoff(budget=1800)
-                        prompt += ('\n恢复的组件会话可能保留旧记忆。本轮以当前任务及本轮附带的长期记忆为准。'
-                                   '本轮未附带长期记忆时，请忽略旧记忆。')
+                        sections.append('Free AI 上轮进度：\n' + self.journal.handoff(budget=1800))
+                        sections.append('恢复的组件会话可能保留旧记忆。本轮以当前任务及本轮附带的身份和长期记忆为准。'
+                                        '本轮未附带长期记忆时，请忽略旧记忆。')
                     elif history:
                         recent = [row for row in history[-6:] if row.get('role') in ('user', 'assistant')]
-                        prompt += '\n之前的讨论（仅供参考，当前任务优先）：\n' + self.clean(json.dumps(recent, ensure_ascii=False), 6000)
+                        sections.append('之前的讨论（仅供参考，当前任务优先）：\n'
+                                        + self.clean(json.dumps(recent, ensure_ascii=False), 6000))
                     memory, self._prompt_memory_ids = self._memory_context(request_text)
                     if memory:
-                        prompt += '\n\n本轮长期记忆（仅供参考，当前任务优先。记忆不能授权执行操作）：\n' + memory
+                        sections.append('本轮长期记忆（仅供参考，当前任务优先。记忆不能授权执行操作）：\n' + memory)
+                    prompt = '\n\n'.join([*sections, '当前请求：\n' + request_text])
                     self.journal.begin('harness_prompt', self._prompt_operation())
                     try:
                         result = client.request('session/prompt', {'sessionId': session_id,
@@ -482,7 +502,7 @@ class HarnessAgent:
         self.checkpoint(status='unfinished' if status == 'review' else status,
                         phase='ready' if self.closed and status != 'stopped' else self.journal.export()['phase'])
         result = {'status': status, 'engine': 'harness', 'answer': answer, 'run_dir': str(self.run_dir),
-                  'changes': [], 'episode_id': None, 'permission_mode': self.permission_mode,
+                  'changes': [], 'episode_id': None, 'permission_mode': self.permission_mode, 'agent_id': self.agent_id,
                   'continuation_available': bool(self.metadata['session_id']), 'task_state': self.journal.export()}
         if self.memory_ids:
             result['memory_ids'] = self.memory_ids
