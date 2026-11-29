@@ -755,6 +755,7 @@ class ProjectAgent:
         self._read_versions = {}
         self._accepted_read_ids = set()
         self._compacted_at = None
+        self._resuming = False
         self._finish_reminders = 0
         key = getattr(model, '_api_key', '')
         self._secret = key if isinstance(key, str) else ''
@@ -1323,8 +1324,16 @@ class ProjectAgent:
         output_limit = min(getattr(self.model, 'max_output_tokens', 1024), self.context // 2)
         return self.context - output_limit - len(_json(self.tools).encode('utf-8')) - 512
 
+    def _report_context_usage(self, messages):
+        used = len(_json(messages).encode('utf-8'))
+        limit = self._history_budget()
+        self._event('context_usage', '已估算本轮请求的消息容量。', usage={
+            'used': used, 'limit': max(0, limit), 'unit': 'bytes', 'source': '内置执行器消息容量估算',
+        })
+        return used > limit
+
     def _starting_messages(self, system, task, history, memory_context, personal_context, personal_ids,
-                           task_context=()):
+                           task_context=(), progress_context=''):
         from remote_api import _background_reference
         base_system = self._redact(system)
         request = self._redact(task)
@@ -1336,6 +1345,10 @@ class ProjectAgent:
         def with_references(parts):
             return {'role': 'system', 'content': base_system + _background_reference('\n\n'.join(parts))}
 
+        if progress_context:
+            with_progress = [*reference_parts, self._redact(progress_context)]
+            if len(_json([with_references(with_progress), current]).encode('utf-8')) <= budget:
+                reference_parts = with_progress
         primary_identity = (conversation_identity(self.ai_identity, task, agent_id=self.agent_id)
                             if self._assistant else self.identity)
         for identity in (primary_identity, self.brief_identity):
@@ -1400,7 +1413,7 @@ class ProjectAgent:
         for start in self._turn_starts:
             compacted = start > self._turn_starts[0]
             for summary_budget in ((1400, 900, 500, 240) if compacted and self.journal else (0,)):
-                handoff = self.journal.handoff(budget=summary_budget) if summary_budget else ''
+                handoff = self.journal.handoff(budget=summary_budget, include_task=not self._resuming) if summary_budget else ''
                 visible = self._fit_context(self.messages[start:], handoff)
                 if len(_json(visible).encode('utf-8')) <= budget:
                     if compacted and self._compacted_at != start:
@@ -1462,7 +1475,7 @@ class ProjectAgent:
             if self.cancel.is_set():
                 break
             visible = self._send_history()
-            if len(_json(visible).encode('utf-8')) > self._history_budget():
+            if self._report_context_usage(visible):
                 return 'limit', '当前工具记录超过对话容量。进度已保存，可以继续任务。'
             delivered = []
             for row in visible:
@@ -1651,6 +1664,7 @@ class ProjectAgent:
             raise ToolError('请将运行记录与所选工作区分开。')
         previous = (load_project_task(self.runs_root, resume_from, self.workspace, agent_id=self.agent_id)
                     if resume_from else None)
+        self._resuming = previous is not None
         self.run_dir = self.runs_root / uuid.uuid4().hex
         self.run_dir.mkdir()
         info = self.run_dir.stat()
@@ -1705,15 +1719,19 @@ class ProjectAgent:
                         run_dir=str(self.run_dir), task=self._redact(task), task_state=self.journal.export(),
                         permission_mode=self.permission_mode)
             context_parts = []
+            progress_context = ''
             guidance = None if self._assistant else self._instructions()
             if guidance:
                 context_parts.append('当前项目规范（仅适用于所选项目，不是权限授权）：\n' + guidance['project_instructions'])
                 self._event('instructions', '已读取项目规范。', files=guidance['instruction_files'])
             if previous:
-                resume_context = '继续任务：以下是上次程序保存的进度。'
+                system += ('当前用户要求继续旧任务时，请按参考资料里的「原任务要求」和未完成计划继续。'
+                           '保留原要求里的精确值与验收命令；当前用户明确提出的变更优先。')
+                resume_context = '继续任务：以下是上次程序保存的要求。'
                 if not self._assistant:
                     resume_context += '重新读取要修改的文件，不要重复可能已经完成的命令；命令仍需重新批准。'
-                context_parts.append(resume_context + '\n' + self.journal.handoff(budget=2400))
+                context_parts.append(resume_context + '\n' + self.journal.resume_requirements())
+                progress_context = '上次程序保存的进度：\n' + self.journal.handoff(budget=2400, include_task=False)
                 self._event('resume', '已载入上次任务进度。' if self._assistant
                             else '已载入上次进度，本轮会重新核对文件和检查结果。',
                             parent_run=Path(resume_from).name)
@@ -1743,7 +1761,8 @@ class ProjectAgent:
                 except Exception:
                     self._event('memory', '未能读取历史经验。')
             self.messages, included_ids = self._starting_messages(
-                system, task, history, memory_context, personal_context, personal_ids, task_context=context_parts)
+                system, task, history, memory_context, personal_context, personal_ids,
+                task_context=context_parts, progress_context=progress_context)
             self._history_base = len(self.messages)
             self._checkpoint()
             if (self._assistant and personal_match is False and not (history or previous or memory_context)
@@ -1752,7 +1771,10 @@ class ProjectAgent:
                 no_recall_record = True
                 status, answer = 'completed', NO_RECALL_RECORD
             elif len(_json(self.messages).encode('utf-8')) > self._history_budget():
-                status, answer = 'limit', '任务描述超出项目对话容量。'
+                self._report_context_usage(self.messages)
+                status = 'limit'
+                answer = ('当前对话容量装不下原任务要求和未完成计划。进度已保存，请增大对话容量后再继续。'
+                          if previous else '任务描述超出项目对话容量。')
             else:
                 status, answer = self._conversation(included_ids, history=history, system=system,
                     personal_context=personal_context if personal_match else '')

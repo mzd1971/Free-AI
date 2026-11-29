@@ -17,8 +17,9 @@ from capability_manager import PackageManager
 from model_catalog import chat_models, is_chat_model, model_name
 from app_skills import skill_catalog, get_skill, execute_skill
 from api_settings import APISettings
-from conversation_popovers import (ActionOption, ActionPopover, answer_options, attachment_options,
-                                   capability_options, context_options, model_options, skill_options, toolbox_options)
+from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopover, answer_options,
+                                   attachment_options, capability_options, context_options, model_options,
+                                   skill_options, toolbox_options)
 from desktop_app import DesktopApp as ExistingActions, size_text
 from epistemology import KnowledgeStore
 from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers,
@@ -77,6 +78,8 @@ class ClientApp(ExistingActions):
         self.skill_file = None
         self.cap_section = 'models'
         self.session_id, self.pending_chat, self.last_episode = None, None, None
+        self._session_context_usage = {}
+        self._context_usage_popover = None
         self.draft_session_id = None
         self._saved_draft = self._draft_save_id = self._composer_size_id = None
         self._memory_drawer = self._closing = False
@@ -501,6 +504,8 @@ class ClientApp(ExistingActions):
         self.send_button.pack(side='right')
         self.more_button = FlatButton(tools, '', self.answer_menu, icon='more', variant='ghost', width=34, height=34, font_size=11)
         self.more_button.pack(side='right', padx=8)
+        self.context_usage_button = FlatButton(tools, '上下文', self.show_context_usage, icon='book',
+                                              variant='ghost', height=34, font_size=10)
         tools.bind('<Configure>', lambda event: self.layout_composer_tools())
         self.busy_draft_label = label(self.composer.body, BUSY_DRAFT_HINT, size=10, color=C['muted'],
                                       anchor='w', justify='left')
@@ -570,7 +575,7 @@ class ClientApp(ExistingActions):
         width = tools.winfo_width()
         permission = self.project.permissions_button if hasattr(self, 'project') else None
         show_permission = permission is not None
-        visible = [self.add_button, self.more_button, self.model_button, self.send_button]
+        visible = [self.add_button, self.more_button, self.context_usage_button, self.model_button, self.send_button]
         if show_permission:
             visible.insert(1, permission)
         widths = tuple(button.winfo_reqwidth() for button in visible)
@@ -587,6 +592,7 @@ class ClientApp(ExistingActions):
         tools.columnconfigure(3, weight=1)
         self.add_button.grid(row=0, column=0, sticky='w')
         self.more_button.grid(row=0, column=2, sticky='w', padx=2)
+        self.context_usage_button.grid(row=0, column=4, sticky='e', padx=(0, 4))
         self.send_button.grid(row=0, column=6, sticky='e', padx=(8, 0))
         if show_permission and mode != 'tight':
             permission.grid(row=0, column=1, sticky='w', padx=3)
@@ -1126,6 +1132,33 @@ class ClientApp(ExistingActions):
         return self._show_conversation_popover(anchor or self.more_button, '对话长度', context_options,
             icon='book', subtitle='下次回答时生效，较长的上下文会占用更多内存。', width=420)
 
+    def show_context_usage(self):
+        if self._context_usage_popover is None:
+            self._context_usage_popover = ContextUsagePopover(self.root)
+        panel = self._context_usage_popover
+        panel.update_usage(self._session_context_usage.get(self.session_id))
+        panel.open(self.context_usage_button)
+        return panel
+
+    def set_context_usage(self, identity, usage):
+        if identity != self.session_id or not identity:
+            return
+        if usage is None:
+            self._session_context_usage.pop(identity, None)
+        elif isinstance(usage, dict):
+            used, limit = usage.get('used'), usage.get('limit')
+            unit, source = usage.get('unit'), usage.get('source')
+            if (type(used) is not int or not 0 <= used < 2**64 or
+                    (limit is not None and (type(limit) is not int or not 0 <= limit < 2**64)) or
+                    unit not in ('bytes', 'tokens') or not isinstance(source, str) or not source.strip()):
+                return
+            self._session_context_usage[identity] = dict(used=used, limit=limit, unit=unit, source=source)
+        else:
+            return
+        panel = self._context_usage_popover
+        if panel is not None and panel.opened:
+            panel.update_usage(self._session_context_usage.get(identity))
+
     def refresh_recent(self):
         self.recent_rows = self.sessions.recent(agent_id=self.ai_id)
         if hasattr(self, 'page_title') and self.current_page == 0:
@@ -1558,6 +1591,7 @@ class ClientApp(ExistingActions):
             return
         self.session_id = identity
         self.chat_scroll.jump_to_latest()
+        self.set_context_usage(identity, None)
         self.clear_submitted_draft()
         self.pending_chat, self.streamed = identity, ''
         self.last_episode, self.last_tool_result = None, None
@@ -1636,6 +1670,8 @@ class ClientApp(ExistingActions):
             return result
         def done(result):
             self.last_episode, self.last_answer = result.get('episode_id'), result['answer']
+            if (usage := result.get('context_usage')) is not None:
+                self.set_context_usage(identity, usage)
             receipt = result.get('memory_correction')
             if receipt is not None:
                 self._chat_memory_undo = (ai_id, identity, receipt)

@@ -172,6 +172,54 @@ class AgentWorkflowTests(unittest.TestCase):
         history = json.loads((Path(result['run_dir']) / 'history.json').read_text(encoding='utf-8'))
         self.assertTrue(any(row.get('tool_call_id') == early_edit_call_id for row in history))
 
+    def test_resume_keeps_full_requirements_and_late_steps_when_history_compacts(self):
+        self.write('status.txt', 'ready')
+        steps = [{'text': f'已完成的步骤 {index}', 'status': 'completed'} for index in range(8)]
+        remaining = ['🧾' * 196 + '保留原名', '保留值 RECONCILE-7Q2M', '独立检查配置', '运行最终验收命令']
+        steps.extend({'text': step, 'status': 'pending'} for step in remaining)
+        command = ' '.join(CHECK['argv'])
+        goal = '任务背景：' + '约束说明。' * 620 + '\n编号是 RECONCILE-7Q2M。最终验收：\n' + command
+        first = self.agent([('update_plan', {'steps': steps})], max_steps=1).run(goal)
+        self.assertEqual(first['status'], 'limit', first)
+        parent = Path(first['run_dir']) / 'task.json'
+        parent_bytes = parent.read_bytes()
+        self.assertGreater(len(goal.encode('utf-8')), 8192)
+        self.assertEqual(json.loads(parent_bytes)['task'], goal)
+
+        reads = []
+        for index in range(8):
+            name = f'input-{index}.txt'
+            self.write(name, str(index) * 3000)
+            reads.append([('read_file', {'path': name, 'limit': 2800})])
+        self.events.clear()
+        finished_steps = [{**item, 'status': 'completed'} for item in steps]
+        resumed = self.agent(*reads, [('update_plan', {'steps': finished_steps})],
+                             [('run_command', CHECK)], '已通过。', decisions=(True,), context=26624).run(
+            '继续原任务。', resume_from=first['run_dir'])
+        self.assertEqual(resumed['status'], 'completed', resumed)
+        self.assertEqual(resumed['task_state']['verification']['status'], 'passed')
+        self.assertTrue(any(event['type'] == 'context' for event in self.events))
+        for messages in self.model.calls:
+            background = json.loads(messages[0]['content'].rsplit('\n参考资料（JSON 字符串）：\n', 1)[1])
+            self.assertIn(goal, background)
+            for step in remaining:
+                self.assertIn(step, background)
+        self.assertEqual(parent.read_bytes(), parent_bytes)
+
+    def test_resume_over_capacity_stops_before_sending_partial_requirements(self):
+        goal = '任务背景：' + '约束说明。' * 620 + '\n最终必须核对 RECONCILE-7Q2M。'
+        first = self.agent('第一轮。').run(goal)
+        self.events.clear()
+        resumed = self.agent(context=8192).run('继续。', resume_from=first['run_dir'])
+        self.assertEqual(resumed['status'], 'limit', resumed)
+        self.assertIn('装不下原任务要求', resumed['answer'])
+        self.assertEqual(resumed['task_state']['task'], goal)
+        self.assertTrue(resumed['continuation_available'])
+        self.assertFalse(self.model.calls)
+        usage, = [row['usage'] for row in self.events if row['type'] == 'context_usage']
+        self.assertGreater(usage['used'], usage['limit'])
+        self.assertEqual(usage['unit'], 'bytes')
+
     def test_crash_during_tool_stays_uncertain_until_fresh_check(self):
         self.write('status.txt', 'ready')
         first_agent = self.agent([('run_command', CHECK)])

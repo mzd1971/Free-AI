@@ -123,6 +123,7 @@ class ChatMemoryTests(unittest.TestCase):
         class ReasoningBackend(Backend):
             def generate(self, prompt, history=None, **options):
                 self.last_reasoning = '记忆提取思考' if 'evidence_quote' in prompt else canonical
+                self.last_usage = {'prompt_tokens': 809 if 'evidence_quote' in prompt else 123}
                 return super().generate(prompt, history=history, **options)
 
         backend = ReasoningBackend()
@@ -132,6 +133,8 @@ class ChatMemoryTests(unittest.TestCase):
                                on_reasoning=thoughts.append, return_details=True)
         self.assertEqual(thoughts, ['正文思考'])
         self.assertEqual(result['reasoning'], canonical[:24000])
+        self.assertEqual(result['context_usage'],
+                         {'used': 123, 'limit': None, 'unit': 'tokens', 'source': '联网 API 输入'})
         self.assertEqual(result['answer'], ANSWER)
         self.assertEqual(self.knowledge.episode(result['episode_id'])['answer'], ANSWER)
         self.assertEqual(backend.last_reasoning, canonical)
@@ -148,12 +151,15 @@ class ChatMemoryTests(unittest.TestCase):
             raise RuntimeError('fixture interrupted')
 
         backend = Backend(extraction=cancel_extraction)
+        backend.last_usage = {'prompt_tokens': 1024}
         with patch('qwen_chat.runtime', return_value=backend):
             result = qwen_chat.chat(PREFERENCE, use_memory=False, model_id='chosen',
                                    context=16384, cancel_event=stopped, return_details=True,
                                    personal_memory=self.memories, write_personal_memory=True)
         self.assertTrue(stopped.is_set())
         self.assertEqual(result['answer'], ANSWER)
+        self.assertEqual(result['context_usage'],
+                         {'used': 1024, 'limit': 16384, 'unit': 'tokens', 'source': '本地模型输入'})
         self.assertNotIn('memory_updates', result)
         self.assertTrue(result['memory_attempted'])
         self.assertEqual(result['memory_status'], 'cancelled')

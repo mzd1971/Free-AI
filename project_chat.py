@@ -1343,6 +1343,7 @@ class ProjectConversation:
             app.status.set('未能保存会话，草稿会保留。')
             return
         app.session_id = identity
+        app.set_context_usage(identity, None)
         if not assistant:
             self.invalidate_checks(workspace)
         app.history.append({'role': 'user', 'content': task})
@@ -1405,6 +1406,11 @@ class ProjectConversation:
             return request['allowed'] and not app.generation_cancel.is_set()
 
         def on_event(event):
+            if event.get('type') == 'context_usage':
+                usage = event.get('usage')
+                if isinstance(usage, dict):
+                    app.events.put(('update', lambda value: app.set_context_usage(identity, value), usage))
+                return
             if event.get('type') == 'start' and snapshot_state.get('directory'):
                 event = {**event, 'snapshot_dir': snapshot_state['directory']}
             if assistant_index is not None and event.get('type') == 'start' and event.get('run_dir'):

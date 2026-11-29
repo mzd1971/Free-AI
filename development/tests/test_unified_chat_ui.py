@@ -137,6 +137,10 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             self.assertEqual(card.result['capability_mode'], 'assistant')
             self.assertEqual(card.result['status'], 'completed', card.result['answer'])
             self.assertEqual(app.last_answer, '结果为 30，JSON 有效。')
+            usage = app._session_context_usage[identity]
+            self.assertEqual(usage['unit'], 'bytes')
+            self.assertGreater(usage['used'], 0)
+            self.assertGreater(usage['limit'], usage['used'])
             self.assertIn('[长期记忆] AI 已记下：回复语言', card.result['memory_notice'])
             self.assertEqual(app.sessions.messages(identity)[1]['content'], app.last_answer)
             self.assertIn('回答\n结果为 30，JSON 有效。', app.transcript.get('1.0', 'end'))

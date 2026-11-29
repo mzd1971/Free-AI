@@ -272,7 +272,13 @@ class HarnessAgent:
         kind = update.get('sessionUpdate')
         if kind in ('agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'):
             self._record_prompt_memory()
-        if kind == 'agent_message_chunk':
+        if kind == 'usage_update':
+            used, size = update.get('used'), update.get('size')
+            if type(used) is int and used >= 0 and type(size) is int and size > 0:
+                self.event('context_usage', '组件更新了上下文用量。', usage={
+                    'used': used, 'limit': size, 'unit': 'tokens', 'source': 'DeepSeek Harness 上下文估算',
+                })
+        elif kind == 'agent_message_chunk':
             content = update.get('content', {})
             if content.get('type') == 'text':
                 chunk = str(content.get('text', ''))[:24000]

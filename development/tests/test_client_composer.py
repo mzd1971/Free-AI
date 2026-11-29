@@ -66,6 +66,43 @@ class NativeComposerScenario(unittest.TestCase):
         self.app.choose_session(second)
         self.assertEqual(self.text(), '未发送草稿  B')
 
+    def test_context_usage_popover_updates_and_is_scoped_to_the_conversation(self):
+        app = self.app
+        first, second = app.sessions.create(), app.sessions.create()
+        app.choose_session(first)
+        app.root.deiconify()
+        app.root.update()
+        panel = app.context_usage_button.invoke()
+        self.assertTrue(panel.opened)
+        self.assertEqual(panel.amount.cget('text'), '暂无用量数据')
+        self.assertFalse(panel.progress.winfo_manager())
+
+        usage = {'used': 2048, 'limit': 8192, 'unit': 'bytes', 'source': '内置项目执行器'}
+        app.set_context_usage(first, usage)
+        self.assertEqual(panel.amount.cget('text'), '2,048 / 8,192 字节')
+        self.assertEqual(panel.percent.cget('text'), '25.0%')
+        self.assertEqual(float(panel.progress.cget('value')), 25)
+        app.context_usage_button.invoke()
+        self.assertFalse(panel.opened)
+
+        app.choose_session(second)
+        app.context_usage_button.invoke()
+        app.set_context_usage(first, usage)
+        self.assertEqual(panel.amount.cget('text'), '暂无用量数据')
+        app.set_context_usage(second, {'used': 100, 'limit': None, 'unit': 'tokens', 'source': '联网 API 输入'})
+        self.assertEqual(panel.amount.cget('text'), '已用 100 tokens')
+        self.assertIn('容量未知', panel.source.cget('text'))
+        self.assertFalse(panel.progress.winfo_manager())
+
+        app.choose_session(first)
+        self.assertFalse(panel.opened)
+        app.context_usage_button.invoke()
+        self.assertEqual(panel.percent.cget('text'), '25.0%')
+        app.set_context_usage(first, {**usage, 'limit': 0})
+        self.assertEqual(panel.amount.cget('text'), '2,048 / 0 字节')
+        self.assertEqual(panel.percent.cget('text'), '容量不足')
+        self.assertFalse(panel.progress.winfo_manager())
+
     def test_new_conversation_and_session_attachments_restore_on_restart(self):
         image = self.data / 'fixture.png'
         csv = self.data / 'expense.csv'

@@ -59,6 +59,7 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
     review_memory = ''
     memory_used = False
     reasoning = ''
+    context_usage = None
 
     def cancelled():
         return cancel_event is not None and cancel_event.is_set()
@@ -84,7 +85,7 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
                 return result if return_details else NO_RECALL_RECORD
 
     def invoke(prompt, turns, memory, *, stream=True, guidance=''):
-        nonlocal memory_used, reasoning
+        nonlocal memory_used, reasoning, context_usage
         has_experience = prompt != message
         backend = None if legacy else (api_client if api_client is not None else runtime())
         separate_background = getattr(backend, 'supports_background_context', False) is True
@@ -126,6 +127,12 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
         if return_details:
             thought = getattr(backend, 'last_reasoning', None)
             reasoning = thought[:MAX_REASONING_CHARS] if isinstance(thought, str) else ''
+            usage = getattr(backend, 'last_usage', None)
+            used = usage.get('prompt_tokens') if isinstance(usage, dict) else None
+            context_usage = None
+            if type(used) is int and used >= 0:
+                context_usage = dict(used=used, limit=context if api_client is None else None,
+                                     unit='tokens', source='本地模型输入' if api_client is None else '联网 API 输入')
         memory_used |= bool(memory)
         return answer
 
@@ -232,6 +239,8 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
             result['memory_status'] = 'no_update' if attempted else 'not_attempted'
     if reasoning:
         result['reasoning'] = reasoning
+    if context_usage is not None:
+        result['context_usage'] = context_usage
     if answer_review is not None and answer_review.notice:
         result['answer_review'] = answer_review.notice
     if warnings:

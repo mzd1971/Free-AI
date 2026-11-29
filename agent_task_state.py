@@ -15,9 +15,10 @@ from unified_tools import UTILITY_NAMES
 
 
 STATE_FILE = 'task.json'
-STATE_LIMIT = 384 * 1024
-TASK_LIMIT = 8192
+STATE_LIMIT = 1024 * 1024
+TASK_LIMIT = 256 * 1024
 PLAN_LIMIT = 12
+PLAN_TEXT_LIMIT = 4 * 220
 EDIT_LIMIT = 24
 CHECK_LIMIT = 16
 CHECK_ID_LIMIT = 1600
@@ -62,12 +63,13 @@ def _clean(value, limit, *, strip=True):
     if not isinstance(value, str):
         return ''
     if PRIVATE_KEY.search(value):
-        return _clip(HIDDEN, limit)
+        value = HIDDEN
     value = SECRET.sub(HIDDEN, value)
     value = NAMED_SECRET.sub(lambda match: match[1] + HIDDEN, value)
     value = URL_CREDENTIAL.sub(lambda match: match[1] + HIDDEN + '@', value)
     value = ''.join(char for char in value if ord(char) >= 32 or char in '\t\n')
-    return _clip(value.strip() if strip else value, limit)
+    value = value.strip() if strip else value
+    return value if limit is None else _clip(value, limit)
 
 
 def _web_preview(value, limit):
@@ -229,7 +231,7 @@ def _validate(state, run_dir, workspace):
             )):
         raise ValueError('任务记录的验证版本无效。')
     if not _valid_rows(state['plan'], PLAN_LIMIT, {
-            'text': lambda item: _text(item, 700) and bool(item.strip()),
+            'text': lambda item: _text(item, PLAN_TEXT_LIMIT) and bool(item.strip()),
             'status': lambda item: item in STEP_STATUSES,
     }) or not _valid_rows(state['edits'], EDIT_LIMIT, {
             'path': lambda item: _text(item, 1024) and bool(item),
@@ -295,10 +297,13 @@ class TaskJournal:
         self._writable = True
         workspace = _workspace(workspace)
         parent = _parent_name(parent_run) if parent_run is not None else None
+        original_task = _clean(task, None)
+        if not _text(original_task, TASK_LIMIT):
+            raise ValueError('任务说明超过可保存的长度，请拆成较短的任务。')
         self._state = {
             'version': 4, 'run_id': self._run_dir.name,
             'workspace': os.path.normcase(str(workspace)),
-            'task': _clean(task, TASK_LIMIT), 'parent_run': parent,
+            'task': original_task, 'parent_run': parent,
             'status': 'running', 'phase': 'ready', 'uncertain': False, 'plan': [], 'revision': 0,
             'edits': [], 'checks': [], 'check_statuses': {}, 'omitted_checks': False, 'observations': [],
             'inflight': None, 'unresolved': [], 'failed_writes': [],
@@ -350,7 +355,7 @@ class TaskJournal:
             if (not isinstance(item, dict) or item.keys() != {'text', 'status'}
                     or item['status'] not in STEP_STATUSES):
                 raise ValueError('任务计划步骤无效。')
-            text = _clean(item['text'], 700)
+            text = _clean(item['text'], PLAN_TEXT_LIMIT)
             if not text:
                 raise ValueError('任务计划步骤不能为空。')
             plan.append({'text': text, 'status': item['status']})
@@ -596,7 +601,19 @@ class TaskJournal:
             blockers.append('计划中仍有待处理或进行中的步骤。')
         return blockers
 
-    def handoff(self, budget=2500):
+    def resume_requirements(self):
+        """Return the saved goal and every unfinished step without display clipping."""
+        plans = [item for item in self._state['plan'] if item['status'] != 'completed']
+        sections = ['原任务要求：\n' + self._state['task']]
+        if plans:
+            labels = {'pending': '待处理', 'in_progress': '处理中'}
+            sections.append('上次尚未完成的计划（请结合本轮实际进度核对）：\n' + '\n'.join(
+                f"- {labels[item['status']]}：{item['text']}" for item in plans))
+        if self._state['uncertain'] or self._state['unresolved']:
+            sections.append('中断操作可能已产生改动，请先核实对应文件和结果再决定是否重新执行。')
+        return '\n\n'.join(sections)
+
+    def handoff(self, budget=2500, *, include_task=True):
         """Summarize progress for a new conversation using a UTF-8 byte budget."""
         if type(budget) is not int or budget < 0:
             raise ValueError('任务摘要容量无效。')
@@ -607,8 +624,9 @@ class TaskJournal:
             lines.append('上次操作缺少执行结果，是否实际执行及其副作用尚不确定。先核对工作区和结果，再决定是否重新执行。')
         state = {'passed': '已通过记录中的检查', 'failed': '有失败的检查',
                  'stale': '已有检查需要重新确认', 'not_run': '尚无验证结果', 'blocked': '检查尚未执行或被阻止'}
-        lines.extend((f"运行状态 {data['status']}，验证状态 {state[verification['status']]}",
-                      '任务目标 ' + _clip(data['task'], min(1000, budget * 2 // 5))))
+        lines.append(f"运行状态 {data['status']}，验证状态 {state[verification['status']]}")
+        if include_task:
+            lines.append('任务目标 ' + _clip(data['task'], min(1000, budget * 2 // 5)))
         if data['failed_writes']:
             lines.append('待完成文件修改 ' + '、'.join(data['failed_writes'][:3]))
         if data['omitted_web_failures']:

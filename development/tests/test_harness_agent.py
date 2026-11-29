@@ -115,6 +115,9 @@ if action in ("write", "deny", "fail", "cancel", "bad_approval", "unknown"):
 
 if action == "long_task":
     state["received_prompt"] = prompt["params"]["prompt"][0]["text"]
+if action == "usage":
+    update(identity, sessionUpdate="usage_update", used=True, size=8192)
+    update(identity, sessionUpdate="usage_update", used=2048, size=8192)
 state["turns"].append(name)
 if action == "cancel":
     update(identity, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "cancel-ready"})
@@ -212,6 +215,13 @@ class HarnessAgentTests(unittest.TestCase):
         identity = self.metadata(result)['home_id']
         path = self.root / 'harness' / 'sessions' / identity / 'fixture-session.json'
         return json.loads(path.read_text(encoding='utf-8'))
+
+    def test_context_usage_is_reported_by_the_active_acp_session(self):
+        result = self.runner('usage', 'usage').run('Measure context.')
+        self.assertEqual(result['status'], 'review')
+        self.assertEqual([event['usage'] for event in self.events if event['type'] == 'context_usage'], [
+            {'used': 2048, 'limit': 8192, 'unit': 'tokens', 'source': 'DeepSeek Harness 上下文估算'},
+        ])
 
     def test_cancelled_command_turn_can_resume_same_durable_session_twice(self):
         cancellation = Event()

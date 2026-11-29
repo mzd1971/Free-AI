@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
+from tkinter import ttk
 from typing import Callable
 
 from app_skills import skill_catalog
@@ -116,6 +117,45 @@ class ActionRow(RoundedFrame):
     def invoke(self):
         if self.option.enabled:
             return self._activate(self.option.command)
+
+
+class ContextUsagePopover(Popover):
+    def __init__(self, owner):
+        super().__init__(owner, '上下文用量', subtitle='当前对话 · 最近用量', icon='book', width=300)
+        metrics = tk.Frame(self.body, bg=C['surface'])
+        metrics.pack(fill='x')
+        self.amount = label(metrics, size=10, color=C['muted'], anchor='w')
+        self.amount.pack(side='left')
+        self.percent = label(metrics, size=13, bold=True, anchor='e')
+        self.percent.pack(side='right')
+        self.progress = ttk.Progressbar(self.body, maximum=100)
+        self.source = label(self.body, size=9, color=C['muted'], justify='left', anchor='w',
+                            wraplength=self.px(250))
+        self.source.pack(fill='x', pady=(self.px(7), 0))
+        self.finish()
+
+    def update_usage(self, usage):
+        self.progress.pack_forget()
+        self.percent.configure(text='')
+        if usage is None:
+            self.amount.configure(text='暂无用量数据')
+            self.source.configure(text='模型请求提供用量后会在这里显示。')
+            return
+        used, limit = usage['used'], usage['limit']
+        unit = '字节' if usage['unit'] == 'bytes' else 'tokens'
+        self.source.configure(text=usage['source'])
+        if limit is None:
+            self.amount.configure(text=f'已用 {used:,} {unit}')
+            self.source.configure(text=usage['source'] + ' · 容量未知')
+            return
+        self.amount.configure(text=f'{used:,} / {limit:,} {unit}')
+        if limit == 0:
+            self.percent.configure(text='容量不足')
+            return
+        percent = used * 100 / limit
+        self.percent.configure(text=f'{percent:.1f}%')
+        self.progress.configure(value=min(percent, 100))
+        self.progress.pack(fill='x', before=self.source, pady=(self.px(8), 0))
 
 
 class ActionPopover(Popover):
