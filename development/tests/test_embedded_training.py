@@ -96,7 +96,7 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         from ui_kit import COLORS
 
         root, app = self.root, self.app
-        self.assertEqual(len(app.pages), 4)
+        self.assertEqual(len(app.pages), 5)
         self.assertIsNone(app.trainer)
         app.sessions.set('trainer_theme', 'dark')
         conversation = app.sessions.create()
@@ -141,7 +141,7 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         trainer.learning_rate.set('0.0003')
         trainer.toggle_parameters()
         trainer.agent_target.set(True)
-        for page in (0, 1, 2, 0):
+        for page in (0, 1, 2, 4, 0):
             app.select_page(page)
             root.update()
             self.assertEqual(app.current_page, page)

@@ -96,9 +96,12 @@ def supports_resume(initialized):
     return isinstance(session, dict) and isinstance(session.get('resume'), dict)
 
 
-def probe(executable, cancel_event=None):
+def probe(executable, cancel_event=None, *, mcp_servers=None):
     from acp_transport import ACPProcess, ACPError, ACPCancelled
+    from harness_connectors import require_connector_support
+
     executable = checked_executable(executable)
+    connectors = mcp_servers or []
     base = ARTIFACTS / 'harness' / 'probes'
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='connection-', dir=base) as scratch:
@@ -109,7 +112,8 @@ def probe(executable, cancel_event=None):
             with ACPProcess([executable, '--profile', 'acp'], cwd=launch_directory(folder),
                             env=child_environment(folder / 'home')) as client:
                 initialized = initialize(client, cancel_event)
-                session = client.request('session/new', {'cwd': str(workspace), 'mcpServers': []},
+                require_connector_support(initialized, connectors)
+                session = client.request('session/new', {'cwd': str(workspace), 'mcpServers': connectors},
                                          timeout=40, cancel_event=cancel_event)
                 identity = session.get('sessionId')
                 if not isinstance(identity, str) or not identity:
@@ -118,7 +122,7 @@ def probe(executable, cancel_event=None):
                                cancel_event=cancel_event)
                 resumable = supports_resume(initialized)
                 if resumable:
-                    client.request('session/resume', {'sessionId': identity, 'cwd': str(workspace), 'mcpServers': []},
+                    client.request('session/resume', {'sessionId': identity, 'cwd': str(workspace), 'mcpServers': connectors},
                                    timeout=30, cancel_event=cancel_event)
                     client.request('session/close', {'sessionId': identity}, timeout=15, cancel_event=cancel_event)
                 return {'version': str(initialized.get('agentInfo', {}).get('version', '未知'))[:80],
@@ -126,6 +130,8 @@ def probe(executable, cancel_event=None):
         except ACPCancelled:
             raise
         except ACPError:
+            if connectors:
+                raise ValueError('连接器未通过 Harness 检查。请确认地址、服务状态和 MCP 传输方式。') from None
             raise ValueError('组件未通过新建或恢复会话检查。请查看官方说明或切回内置执行。') from None
 
 

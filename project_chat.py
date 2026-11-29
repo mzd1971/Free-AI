@@ -1275,6 +1275,8 @@ class ProjectConversation:
         permission_mode = 'readonly' if assistant else self.permission_mode.get()
         allow_write, use_memory = not assistant and self.allow_write.get(), not assistant and self.use_memory.get()
         allow_web = self.allow_web.get() and engine == 'builtin'
+        from harness_connectors import active_connectors
+        mcp_servers = active_connectors(app.sessions) if engine == 'harness' else []
         personal_options = app.memories.snapshot(app.backend)
         ai_id, ai_profile, knowledge = app.ai_id, dict(app.ai_profile), app.knowledge
         try:
@@ -1382,7 +1384,7 @@ class ProjectConversation:
                         cancel_event=app.generation_cancel, allow_write=allow_write,
                         context=context, permission_mode=permission_mode,
                         personal_memory=app.personal_memory, read_memory=personal_options['read'],
-                        agent_id=ai_id, ai_identity=ai_profile)
+                        agent_id=ai_id, ai_identity=ai_profile, mcp_servers=mcp_servers)
                 else:
                     capabilities = ({'capability_mode': 'assistant', 'csv_path': csv_path} if assistant
                                     else {'integrated_tools': True})

@@ -210,7 +210,8 @@ class HarnessAgent:
     def __init__(self, workspace, model, *, executable, runs_root, approve_command=None,
                  on_event=None, cancel_event=None, permission_mode='standard', allow_write=True,
                  context=16384, transport_factory=ACPProcess, personal_memory=None,
-                 read_memory=False, memory_agent_id=None, agent_id='freeai', ai_identity=None):
+                 read_memory=False, memory_agent_id=None, agent_id='freeai', ai_identity=None,
+                 mcp_servers=None):
         self.workspace = _workspace(workspace)
         self.executable = validate_selection(executable, permission_mode, allow_write)
         self.model, self.context = model, context
@@ -220,6 +221,7 @@ class HarnessAgent:
         self.cancel = cancel_event if cancel_event is not None else threading.Event()
         self.permission_mode = permission_mode
         self.transport_factory = transport_factory
+        self.mcp_servers = deepcopy(mcp_servers or [])
         self.personal_memory = personal_memory if read_memory else None
         if memory_agent_id is not None:
             if agent_id != 'freeai' and agent_id != memory_agent_id:
@@ -424,7 +426,9 @@ class HarnessAgent:
                     initialized = initialize(client, self.cancel)
                     if not supports_resume(initialized):
                         raise ValueError('此组件不支持会话恢复，请更新组件或使用内置执行。')
-                    params = {'cwd': str(self.workspace), 'mcpServers': []}
+                    from harness_connectors import require_connector_support
+                    require_connector_support(initialized, self.mcp_servers)
+                    params = {'cwd': str(self.workspace), 'mcpServers': self.mcp_servers}
                     if previous:
                         params['sessionId'] = previous['session_id']
                     session = client.request('session/resume' if previous else 'session/new', params,

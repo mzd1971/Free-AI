@@ -17,7 +17,7 @@ from capability_manager import PackageManager
 from model_catalog import chat_models, is_chat_model, model_name
 from app_skills import skill_catalog, get_skill, execute_skill
 from api_settings import APISettings
-from conversation_popovers import (ActionPopover, answer_options, attachment_options,
+from conversation_popovers import (ActionOption, ActionPopover, answer_options, attachment_options,
                                    capability_options, context_options, model_options, skill_options, toolbox_options)
 from desktop_app import DesktopApp as ExistingActions, size_text
 from epistemology import KnowledgeStore
@@ -86,6 +86,7 @@ class ClientApp(ExistingActions):
         self._reasoning_resizing = False
         self.image_path = None
         self.trainer = None
+        self.plugins_panel = None
         self._training_active = False
         self._trainer_status_trace = None
         self.tool_mode = tk.BooleanVar(value=False)
@@ -114,12 +115,12 @@ class ClientApp(ExistingActions):
         brand_button.pack(side='left', padx=(0, px(9)))
         self.brand_label = label(brand, 'Free AI', size=19, bold=True, color=C.get('brand', C['text']))
         self.brand_label.pack(side='left')
-        self.ai_button = FlatButton(self.sidebar, self.identity_button_text(), self.open_ai_identities,
-            icon='memory', variant='secondary', anchor='w', height=40, font_size=11, radius=12)
-        self.ai_button.pack(fill='x', padx=px(16), pady=(0, px(10)))
         self.new_chat_button = FlatButton(self.sidebar, '新对话', self.new_conversation,
             icon='plus', variant='selected', anchor='w', height=42, font_size=11, radius=12)
-        self.new_chat_button.pack(fill='x', padx=px(16), pady=(0, px(16)))
+        self.new_chat_button.pack(fill='x', padx=px(16), pady=(0, px(8)))
+        self.plugins_button = FlatButton(self.sidebar, '插件', self.show_plugins,
+            icon='grid', variant='ghost', anchor='w', height=40, font_size=11, radius=10)
+        self.plugins_button.pack(fill='x', padx=px(16), pady=(0, px(9)))
         bottom = tk.Frame(self.sidebar, bg=C['side'])
         bottom.pack(side='bottom', fill='x', padx=px(14), pady=px(12))
         self.toolbox_button = FlatButton(bottom, '工具箱', self.open_toolbox, icon='grid',
@@ -127,6 +128,18 @@ class ClientApp(ExistingActions):
         self.toolbox_button.pack(fill='x')
         FlatButton(bottom, '设置', lambda: self.select_page(2), icon='settings', variant='ghost',
             anchor='w', height=38, font_size=11).pack(fill='x')
+        self.ai_button = FlatButton(bottom, self.identity_button_text(), self.open_ai_identities,
+            icon='memory', variant='secondary', anchor='w', height=40, font_size=11, radius=12)
+        self.ai_button.pack(fill='x', pady=(px(6), 0))
+        section = tk.Frame(self.sidebar, bg=C['side'])
+        section.pack(fill='x', padx=px(16), pady=(px(7), px(4)))
+        label(section, '工作区', size=10, bold=True, color=C['muted']).pack(side='left', padx=(px(8), 0))
+        self.workspace_button = FlatButton(section, '', self.choose_workspace_from_sidebar,
+            icon='folder', variant='ghost', width=30, height=30, font_size=10)
+        self.workspace_button.pack(side='right')
+        self.session_search_button = FlatButton(section, '', self.search_sessions,
+            icon='search', variant='ghost', width=30, height=30, font_size=10)
+        self.session_search_button.pack(side='right', padx=(0, px(3)))
         self.recent_area = ScrollArea(self.sidebar, bg=C['side'])
         self.recent_area.pack(fill='both', expand=True, padx=px(14))
         main = self.main = tk.Frame(root, bg=C['bg'])
@@ -157,7 +170,7 @@ class ClientApp(ExistingActions):
         self.progress = ttk.Progressbar(main, mode='indeterminate', length=30)
         self.host = tk.Frame(main, bg=C['bg'])
         self.host.pack(fill='both', expand=True)
-        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(4)]
+        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(5)]
         self.current_page = 0
         self.build_chat(self.pages[0])
         from project_chat import ProjectConversation
@@ -272,6 +285,10 @@ class ClientApp(ExistingActions):
         self._close_active_popover()
         if index == 3:
             self._ensure_training()
+        elif index == 4 and self.plugins_panel is None:
+            from plugin_center import PluginCenter
+            self.plugins_panel = PluginCenter(self, self.pages[4])
+            self.plugins_panel.pack(fill='both', expand=True)
         if index == 2 and self.current_page != 2:
             self._sidebar_before_settings = bool(self.sidebar.winfo_manager())
             self.sidebar.pack_forget()
@@ -286,7 +303,9 @@ class ClientApp(ExistingActions):
         else:
             self.back_to_chat_button.pack(side='left', padx=(0, self.px(10)), before=self.sidebar_button)
         self.toolbox_button.configure(variant='selected' if index in (1, 3) else 'ghost')
-        self.page_title.set(dict(self.recent_rows).get(self.session_id, '新对话') if index == 0 else ['对话', '模型与扩展', '设置', '训练工作台'][index])
+        self.plugins_button.configure(variant='selected' if index == 4 else 'ghost')
+        self.page_title.set(dict(self.recent_rows).get(self.session_id, '新对话') if index == 0 else
+                            ['对话', '模型与扩展', '设置', '训练工作台', '插件'][index])
         self.update_chat_header()
         if index == 3:
             self.footer.pack_forget()
@@ -302,6 +321,57 @@ class ClientApp(ExistingActions):
         """Leave settings without creating a session or replacing the draft."""
         self.select_page(0)
         self.input.focus_set()
+
+    def show_plugins(self, tab=None):
+        self.select_page(4)
+        if tab:
+            self.plugins_panel.show_tab(tab)
+        else:
+            self.plugins_panel.refresh()
+
+    def open_plugin_action(self, key):
+        if key == 'web':
+            if not self.busy:
+                self.select_page(0)
+                self.project.show_permissions()
+        elif key in ('execution', 'harness'):
+            self.select_page(2)
+            self.settings_panel.select_category('coding')
+            if key == 'harness' and not self.busy:
+                from harness_panel import ENGINES
+                panel = self.settings_panel.harness
+                panel.engine.set(next(name for name, value in ENGINES.items() if value == 'harness'))
+                panel.sync_busy()
+        elif key == 'memory':
+            self.memories.show_settings()
+        elif key in ('models', 'skills', 'media'):
+            self.show_capabilities('extensions' if key == 'media' else key)
+        elif key == 'training':
+            self.open_training()
+        elif key in ('official_release', 'official_plugins'):
+            import webbrowser
+            base = 'https://github.com/deepseek-ai/deepseek-harness'
+            page = ('/releases/tag/dsh-v0.2.3-alpha.3' if key == 'official_release'
+                    else '/blob/dsh-v0.2.3-alpha.3/docs/user/guide/plugin-market.zh.md')
+            webbrowser.open(base + page)
+        else:
+            raise ValueError('未知插件入口。')
+
+    def choose_workspace_from_sidebar(self):
+        if not self.busy:
+            self.project.choose_workspace()
+
+    def search_sessions(self):
+        def options(app):
+            rows = []
+            for identity, title in app.recent_rows:
+                workspace = app.sessions.project_settings(identity).get('workspace')
+                rows.append(ActionOption(identity, title, workspace or '默认工作区',
+                    'folder' if workspace else 'file', lambda item=identity: app.choose_session(item),
+                    enabled=not app.busy, selected=identity == app.session_id))
+            return (('', rows),)
+        return self._show_conversation_popover(self.session_search_button, '查找对话', options,
+                                               icon='search', search='搜索标题或工作区')
 
     def update_chat_header(self):
         if self.current_page == 0:
@@ -1040,14 +1110,14 @@ class ClientApp(ExistingActions):
                                 variant='selected' if identity == self.session_id else 'ghost', anchor='w', height=36, font_size=10)
             button.pack(fill='x', pady=1, padx=(8 if indent else 0, 0))
         if projects:
-            label(self.recent_area.body, '项目', size=9, color=C['muted']).pack(anchor='w', padx=13, pady=(24, 8))
+            label(self.recent_area.body, '项目工作区', size=9, color=C['muted']).pack(anchor='w', padx=13, pady=(9, 6))
         for folder, rows in projects.items():
             FlatButton(self.recent_area.body, Path(folder).name, lambda i=rows[0][0]: self.choose_session(i),
                 icon='folder', variant='ghost', anchor='w', height=36, font_size=10).pack(fill='x', pady=(6, 2))
             for identity, title in rows:
                 conversation(identity, title, True)
         if chats:
-            label(self.recent_area.body, '最近对话', size=9, color=C['muted']).pack(anchor='w', padx=13, pady=(24, 8))
+            label(self.recent_area.body, '默认工作区', size=9, color=C['muted']).pack(anchor='w', padx=13, pady=(9, 6))
         for identity, title in chats:
             conversation(identity, title)
         self.recent_area.bind_wheel(self.recent_area.body)
@@ -1788,6 +1858,8 @@ class ClientApp(ExistingActions):
             self.settings_panel.sync_busy()
         if hasattr(self, 'hf_model_panel'):
             self.hf_model_panel.sync_busy()
+        if self.plugins_panel is not None:
+            self.plugins_panel.sync_busy()
         self.memories.sync_busy()
         self.send_button.configure(text='', icon=('stop' if self.cancellable else 'more') if self.busy else 'arrow_up',
                                    state='disabled' if self.busy and not self.cancellable else 'normal')

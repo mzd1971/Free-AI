@@ -78,7 +78,7 @@ class NativeTypographyScenario(unittest.TestCase):
         self.assertIs(panel, app.hf_model_panel)
         self.assertEqual(panel.query.get(), 'Qwen small')
         self.assertTrue(panel.winfo_viewable())
-        self.assertEqual(len(app.pages), 4)
+        self.assertEqual(len(app.pages), 5)
         self.assertFalse(errors, errors)
 
 
