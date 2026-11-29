@@ -211,14 +211,11 @@ class SettingsPanel(tk.Frame):
     def build_memory(self):
         memories = self.app.memories
         memory = self.card('general', '长期记忆',
-                           '把长期偏好、事实和做法保存为外置上下文。AI 可以直接保存，稍后由你核实。',
+                           '调整自动保存、联网授权和记忆检索。',
                            '记忆 自动记忆 外置上下文 联网授权 置顶 每次都参考', icon='memory')
-        self.description(memory, textvariable=memories.mode_state).pack(fill='x', pady=(8, 2))
-        self.memory_options = memories.build_options(memory)
-        self.description(memory, '授权联网读写后，相关记忆可能会发给所选服务商，自动整理可能增加费用。').pack(
-            fill='x', pady=(4, 0))
-        FlatButton(memory, '管理长期记忆', memories.show, icon='memory', variant='ghost', height=32, font_size=11).pack(
-            anchor='w', pady=(6, 0))
+        self.memory_settings_button = FlatButton(memory, '打开记忆设置', memories.show_settings, icon='memory',
+                                                  variant='secondary', height=32, font_size=11)
+        self.memory_settings_button.pack(anchor='w', pady=(8, 0))
 
     def build_coding_tools(self):
         prefs = load_preferences(self.app.sessions)

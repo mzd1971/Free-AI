@@ -220,6 +220,13 @@ class AgentMemoryStore:
                     action TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS memory_audit_identity ON memory_audit (memory_id, action);
+                CREATE TABLE IF NOT EXISTS memory_revisions (
+                    id INTEGER PRIMARY KEY, memory_id TEXT NOT NULL,
+                    title TEXT NOT NULL, content TEXT NOT NULL, kind TEXT NOT NULL,
+                    scope TEXT NOT NULL, agent_id TEXT NOT NULL, workspace TEXT NOT NULL,
+                    source TEXT NOT NULL, evidence TEXT NOT NULL, replaced_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS memory_revision_identity ON memory_revisions (memory_id);
             """)
             # Lock before inspecting the old schema: two windows can start together.
             db.execute('BEGIN IMMEDIATE')
@@ -376,6 +383,15 @@ class AgentMemoryStore:
                 if row is not None and (row['source'] == 'user' or row['verified'] or row['status'] == 'disabled'
                                         or row['archived'] or (row['origin'] and row['origin'] != origin)):
                     return _public(row), False
+                if origin != 'training':
+                    corrected = db.execute("""
+                        SELECT m.* FROM memory_revisions r JOIN memories m ON m.id = r.memory_id
+                        WHERE r.scope=? AND r.agent_id=? AND r.workspace=? AND r.content=? AND r.kind=?
+                          AND m.scope=r.scope AND m.agent_id=r.agent_id AND m.workspace=r.workspace
+                        ORDER BY r.id DESC LIMIT 1
+                    """, (scope, agent_id, workspace, content, kind)).fetchone()
+                    if corrected is not None:
+                        return _public(corrected), False
                 duplicate = db.execute("""
                     SELECT * FROM memories
                     WHERE scope=? AND agent_id=? AND workspace=? AND content=? AND kind=?
@@ -405,6 +421,14 @@ class AgentMemoryStore:
                 action = 'created'
             else:
                 memory_id = row['id']
+                if source == 'user' and any(row[field] != value for field, value in
+                                            (('title', title), ('content', content), ('kind', kind))):
+                    db.execute("""
+                        INSERT INTO memory_revisions(memory_id,title,content,kind,scope,agent_id,workspace,
+                                                     source,evidence,replaced_at)
+                        SELECT id,title,content,kind,scope,agent_id,workspace,source,evidence,?
+                        FROM memories WHERE id=?
+                    """, (now, memory_id))
                 if source == 'user' and row['source'] == 'user':
                     status = row['status']
                 db.execute("""
@@ -424,6 +448,19 @@ class AgentMemoryStore:
     def get(self, memory_id):
         with self._connect() as db:
             return _public(self._record(db, memory_id))
+
+    def revisions(self, memory_id, *, agent_id='freeai', workspace=''):
+        """Show previous versions that belong to the entry's current scope."""
+        with self._connect() as db:
+            history = db.execute("""
+                SELECT r.title,r.content,r.kind,r.source,r.evidence,r.replaced_at
+                FROM memory_revisions r JOIN memories m ON m.id = r.memory_id
+                WHERE m.id=? AND m.scope=r.scope AND m.agent_id=r.agent_id AND m.workspace=r.workspace
+                  AND ((m.scope='global' AND m.source='user') OR
+                       (m.agent_id=? AND (m.scope='agent' OR (m.scope='project' AND m.workspace=?))))
+                ORDER BY r.id DESC
+            """, (memory_id, _agent(agent_id), _workspace(workspace))).fetchall()
+            return [dict(revision) for revision in history]
 
     def list(self, *, agent_id='freeai', workspace='', include_disabled=True, include_archived=True):
         filters = ("((scope='global' AND source='user') OR (agent_id=? AND "
@@ -476,6 +513,7 @@ class AgentMemoryStore:
     def delete(self, memory_id):
         with self._connect(write=True) as db:
             self._record(db, memory_id)
+            db.execute('DELETE FROM memory_revisions WHERE memory_id=?', (memory_id,))
             db.execute('DELETE FROM memories WHERE id=?', (memory_id,))
             self._audit(db, memory_id, 'deleted', 'user', self._time().isoformat())
 

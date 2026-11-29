@@ -95,6 +95,7 @@ class NativeAIIdentityScenario(unittest.TestCase):
         panel = app._ai_panel
         self.assertTrue(panel.opened)
         self.assertTrue(panel.winfo_viewable())
+        self.assertFalse(panel.editor.winfo_viewable())
         return panel
 
     def create_ai(self, name, description):
@@ -197,11 +198,15 @@ class NativeAIIdentityScenario(unittest.TestCase):
         self.assertIn(answer, experience['content'])
 
         panel = self.identities()
+        panel.edit_button.invoke()
+        self.update()
+        self.assertTrue(panel.editor.winfo_viewable())
         self.assertEqual(panel.editing_id, first)
         panel.name.set('新舟')
         panel.save_button.invoke()
         self.update()
-        self.assertIn('身份已保存', panel.notice.get())
+        self.assertEqual('已保存。', panel.notice.get())
+        self.assertFalse(panel.editor.winfo_viewable())
         self.assertEqual(app.sessions.ai_profile(first)['name'], '新舟')
         self.assertEqual(app.ai_id, first)
         self.assertIn('新舟', app.ai_button.cget('text'))
@@ -424,6 +429,8 @@ class NativeAIIdentityScenario(unittest.TestCase):
         inside(panel, self.root)
         inside(panel.close_button, panel)
         inside(panel.title_label, panel)
+        panel.edit_button.invoke()
+        self.update()
         panel.scroll.canvas.yview_moveto(1)
         self.update()
         inside(panel.save_button, panel.scroll.canvas)

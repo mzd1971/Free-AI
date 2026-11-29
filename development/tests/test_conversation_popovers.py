@@ -97,10 +97,7 @@ class NativeConversationPopovers(unittest.TestCase):
 
         app = self.app
         panel = self.open(app.more_button)
-        for key in ('copy', 'save', 'read', 'correct'):
-            self.assertFalse(panel.rows[key].option.enabled)
-            panel.rows[key].invoke()
-            self.assertTrue(panel.opened)
+        self.assertTrue({'copy', 'save', 'read', 'correct'}.isdisjoint(panel.rows))
 
         skills = panel.rows['skill'].invoke()
         self.settle()
@@ -141,7 +138,7 @@ class NativeConversationPopovers(unittest.TestCase):
         app = self.app
         with patch.object(app.manager, 'ready', side_effect=AssertionError('打开附件面板不能检查大模型文件')):
             panel = self.open(app.add_button)
-        self.assertFalse(panel.rows['clear'].option.enabled)
+        self.assertNotIn('clear', panel.rows)
         fixture = app.sessions.path.parent / 'table-fixture.csv'
         fixture.write_text('value\n17\n', encoding='utf-8')
         with patch('client_app.filedialog.askopenfilename', return_value=str(fixture)):
@@ -162,7 +159,8 @@ class NativeConversationPopovers(unittest.TestCase):
         self.assert_draft()
 
         panel = self.open(app.add_button)
-        panel.rows['permissions'].invoke()
+        self.assertNotIn('permissions', panel.rows)
+        app.project.permissions_button.invoke()
         self.settle()
         self.assertFalse(panel.opened)
         self.assertTrue(app.project.controls.opened)

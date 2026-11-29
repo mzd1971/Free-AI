@@ -90,6 +90,7 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
             release.set()
 
     def test_navigation_shares_root_and_preserves_both_pages(self):
+        from conversation_popovers import toolbox_options
         from paths import RUNS_ROOT
         from trainer_studio import PAGE_TITLES
         from ui_kit import COLORS
@@ -112,8 +113,9 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         callback = root.report_callback_exception
         palette = dict(COLORS)
 
-        self.assertTrue(app.training_nav_button.winfo_viewable())
-        app.training_nav_button.invoke()
+        self.assertTrue(app.toolbox_button.winfo_viewable())
+        options = {option.key: option for _, items in toolbox_options(app) for option in items}
+        options['training'].command()
         root.update()
         self.assertEqual(app.current_page, 3)
         trainer = app.trainer

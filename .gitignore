@@ -19,6 +19,7 @@
 api_settings.json
 api_connection.json
 credentials.json
+*.freeai.json
 
 # Python caches and local environments
 __pycache__/

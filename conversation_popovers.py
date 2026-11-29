@@ -271,6 +271,15 @@ def skill_options(app):
     return (('模型技能', prompts), ('本机工具', tools), ('', (details,)))
 
 
+def toolbox_options(app):
+    training = getattr(app, 'trainer', None)
+    return (('', (
+        ActionOption('models', '模型与扩展', '查找、下载和管理模型。', 'grid', app.show_capabilities),
+        ActionOption('training', '训练工作台', '训练模型、查看训练记录和经验。', 'sparkle', app.open_training,
+                     status='训练中' if training is not None and training.busy else ''),
+    )),)
+
+
 def attachment_options(app):
     idle = not app.busy
     add = (
@@ -291,15 +300,13 @@ def attachment_options(app):
     )
     files = [(key, title, Path(path).name) for key, title, path in
              (('image_path', '图片', app.image_path), ('skill_file', 'CSV', app.skill_file)) if path]
-    remove = [ActionOption('clear', '移除已选文件', '、'.join(name for _, _, name in files) or '草稿当前没有附件。',
-                           'trash', app.clear_attachments, enabled=idle and bool(files))]
+    remove = [ActionOption('clear', '移除已选文件', '、'.join(name for _, _, name in files),
+                           'trash', app.clear_attachments, enabled=idle)] if files else []
     if len(files) > 1:
         remove.extend(ActionOption('remove-' + key, '仅移除' + title, name, 'trash',
                                    lambda key=key: app._remove_draft_attachment(key), enabled=idle)
                       for key, title, name in files)
-    permissions = ActionOption('permissions', '助手能力与权限', '查看当前对话可用的助手功能。', 'shield',
-                               app.project.show_permissions, enabled=idle)
-    return (('添加到草稿', add), ('音频与图片', media), ('已选文件', remove), ('', (permissions,)))
+    return (('添加到草稿', add), ('音频与图片', media), ('已选文件', remove))
 
 
 def answer_options(app):
@@ -310,14 +317,13 @@ def answer_options(app):
     if not app.project.enabled.get():
         selection.append(ActionOption('skill', '选择技能', '切换任务用途或本机小工具。', 'sparkle',
                                       lambda: app.skill_menu(app.more_button), enabled=idle))
-    unavailable = '任务进行中' if app.busy else '暂无回答' if not app.last_answer else ''
-    answer = [ActionOption(key, title, description, icon, command, status=unavailable, enabled=not unavailable)
+    answer = [ActionOption(key, title, description, icon, command, enabled=idle)
               for key, title, description, icon, command in (
         ('copy', '复制回答', '复制最近一次回答到剪贴板。', 'copy', app.copy_answer),
         ('save', '保存回答', '将最近一次回答保存为 Markdown 或文本。', 'save', app.export_answer),
         ('read', '读给我听', '用系统语音朗读最近一次回答。', 'volume', app.read_aloud),
         ('correct', '纠正这次回答', '为最近一次回答提交本机反馈。', 'edit', app.open_epistemology),
-    )]
+    )] if app.last_answer else []
     if app.last_tool_result:
         answer.append(ActionOption('execution', '查看实际执行记录', '查看工具完成的操作和结果。', 'checklist',
                                    lambda: app.show_details('实际执行记录', app.last_tool_result)))

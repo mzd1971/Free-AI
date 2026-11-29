@@ -102,6 +102,18 @@ class NativeLifecycleScenario(unittest.TestCase):
         for field in ('content', 'evidence', 'source', 'verified', 'pinned', 'status'):
             self.assertEqual(restored[field], original[field])
 
+        panel.content.delete('1.0', 'end')
+        panel.content.insert('1.0', '从项目工具目录运行构建。')
+        panel.save_button.invoke()
+        self.assertEqual(store.get(identity)['content'], '从项目工具目录运行构建。')
+        panel.history_button.invoke()
+        shown = panel.source_text.get('1.0', 'end-1c')
+        self.assertIn(original['content'], shown)
+        self.assertIn(original['evidence'], shown)
+        self.assertNotIn(store.get(identity)['content'], shown)
+        panel.history_button.invoke()
+        self.assertEqual(panel.source_frame.winfo_manager(), '')
+
         panel.new()
         self.assertEqual(panel.importance.get(), '普通')
         panel.importance_input.current(1)

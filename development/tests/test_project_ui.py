@@ -94,13 +94,10 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertFalse(app.project.enabled.get())
             self.assertIs(app.project.bar.master, app.context_bar)
             self.assertIs(app.project.permissions_button.master, app.composer_tools)
-            self.assertEqual(app.project.chat_button.cget('text'), '智能助手')
-            self.assertEqual(app.project.project_button.cget('text'), '项目助手')
-            self.assertTrue(app.project.folder_button.winfo_manager())
+            self.assertEqual(app.project.chat_button.cget('text'), '聊天')
+            self.assertEqual(app.project.project_button.cget('text'), '做项目')
+            self.assertFalse(app.project.folder_button.winfo_manager())
             self.assertTrue(app.project.permissions_button.winfo_manager())
-            with patch('project_chat.filedialog.askdirectory', return_value=''):
-                app.project.folder_button.invoke()
-            self.assertFalse(app.project.enabled.get())
             self.assertFalse(app.project.workspace.get())
             draft(app, '这是原来的聊天问题')
             # Explicit opt-out keeps the legacy plain-generation path covered.
@@ -116,6 +113,8 @@ class NativeProjectScenario(unittest.TestCase):
 
             first_task = '把 value 改为 2 并运行检查'
             draft(app, first_task)
+            app.project.project_button.invoke()
+            self.assertTrue(app.project.folder_button.winfo_manager())
             with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
                 app.project.folder_button.invoke()
             self.assertTrue(app.project.enabled.get())
@@ -126,7 +125,6 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertEqual(app.project.folder_button.cget('text'), workspace.name)
             self.assertEqual(app.project.folder_button.cget('icon'), 'folder')
             self.assertTrue(app.project.permissions_button.winfo_manager())
-            self.assertFalse(app.project.location.winfo_manager())
             controls = app.project.controls
             self.assertEqual(app.project.permissions_button.cget('text'), '逐条确认命令')
             self.assertEqual(app.project.permissions_button.cget('icon'), 'chevron_down')

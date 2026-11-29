@@ -245,27 +245,29 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertTrue(app.sidebar.winfo_viewable())
         self.assertEqual(self.text(), '未发送的草稿')
 
-    def test_starter_preserves_existing_draft_and_never_sends(self):
+    def test_toolbox_preserves_draft_when_browsing_models(self):
         app, root = self.app, self.app.root
         root.deiconify()
+        root.focus_force()
         root.update()
         app.input.insert('1.0', '已经写下的要求')
         with patch.object(app, 'send_chat') as send:
-            app.starter_buttons[0].invoke()
+            toolbox = app.toolbox_button.invoke()
             root.update()
-            self.assertTrue(self.text().startswith('已经写下的要求\n\n'))
-            self.assertIn('清晰的计划', self.text())
-            self.assertIs(root.focus_get(), app.input)
-            self.assertFalse(app.placeholder.winfo_viewable())
-            from ui_kit import COLORS
-            self.assertEqual(app.composer.border, COLORS['focus'])
+            self.assertTrue(toolbox.opened)
+            self.assertEqual(list(toolbox.rows), ['models', 'training'])
+            toolbox.rows['models'].invoke()
+            root.update()
+            self.assertEqual(app.current_page, 1)
+            self.assertFalse(app.memory_button.winfo_viewable())
+            app.back_to_chat_button.invoke()
+            root.update()
+            self.assertEqual(self.text(), '已经写下的要求')
+            self.assertTrue(app.memory_button.winfo_viewable())
+            self.assertFalse(app.details_button.winfo_viewable())
             send.assert_not_called()
         self.assertTrue(app.flush_draft())
         self.assertEqual(app.sessions.draft(None)[0], self.text())
-        app.input.delete('1.0', 'end')
-        app.input.insert('1.0', '  \n')
-        app.use_starter('新的要求')
-        self.assertTrue(self.text().startswith('  \n'), 'Whitespace in a draft also belongs to the user')
 
     def test_busy_input_is_editable_and_shortcut_does_not_send_or_stop(self):
         root = self.app.root

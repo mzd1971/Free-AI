@@ -20,6 +20,36 @@ class AgentMemoryTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.store = AgentMemoryStore(self.root)
 
+    def test_correction_replaces_only_the_live_value_and_blocks_exact_old_value(self):
+        old = self.store.remember('读书角名字', '读书角叫蓝芽731。', kind='fact',
+                                  agent_id='writer', evidence='原对话证据')
+        updated = self.store.save_user('读书角名字', '读书角叫云雀916。', kind='fact',
+                                       agent_id='writer', memory_id=old['id'])
+        self.assertEqual(updated['id'], old['id'])
+        reopened = AgentMemoryStore(self.root)
+        context = reopened.before_call('读书角名字是什么？', agent_id='writer')['context']
+        self.assertIn('云雀916', context)
+        self.assertNotIn('蓝芽731', context)
+        history = reopened.revisions(old['id'], agent_id='writer')
+        self.assertEqual([(r['content'], r['evidence']) for r in history], [(old['content'], old['evidence'])])
+        self.assertEqual(reopened.revisions(old['id'], agent_id='reviewer'), [])
+        _, changed = reopened.remember('旧名自动总结', old['content'], kind='fact',
+                                       agent_id='writer', return_changed=True)
+        self.assertFalse(changed)
+        reopened.save_user(updated['title'], updated['content'], kind='fact', agent_id='writer', memory_id=old['id'])
+        self.assertEqual(reopened.revisions(old['id'], agent_id='writer'), history)
+        reopened.delete(old['id'])
+        self.assertEqual(reopened.revisions(old['id'], agent_id='writer'), [])
+        with closing(sqlite3.connect(reopened.path)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM memory_revisions').fetchone()[0], 0)
+
+    def test_moving_a_corrected_private_memory_to_global_does_not_share_prior_versions(self):
+        old = self.store.save_user('独处地点', '原来的私密地点。', agent_id='writer')
+        self.store.save_user('独处地点', '新地点。', agent_id='writer', memory_id=old['id'])
+        self.store.save_user('独处地点', '允许共享的地点。', scope='global', memory_id=old['id'])
+        self.assertEqual(self.store.revisions(old['id'], agent_id='reviewer'), [])
+        self.assertEqual(self.store.revisions(old['id'], agent_id='writer'), [])
+
     def test_manual_entry_persists_and_edits_without_changing_identity(self):
         original = self.store.save_user('中文输出', '请使用简体中文。', kind='preference', scope='global')
         reopened = AgentMemoryStore(self.root)

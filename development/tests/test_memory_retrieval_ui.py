@@ -1,4 +1,4 @@
-"""Use the real native retrieval tab and store with isolated app data."""
+"""Use the real native memory settings and retrieval view with isolated app data."""
 
 import os
 from pathlib import Path
@@ -46,9 +46,19 @@ class NativeRetrievalScenario(unittest.TestCase):
         root.update()
         panel, preview = app.memories, app.memories.retrieval
         self.assertTrue(app._memory_drawer)
+        self.assertTrue(panel.listbox.winfo_ismapped())
+        self.assertTrue(panel.new_button.winfo_ismapped())
+        self.assertFalse(panel.save_button.winfo_ismapped())
+        self.assertFalse(panel.delete_button.winfo_ismapped())
+        self.assertFalse(panel.retrieval_button.winfo_viewable())
+        self.assertFalse(panel.options[0].winfo_viewable())
+        self.assertFalse(preview.winfo_viewable())
+
+        panel.new_button.invoke()
+        root.update()
+        self.assertTrue(panel.title_input.winfo_ismapped())
         self.assertTrue(panel.save_button.winfo_ismapped())
-        self.assertTrue(panel.delete_button.winfo_ismapped())
-        self.assertFalse(preview.winfo_ismapped())
+        self.assertFalse(panel.delete_button.winfo_ismapped())
 
         index = next(i for i, item in enumerate(panel.rows) if item['id'] == primary['id'])
         panel.listbox.selection_set(index)
@@ -56,11 +66,19 @@ class NativeRetrievalScenario(unittest.TestCase):
         panel.title.set('未保存的修改')
         panel.delete_button.invoke()
         self.assertEqual(panel.delete_pending, primary['id'])
-        panel.retrieval_tab.invoke()
+        snapshots = [panel.snapshot(backend) for backend in ('local', 'api')]
+        panel.settings_tab.invoke()
         root.update()
-        self.assertTrue(preview.winfo_ismapped())
-        self.assertFalse(panel.save_button.winfo_ismapped())
-        self.assertFalse(panel.delete_button.winfo_ismapped())
+        self.assertTrue(panel.retrieval_button.winfo_viewable())
+        self.assertTrue(panel.options[0].winfo_viewable())
+        self.assertFalse(panel.listbox.winfo_viewable())
+        self.assertFalse(preview.winfo_viewable())
+        self.assertEqual([panel.snapshot(backend) for backend in ('local', 'api')], snapshots)
+        panel.retrieval_button.invoke()
+        root.update()
+        self.assertTrue(preview.winfo_viewable())
+        self.assertFalse(panel.save_button.winfo_viewable())
+        self.assertFalse(panel.delete_button.winfo_viewable())
         self.assertEqual(panel.save_button.cget('state'), 'disabled')
         self.assertEqual(panel.delete_button.cget('state'), 'disabled')
         self.assertIsNone(panel.delete_pending)
@@ -145,7 +163,8 @@ class NativeRetrievalScenario(unittest.TestCase):
         self.assertTrue(panel.save_button.winfo_ismapped())
         panel.save_button.invoke()
         self.assertEqual(store.get(primary['id'])['title'], '未保存的修改')
-        panel.retrieval_tab.invoke()
+        panel.settings_tab.invoke()
+        panel.retrieval_button.invoke()
         self.assertEqual(preview.query.get(), query)
         self.assertEqual(preview.limit_input.current(), 1)
         self.assertEqual(preview.match_input.current(), 2)
@@ -155,11 +174,16 @@ class NativeRetrievalScenario(unittest.TestCase):
         self.assertEqual(preview.copy_button.cget('state'), 'disabled')
         panel.toggle()
         panel.toggle()
-        panel.retrieval_tab.invoke()
+        panel.settings_tab.invoke()
+        panel.retrieval_button.invoke()
         self.assertEqual(preview.query.get(), '')
         self.assertEqual(preview.limit_input.current(), 0)
         self.assertEqual(preview.match_input.current(), 0)
         self.assertFalse(preview.results.winfo_manager())
+        panel.experiences_tab.invoke()
+        self.assertEqual(panel.rows, [])
+        panel.new_button.invoke()
+        self.assertEqual(panel.kind.get(), '共同经历')
         self.assertFalse(callback_errors, callback_errors)
 
 

@@ -720,34 +720,34 @@ class ProjectConversation:
         self.bar.pack(fill='x')
         self.folder_button = FlatButton(self.bar, '选择项目', self.choose_workspace,
                                         variant='ghost', height=32, max_width=200, font_size=11, icon='folder')
-        self.chat_button = FlatButton(self.bar, '智能助手', lambda: self.set_mode(False),
+        self.chat_button = FlatButton(self.bar, '聊天', lambda: self.set_mode(False),
                                       variant='selected', height=32, font_size=11)
-        self.project_button = FlatButton(self.bar, '项目助手', lambda: self.set_mode(True),
+        self.project_button = FlatButton(self.bar, '做项目', lambda: self.set_mode(True),
                                          variant='ghost', height=32, font_size=11)
-        self.permissions_button = FlatButton(app.composer_tools, '助手能力', self.show_permissions,
+        self.permissions_button = FlatButton(app.composer_tools, '助手工具', self.show_permissions,
                                              variant='ghost', height=30, font_size=10,
                                              icon='chevron_down', icon_side='right')
         self.controls = ProjectControls(self)
-        self.location = label(self.bar, '', size=9, color=C['muted'])
         app.transcript.bind('<Configure>', lambda event: self.resize_cards(), add='+')
         self.bar.bind('<Configure>', lambda event: self.layout_bar())
 
     def layout_bar(self):
-        buttons = (self.folder_button, self.chat_button, self.project_button)
-        compact = self.bar.winfo_width() < sum(button.winfo_reqwidth() for button in buttons) + 12
-        if getattr(self, '_bar_compact', None) == compact:
+        show_folder = self.enabled.get() or bool(self.workspace.get())
+        choices = (self.chat_button, self.project_button)
+        visible = (*choices, self.folder_button) if show_folder else choices
+        compact = show_folder and self.bar.winfo_width() < sum(button.winfo_reqwidth() for button in visible) + 20
+        layout = (show_folder, compact)
+        if getattr(self, '_bar_layout', None) == layout:
             return
-        self._bar_compact = compact
-        for button in buttons:
+        self._bar_layout = layout
+        for button in (*choices, self.folder_button):
             button.grid_forget()
+        self.chat_button.grid(row=0, column=0, sticky='w')
+        self.project_button.grid(row=0, column=1, sticky='w', padx=(4, 0))
         if compact:
-            self.folder_button.grid(row=0, column=0, columnspan=2, sticky='w')
-            self.chat_button.grid(row=1, column=0, sticky='w', pady=(4, 0))
-            self.project_button.grid(row=1, column=1, sticky='w', padx=(4, 0), pady=(4, 0))
-        else:
-            self.folder_button.grid(row=0, column=0, sticky='w')
-            self.chat_button.grid(row=0, column=1, sticky='w', padx=(8, 0))
-            self.project_button.grid(row=0, column=2, sticky='w', padx=(4, 0))
+            self.folder_button.grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        elif show_folder:
+            self.folder_button.grid(row=0, column=2, sticky='w', padx=(8, 0))
 
     def resize_cards(self):
         for card in self.cards:
@@ -773,7 +773,6 @@ class ProjectConversation:
         workspace = self.workspace.get()
         name = Path(workspace).name or workspace
         self.folder_button.configure(text=name or '选择项目')
-        self.location.configure(text='项目：' + (workspace or '尚未选择'))
         hints = [shortcut_hint(self.app.send_key)]
         if enabled:
             mode = self.permission_mode.get()
@@ -786,20 +785,20 @@ class ProjectConversation:
                 hints.append('文件工具限于所选项目')
             if mode != 'readonly':
                 hints.append('文件工具修改可撤回' if self.allow_write.get() else '文件工具修改关闭')
-            hints.append('内置执行可自动搜索和读取公开网页' if self.allow_web.get() else '联网查资料关闭')
-            self.app.skill_button.configure(state='disabled')
+            if self.allow_web.get():
+                hints.append('允许联网查资料')
         else:
-            self.permissions_button.configure(text='助手能力')
-            self.app.skill_button.configure(state='normal')
-            if self.assistant_enabled.get():
-                hints.append('允许联网查资料' if self.allow_web.get() else '联网查资料关闭')
-            else:
+            self.permissions_button.configure(text='助手工具')
+            if self.assistant_enabled.get() and self.allow_web.get():
+                hints.append('允许联网查资料')
+            elif not self.assistant_enabled.get():
                 hints.append('自动使用工具关闭')
         self.app.chat_hint.set(' · '.join(hints))
         self.menu_assistant_enabled.set(self.assistant_enabled.get())
         self.layout_bar()
         self.sync_busy()
         self.app.layout_composer_tools()
+        self.app.update_chat_header()
         self.refresh_summary()
 
     def set_mode(self, enabled):
@@ -1017,8 +1016,6 @@ class ProjectConversation:
         self.controls.sync_state()
         for card in self.cards:
             card.sync_resume()
-        if self.enabled.get():
-            self.app.skill_button.configure(state='disabled')
 
     def save_reply(self, identity, index, result, workspace, activity):
         try:

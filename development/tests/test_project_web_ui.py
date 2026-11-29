@@ -85,7 +85,7 @@ class NativeProjectWebScenario(unittest.TestCase):
             web_switch.invoke()
             self.assertTrue(project.allow_web.get())
             self.assertIs(app.sessions.project_settings(first)['allow_web'], True)
-            self.assertIn('内置执行可自动搜索和读取公开网页', app.chat_hint.get())
+            self.assertIn('允许联网查资料', app.chat_hint.get())
             app.load_conversation(second)
             self.assertFalse(project.allow_web.get())
             self.assertFalse(project.menu_allow_web.get())
