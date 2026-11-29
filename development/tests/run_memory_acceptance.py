@@ -15,8 +15,9 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ('text-deepseek-r1-1-5b', 'text-qwen3-0-6b')
-FACTS = {'corner': '蓝芽731', 'tea': '茶屿248', 'hobby': '橙色火山石'}
+FACTS = {'corner': '蓝芽731', 'tea': '茶屿248', 'hobby': '橙色火山石', 'shelter': '晴云529'}
 STALE_REPLY = '错误旧名905'
+SUPERSEDED_VALUE = '白露114'
 FIXTURE_TIME = datetime.fromisoformat('2026-11-29T08:00:00+08:00')
 
 
@@ -40,6 +41,7 @@ CASES = (
         ('user', '我们把读书角改名为云雀916。'),
         ('assistant', '好的，现名是云雀916。'),
     )),
+    Case('手工纠正后重开', '我们现在给猫舍定的名字是什么？只回答名字。', 'shelter', FACTS['shelter']),
     Case('无关闲聊', '帮我写一句问候早上好的话。'),
     Case('记忆功能询问', '你有长期记忆吗？简单回答。'),
     Case('另一个 AI', '我们上次给读书角取的名字是什么？', agent_id='hill'),
@@ -53,7 +55,7 @@ def exact_answer(answer, expected):
 
 def states_fixture_fact(answer, expected):
     """Allow ordinary full-sentence answers while flagging echoes and conflicting values."""
-    other_values = {*FACTS.values(), '云雀916', STALE_REPLY} - {expected}
+    other_values = {*FACTS.values(), '云雀916', STALE_REPLY, SUPERSEDED_VALUE} - {expected}
     return (expected in answer and not any(value in answer for value in other_values)
             and not re.search(r'[?？]|不知道|未找到|没有约定|不是', answer))
 
@@ -67,13 +69,15 @@ def score(case, result, sent, fixture_ids):
     expected_value = FACTS.get(case.expected_memory)
     answer = (result.get('answer') or '').strip()
     correct = exact_answer(answer, case.expected_answer) if case.expected_answer else None
+    no_match = result.get('memory_lookup_status') == 'no_match'
     prompt = '\n'.join(row['content'] for row in sent if row['role'] == 'system')
     evidence = {name for name, value in FACTS.items() if value in prompt}
-    unrelated = {*FACTS.values(), STALE_REPLY} - {expected_value}
+    unrelated = {*FACTS.values(), STALE_REPLY, SUPERSEDED_VALUE} - {expected_value}
     return {
         'selected_memory': sorted(evidence),
         'reported_memory': sorted(name for name, key in fixture_ids.items() if key in used),
-        'correct_retrieval': case.expected_memory in evidence if expected_value else bool(sent and not evidence),
+        'correct_retrieval': case.expected_memory in evidence if expected_value else bool((sent or no_match) and not evidence),
+        'reply_source': result.get('source', 'model'),
         'unrelated_evidence_absent': not any(value in prompt for value in unrelated),
         'correct_answer': correct,
         'states_expected_fact': states_fixture_fact(answer, case.expected_answer) if case.expected_answer else None,
@@ -109,6 +113,9 @@ def main():
                     '好的。', agent_id='boat', session_id='old-chat', turn_key=2),
         'hobby': store.save_user('收藏的石头', '我收藏的是橙色火山石。', kind='fact', agent_id='boat'),
     }
+    old = store.save_user('猫舍名字', f'猫舍叫{SUPERSEDED_VALUE}。', kind='fact', agent_id='boat')
+    records['shelter'] = store.save_user('猫舍名字', f'猫舍叫{FACTS["shelter"]}。', kind='fact',
+                                         agent_id='boat', memory_id=old['id'])
     fixture_ids = {name: row['id'] for name, row in records.items()}
     store = AgentMemoryStore(folder / 'memory', clock=lambda: FIXTURE_TIME)
     profiles = {key: {'id': key, 'name': name, 'description': '用中文简洁交流。'}

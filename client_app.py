@@ -24,6 +24,7 @@ from epistemology import KnowledgeStore
 from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers,
                                 load_shortcut_preferences, save_shortcut_preferences,
                                 shortcut_available, shortcut_hint)
+from memory_route_runtime import routing_configured
 from paths import ROOT, ARTIFACTS
 from ui_kit import COLORS as C, CLIENT_SKINS, CLIENT_LIGHT_COLORS, FONT, FlatButton, RoundedFrame, ScrollArea, label, setup_theme, ui_font, set_text_size, text_scale
 from ui_preferences import TEXT_SIZES, load_text_size, save_text_size
@@ -80,6 +81,7 @@ class ClientApp(ExistingActions):
         self._saved_draft = self._draft_save_id = self._composer_size_id = None
         self._memory_drawer = self._closing = False
         self._pending_memory_activity = {}
+        self._chat_memory_undo = None
         self.history, self.last_answer, self.streamed = [], '', ''
         self._reasoning_views, self._plain_reasoning_current = [], None
         self._plain_reasoning_buffer = ''
@@ -154,6 +156,8 @@ class ClientApp(ExistingActions):
         self.details_button = FlatButton(header, '', self.toggle_project_details, icon='panel', variant='ghost', width=36, height=34, font_size=11)
         self.memory_button = FlatButton(header, '长期记忆', self.open_memory, icon='memory', variant='ghost', height=34, font_size=10)
         self.memory_button.pack(side='right', padx=(8, 0))
+        self.undo_memory_button = FlatButton(header, '撤销记忆更正', self.undo_memory_correction,
+                                            icon='arrow_left', variant='ghost', height=34, font_size=10)
         self.header_title = label(header, textvariable=self.page_title, size=11, anchor='w')
         self.header_title.pack(side='left', fill='x', expand=True, pady=px(12))
         if self.theme == 'cyberpunk':
@@ -281,6 +285,33 @@ class ClientApp(ExistingActions):
             return '\n\n[共同经历] 本次经历未能保存，对话记录仍然保留。'
         return ''
 
+    def classify_turn_memory(self, message, context):
+        from memory_routing import decide_memory_route
+        from qwen_chat import runtime
+
+        return decide_memory_route(runtime, message, context=context, cancel_event=self.generation_cancel)
+
+    def record_routed_memory(self, route, message, answer, *, session_id, turn_key, agent_id,
+                             workspace='', status='replied', mode='chat'):
+        if (route is None or route.action != 'save' or self.generation_cancel.is_set()
+                or status not in ('replied', 'completed', 'review')):
+            return ''
+        from memory_routing import save_routed_memory
+        try:
+            if self.sessions.session_agent(session_id) != agent_id:
+                raise ValueError('记忆身份与对话不一致。')
+            if (' '.join(route.source.split()) == ' '.join(message.split())
+                    and (shared := self.record_shared_experience(
+                        route.source, answer, session_id=session_id, turn_key=turn_key, agent_id=agent_id,
+                        workspace=workspace, allowed=True, status=status, mode=mode))):
+                return shared
+            updates = save_routed_memory(self.personal_memory, route, agent_id=agent_id,
+                                         workspace=workspace, session_id=session_id)
+            return self.memories.update_notice(updates)
+        except (OSError, sqlite3.Error, ValueError):
+            logging.exception('Unable to save classified memory')
+            return '\n\n[长期记忆] 本轮记忆未能保存。你可以手工保存。'
+
     def select_page(self, index):
         self._close_active_popover()
         if index == 3:
@@ -383,6 +414,11 @@ class ClientApp(ExistingActions):
         else:
             self.memory_button.pack_forget()
             self.details_button.pack_forget()
+        if (self.current_page == 0 and not self.busy and self._chat_memory_undo is not None
+                and self._chat_memory_undo[:2] == (self.ai_id, self.session_id)):
+            self.undo_memory_button.pack(side='right', padx=(3, 0), before=self.memory_button)
+        else:
+            self.undo_memory_button.pack_forget()
 
     def build_chat(self, page):
         self.show_project_details = True
@@ -1346,7 +1382,81 @@ class ClientApp(ExistingActions):
             return
         super().stop_generation()
 
-    def send_chat(self):
+    def _choose_memory_to_correct(self, message, choices):
+        owner = (self.ai_id, self.session_id)
+
+        def choose(row):
+            if ((self.ai_id, self.session_id) != owner or self.input.get('1.0', 'end-1c') != message
+                    or self.skill.get() != 'general' or self.project.enabled.get()
+                    or self.tool_mode.get() or self.image_path or self.skill_file):
+                self.status.set('当前对话或草稿已变更。请重新发送要更正的内容。')
+                return
+            self.send_chat(correction_target=row)
+
+        def options(_app):
+            return (('', [ActionOption(row['id'], row['title'], row['content'][:250], 'memory',
+                                       lambda current=row: choose(current)) for row in choices]),)
+
+        self._show_conversation_popover(self.memory_button, '选择要更正的记忆', options, icon='edit',
+                                       subtitle='找到多条可能的记录，选择一条后保存更正。')
+
+    def undo_memory_correction(self):
+        pending = self._chat_memory_undo
+        if self.busy or pending is None or pending[:2] != (self.ai_id, self.session_id):
+            return
+        from memory_correction import undo_correction
+        ai_id, identity, receipt = pending
+        try:
+            restored = undo_correction(self.personal_memory, receipt, agent_id=ai_id)
+        except ValueError as error:
+            self._chat_memory_undo = None
+            self.update_chat_header()
+            self.status.set(str(error))
+            return
+        except (sqlite3.Error, OSError):
+            self.status.set('暂时无法撤销，请检查数据目录后重试。')
+            return
+        self._chat_memory_undo = None
+        self.update_chat_header()
+        previous_content = restored['content']
+        if restored['origin'] == 'shared_experience':
+            from agent_memory import _shared_excerpts
+            previous_content, _ = _shared_excerpts(previous_content)
+        try:
+            self.sessions.append(identity, 'user', '撤销刚才的记忆更正。')
+            self.sessions.append(identity, 'assistant', '已恢复之前的记忆。\n' + previous_content)
+            self.load_conversation(identity)
+            self.chat_scroll.jump_to_latest()
+        except (sqlite3.Error, OSError, ValueError):
+            self.status.set('已恢复之前的记忆。撤销提示暂时未能写入对话。')
+        else:
+            self.status.set('已撤销记忆更正。')
+        self.memories.refresh()
+
+    def review_current_answer(self):
+        if (self.busy or self.project.enabled.get() or self.tool_mode.get() or self.image_path or self.skill_file
+                or get_skill(self.skill.get())['kind'] == 'tool'):
+            self.status.set('请先回到文字聊天，再复盘回答。')
+            return
+        if not self.input.get('1.0', 'end-1c').strip():
+            question = next((row['content'] for row in reversed(self.history) if row['role'] == 'user'), '')
+            if not question:
+                self.status.set('请输入要复盘的问题。')
+                return
+            self.input.insert('1.0', question)
+            self.update_placeholder()
+        self.send_chat(review_requested=True)
+
+    def open_review_file(self, *, log=False):
+        from answer_review import log_path, method_path
+
+        try:
+            path = (log_path if log else method_path)(ARTIFACTS, self.ai_id)
+            os.startfile(path)
+        except (OSError, ValueError):
+            self.status.set('无法打开 Markdown 文件，请检查数据目录和默认编辑器。')
+
+    def send_chat(self, *, correction_target=None, review_requested=False):
         if self.busy:
             self.chat_hint.set(BUSY_DRAFT_HINT)
             return
@@ -1366,7 +1476,8 @@ class ClientApp(ExistingActions):
             self.chat_hint.set('已选 CSV 仍保留。请使用智能助手并开启自动工具、移除图片，'
                                '或选择“表格统计”；不需要表格时可在 + 菜单移除。')
             return
-        message = self.input.get('1.0', 'end').strip()
+        raw_message = self.input.get('1.0', 'end-1c')
+        message = raw_message.strip()
         if skill_id == 'csv_summary':
             if not skill_file:
                 self.chat_hint.set('先点击 +，选择要统计的 CSV 文件，然后发送。')
@@ -1377,13 +1488,27 @@ class ClientApp(ExistingActions):
             message = ('统计 CSV 文件：' + Path(skill_file).name + '\n' + message).strip()
         if not message:
             return
+        correction = None
+        if skill_id == 'general' and not (self.image_path or self.skill_file or self.tool_mode.get()):
+            from memory_correction import correction_candidates, parse_correction
+            try:
+                correction = parse_correction(raw_message)
+                if correction is not None and correction_target is None:
+                    candidates = correction_candidates(self.personal_memory, correction, agent_id=self.ai_id)
+                    if len(candidates) > 1:
+                        self._choose_memory_to_correct(raw_message, candidates)
+                        return
+                    correction_target = next(iter(candidates), None)
+            except (sqlite3.Error, OSError, ValueError):
+                self.status.set('无法准备记忆更正，请检查内容或数据目录。草稿仍保留。')
+                return
         from clock_context import local_clock_reply
         clock_reply = (local_clock_reply(message) if skill_id == 'general'
                        and not self.image_path and not self.skill_file and not self.tool_mode.get() else None)
-        if clock_reply is not None:
+        if correction is not None or clock_reply is not None:
             direct_tool, use_api = True, False
         elif (skill_id == 'general' and not self.image_path and not self.tool_mode.get()
-              and self.project.assistant_enabled.get()):
+              and self.project.assistant_enabled.get() and not review_requested):
             self.project.send(assistant=True)
             return
         if use_api:
@@ -1415,6 +1540,10 @@ class ClientApp(ExistingActions):
         picture, context = self.image_path, CONTEXTS[self.context.get()]
         tool_mode = self.tool_mode.get()
         personal_options = self.memories.snapshot(self.backend)
+        if review_requested:
+            personal_options['write'] = False
+        routed_writing = personal_options['write'] and routing_configured(self.manager)
+        memory_workspace = self.project.workspace.get()
         model_id = self.selected_model
         ai_id, ai_profile = self.ai_id, dict(self.ai_profile)
         knowledge = self.knowledge
@@ -1452,6 +1581,20 @@ class ClientApp(ExistingActions):
                 self.write(self.transcript, visible, True)
             self.chat_hint.set(f'正在回答 · {time.monotonic()-started:.1f} 秒')
         def work():
+            if correction is not None:
+                if correction_target is None:
+                    return {'answer': f'没找到「{correction.target}」对应的记忆。你可以在「长期记忆」里新建或查看记录。',
+                            'correction_status': '未找到要更正的记忆'}
+                from memory_correction import apply_correction
+                try:
+                    receipt = apply_correction(self.personal_memory, correction, correction_target,
+                                               agent_id=ai_id, message=raw_message)
+                except ValueError as error:
+                    return {'answer': str(error), 'correction_status': '记忆未更正'}
+                if not receipt['changed']:
+                    return {'answer': '这条记忆已经是你指定的内容。', 'correction_status': '记忆已是最新内容'}
+                return {'answer': f'已更新「{receipt["after"]["title"]}」。\n' + receipt['after']['content'],
+                        'correction_status': '记忆已更新', 'memory_correction': receipt}
             if clock_reply is not None:
                 return clock_reply
             if direct_tool:
@@ -1469,35 +1612,58 @@ class ClientApp(ExistingActions):
                     answer = json.dumps(answer, ensure_ascii=False, indent=2)
                 status = '已核验' if result.get('verified') else '工具执行完成，内容仍需检查' if result.get('tool_execution_verified') else '尚未核验'
                 return {**result, 'answer': answer + '\n\n' + status, 'tool_details': result}
-            return chat(message, history, memory_store=knowledge, return_details=True, context=context,
+            review = {}
+            if not picture and (skill_id == 'general' or review_requested):
+                from answer_review import AnswerReview
+
+                review = dict(answer_review=AnswerReview(ARTIFACTS, ai_id, identity,
+                                    force=review_requested, read_method=not use_api),
+                              on_review_stage=lambda: self.events.put(('update', lambda _: self.chat_hint.set(
+                                  '正在结合当前问题复盘…'), None)))
+            result = chat(message, history, memory_store=knowledge, return_details=True, context=context,
                         image_path=picture, model_id=model_id, skill_id=skill_id, cancel_event=self.generation_cancel,
                         api_client=api_client, api_use_memory=api_memory,
                         personal_memory=self.personal_memory, read_personal_memory=personal_options['read'],
-                        write_personal_memory=personal_options['write'], memory_evidence='对话：' + identity,
+                        write_personal_memory=personal_options['write'] and not routed_writing,
+                        memory_workspace=memory_workspace,
+                        memory_evidence='对话：' + identity,
                         memory_agent_id=ai_id, ai_identity=ai_profile,
                         on_memory_stage=lambda: self.events.put(('update', lambda _: self.chat_hint.set('回答已生成，正在整理可长期记住的信息…'), None)),
                         on_reasoning=lambda value: self.events.put(('update', self._show_plain_reasoning, value)),
-                        on_token=lambda value: self.events.put(('update', token, value)))
+                        on_token=lambda value: self.events.put(('update', token, value)), **review)
+            if routed_writing and not picture and not skill_file and result['answer'].strip():
+                result['memory_route'] = self.classify_turn_memory(raw_message, context)
+            return result
         def done(result):
             self.last_episode, self.last_answer = result.get('episode_id'), result['answer']
+            receipt = result.get('memory_correction')
+            if receipt is not None:
+                self._chat_memory_undo = (ai_id, identity, receipt)
+                self.update_chat_header()
             canonical_reasoning = result.get('reasoning')
             if isinstance(canonical_reasoning, str) and canonical_reasoning.strip():
                 if self._plain_reasoning_current is None:
                     self._plain_reasoning_current = self._mount_reasoning_view('reasoning_insert')
                 self._plain_reasoning_current.set_text(canonical_reasoning)
             self.last_tool_result = result.get('tool_details')
+            routing = result.get('memory_route')
             memory_notice = ''
             if not direct_tool and not tool_mode:
-                memory_notice = self.memories.chat_notice(result, message, backend='api' if use_api else 'local')
+                memory_notice = (self.memories.read_notice(result.get('memory_ids', [])) if routed_writing
+                                 else self.memories.chat_notice(result, message, backend='api' if use_api else 'local'))
             panel = self._plain_reasoning_current
             if panel:
                 panel.finish()
             message_id = self.sessions.append(identity, 'assistant', self.last_answer,
                                              reasoning=panel.text if panel else None, memory_notice=memory_notice)
             if not direct_tool and not tool_mode:
-                shared_notice = self.record_shared_experience(message, self.last_answer, session_id=identity,
-                    turn_key=message_id, agent_id=ai_id,
-                    allowed=personal_options['write'] and not picture and not skill_file)
+                if routed_writing:
+                    shared_notice = self.record_routed_memory(routing, raw_message, self.last_answer,
+                        session_id=identity, turn_key=message_id, agent_id=ai_id)
+                else:
+                    shared_notice = self.record_shared_experience(message, self.last_answer, session_id=identity,
+                        turn_key=message_id, agent_id=ai_id,
+                        allowed=personal_options['write'] and not picture and not skill_file)
                 if shared_notice:
                     memory_notice += shared_notice
                     try:
@@ -1512,8 +1678,18 @@ class ClientApp(ExistingActions):
             notice = (getattr(api_client, 'last_context_notice', '') if use_api else
                       getattr(getattr(qwen_chat, '_runtime', None), 'last_context_notice', '')) if not direct_tool else result.get('verification_note', '')
             self.chat_hint.set((notice + '  ·  ' if notice else '') + f'已保存 · {time.monotonic()-started:.1f} 秒')
+            if routing is not None and routing.hint:
+                self.chat_hint.set(routing.hint)
+            if result.get('answer_review'):
+                self.chat_hint.set(result['answer_review'])
+            if correction_status := result.get('correction_status'):
+                self.status.set(correction_status)
+                self.chat_hint.set(correction_status)
+            if receipt is not None:
+                self.memories.refresh()
             self.refresh_model_state()
-        self.submit('正在执行本机技能' if direct_tool else '正在准备回答', work, done, cancellable=not direct_tool)
+        title = '正在更正记忆' if correction is not None else '正在执行本机技能' if direct_tool else '正在准备回答'
+        self.submit(title, work, done, cancellable=not direct_tool)
 
     def open_project_assistant(self):
         self.project.set_mode(True)
@@ -1852,6 +2028,7 @@ class ClientApp(ExistingActions):
 
     def _sync_task_controls(self):
         self._sync_composer_activity()
+        self.update_chat_header()
         self.ai_button.configure(state='disabled' if self.busy else 'normal')
         self.project.sync_busy()
         if hasattr(self, 'settings_panel'):

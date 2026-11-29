@@ -324,6 +324,15 @@ def answer_options(app):
         ('read', '读给我听', '用系统语音朗读最近一次回答。', 'volume', app.read_aloud),
         ('correct', '纠正这次回答', '为最近一次回答提交本机反馈。', 'edit', app.open_epistemology),
     )] if app.last_answer else []
+    if not app.project.enabled.get():
+        answer.extend((
+            ActionOption('review-answer', '复盘后再答', '重新分析当前输入或上一问，重点回应这次的要求。',
+                         'sparkle', app.review_current_answer, enabled=idle),
+            ActionOption('review-method', '编辑思考.md', '设置当前 AI 的本地复盘方法。',
+                         'edit', app.open_review_file),
+            ActionOption('review-log', '查看思考过程.md', '查看当前 AI 的复盘原因和结果。',
+                         'file', lambda: app.open_review_file(log=True)),
+        ))
     if app.last_tool_result:
         answer.append(ActionOption('execution', '查看实际执行记录', '查看工具完成的操作和结果。', 'checklist',
                                    lambda: app.show_details('实际执行记录', app.last_tool_result)))

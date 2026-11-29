@@ -26,7 +26,7 @@ class MemoryRetrievalPreviewTests(unittest.TestCase):
 
     def assert_preview_matches_live(self, query, preview, **kwargs):
         actual = self.store.before_call(query, **kwargs)
-        self.assertEqual(actual, {name: preview[name] for name in ('context', 'memory_ids')})
+        self.assertEqual(actual, {name: preview[name] for name in ('context', 'memory_ids', 'has_topic_match')})
         return actual
 
     def test_scope_is_applied_before_exposing_items_even_with_an_allowlist(self):

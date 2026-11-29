@@ -14,7 +14,7 @@ REASONING_LIMIT = 24_000
 PROJECT_RESULT_FIELDS = ('status', 'answer', 'reasoning', 'memory_notice', 'run_dir', 'changes', 'episode_id', 'memory_updates', 'memory_ids', 'engine',
                          'task_state', 'continuation_available', 'permission_mode',
                          'snapshot_dir', 'snapshot', 'acceptance', 'fixed_check', 'allow_web', 'web_sources',
-                         'capability_mode', 'csv_attachment')
+                         'capability_mode', 'csv_attachment', 'answer_review')
 PROJECT_RECORD_LIMIT = 512 * 1024
 PROJECT_STATE_FIELDS = ('task', 'status', 'phase', 'parent_run', 'uncertain')
 
@@ -463,6 +463,29 @@ class Sessions:
             ).fetchall()
         return [{'assistant_index': index, 'result': json.loads(result), 'workspace': workspace,
                  'activity': activity} for index, result, workspace, activity in rows]
+
+    def project_experience_source(self, session_id, assistant_index, agent_id):
+        with self.connect() as db:
+            row = db.execute('''WITH indexed AS (
+                SELECT id, role, content, row_number() OVER (ORDER BY id) - 1 AS idx
+                FROM messages WHERE session_id=?
+            ) SELECT reply.id, run.workspace, run.result_json,
+                (SELECT content FROM indexed WHERE idx < reply.idx AND role='user' ORDER BY idx DESC LIMIT 1)
+              FROM session_project_runs run JOIN indexed reply ON reply.idx=run.assistant_index
+              JOIN session_identity owner ON owner.session_id=run.session_id
+              WHERE run.session_id=? AND run.assistant_index=? AND owner.agent_id=? AND reply.role='assistant'
+            ''', (session_id, session_id, assistant_index, agent_id)).fetchone()
+        if row is None:
+            raise ValueError('找不到当前 AI 的原任务记录。')
+        reply_id, workspace, result, request = row
+        return {'reply_id': reply_id, 'workspace': workspace, 'result': json.loads(result), 'request': request or ''}
+
+    def assistant_message_index(self, session_id, message_id):
+        with self.connect() as db:
+            row = db.execute('''SELECT (SELECT count(*) FROM messages WHERE session_id=? AND id<messages.id)
+                FROM messages WHERE id=? AND session_id=? AND role='assistant'
+            ''', (session_id, message_id, session_id)).fetchone()
+        return row[0] if row is not None else None
 
     def get(self, key, default=None):
         with self.connect() as db:

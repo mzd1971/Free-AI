@@ -13,6 +13,7 @@ from agent_memory import AgentMemoryStore
 from ai_migration import (bundle_summary, collect_bundle, existing_import, import_bundle,
                           read_bundle, write_bundle)
 from app_state import DEFAULT_AI_ID, Sessions
+from memory_correction import apply_correction, correction_candidates, parse_correction
 from project_agent import ProjectAgent
 from shared_experience import experience_session_id
 
@@ -159,6 +160,58 @@ class AIMigrationTests(unittest.TestCase):
         self.assertIn('云雀916', messages[0]['content'])
         self.assertNotIn('蓝芽731', messages[0]['content'])
         self.assertNotIn('纸鹤482', messages[0]['content'])
+
+    def test_chat_corrected_experience_keeps_its_source_and_current_version_after_transfer(self):
+        sessions, memory, agent_id = self.source_sessions, self.source_memory, self.agent_id
+        original = '我们给读书角取名为蓝芽731。'
+        answer = '好，定下来了。'
+        first = sessions.create(agent_id)
+        sessions.append(first, 'user', original)
+        reply = sessions.append(first, 'assistant', answer)
+        experience = memory.remember_shared_experience(original, answer, agent_id=agent_id,
+                                                       session_id=first, turn_key=reply)
+        # A different record may use the visible title chosen for the corrected experience.
+        memory.save_user('读书角的名字', '这里存放读书角的候选清单。', agent_id=agent_id)
+        message = '读书角现在叫云雀916，以后就这么叫。'
+        correction = parse_correction(message)
+        choices = correction_candidates(memory, correction, agent_id=agent_id)
+        self.assertEqual(len(choices), 2)
+        selected = next(row for row in choices if row['id'] == experience['id'])
+        receipt = apply_correction(memory, correction, selected, agent_id=agent_id, message=message)
+        self.assertNotIn('蓝芽731', receipt['after']['title'])
+        sessions.append(first, 'user', message)
+        sessions.append(first, 'assistant', receipt['after']['content'])
+        sessions.set('client_ai_session:' + agent_id, first)
+        existing = self.target_sessions.create()
+        self.target_sessions.append(existing, 'user', '已有对话。')
+
+        path = self.root / 'corrected.freeai.json'
+        write_bundle(path, self.collect())
+        imported = import_bundle(self.target_sessions, self.target_memory, read_bundle(path))
+        sessions, memory, agent_id = self.target_sessions, self.target_memory, imported['ai_id']
+        imported_chat = imported['session_id']
+        self.assertNotEqual(imported_chat, first)
+        migrated_source = next(row for row in memory.list(agent_id=agent_id) if '云雀916' in row['content'])
+        history, = memory.revisions(migrated_source['id'], agent_id=agent_id)
+        self.assertIn('蓝芽731', history['content'])
+        # Replaying the source turn must not resurrect its outdated current content.
+        source_reply = history['evidence'].split(' · 回复 ', 1)[1].split('\n', 1)[0]
+        self.assertIn(imported_chat, history['evidence'])
+        self.assertNotEqual(int(source_reply), reply)
+        self.assertIsNone(memory.remember_shared_experience(original, answer, agent_id=agent_id,
+                                                           session_id=imported_chat, turn_key=source_reply))
+        new_chat = sessions.create(agent_id)
+        question = '我们现在怎么称呼读书角？'
+        model = Mock(supports_reasoning_callback=False, max_output_tokens=512)
+        model.complete_tools.return_value = {'role': 'assistant', 'content': '云雀916。', 'tool_calls': []}
+        runner = ProjectAgent(self.root, model, runs_root=self.root / 'runs', capability_mode='assistant',
+                              personal_memory=memory, agent_id=agent_id, ai_identity=sessions.ai_profile(agent_id),
+                              write_memory=False, approve_command=lambda _: False)
+        self.assertEqual(runner.run(question, history=sessions.messages(new_chat))['status'], 'completed')
+        messages = model.complete_tools.call_args.args[0]
+        self.assertEqual(messages[1:], [{'role': 'user', 'content': question}])
+        self.assertIn('云雀916', messages[0]['content'])
+        self.assertNotIn('蓝芽731', messages[0]['content'])
 
     def test_unrelated_data_and_local_files_are_excluded(self):
         selected = self.source_sessions.create(self.agent_id)

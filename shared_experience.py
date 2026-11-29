@@ -117,15 +117,26 @@ _SOURCE = re.compile(
 
 def experience_session_id(row):
     """Identify the original session for a stored shared-experience record."""
-    if (not isinstance(row, Mapping) or row.get('origin') != SHARED_EXPERIENCE_ORIGIN
-            or row.get('kind') != EXPERIENCE_KIND or row.get('source') != 'agent'):
+    source = experience_source(row)
+    return source['session'] if source else None
+
+
+def experience_source(row):
+    from agent_memory import PROJECT_EXPERIENCE_MODE
+
+    if not isinstance(row, Mapping) or row.get('kind') != EXPERIENCE_KIND:
         return None
     evidence = row.get('evidence')
     match = _SOURCE.fullmatch(evidence) if isinstance(evidence, str) else None
     if (match is None or match['created'] != row.get('created')
             or not all(value.strip() == value and value.isprintable() for value in match.groups())):
         return None
-    return match['session']
+    if row.get('source') == 'agent' and row.get('origin') == SHARED_EXPERIENCE_ORIGIN:
+        return match
+    if (row.get('source') == 'user' and row.get('origin') == '' and row.get('scope') == 'project'
+            and match['mode'] == PROJECT_EXPERIENCE_MODE and re.fullmatch('[1-9][0-9]{0,18}', match['reply'])):
+        return match
+    return None
 
 
 def _has_credentials(value):

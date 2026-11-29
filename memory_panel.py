@@ -22,6 +22,7 @@ class MemoryPanel:
         self._source_evidence = ''
         self._source_session = None
         self._source_mode = None
+        self._source_task_reply = None
         self._history_text = ''
         self.read_enabled = tk.BooleanVar(value=app.sessions.get('personal_memory_read', True))
         self.auto_enabled = tk.BooleanVar(value=app.sessions.get('personal_memory_auto', True))
@@ -187,7 +188,7 @@ class MemoryPanel:
         return options
 
     def workspace(self):
-        return self.app.project.workspace.get() if self.app.project.enabled.get() else ''
+        return self.app.project.workspace.get()
 
     def snapshot(self, backend):
         allowed = backend != 'api' or self.remote_enabled.get()
@@ -214,6 +215,8 @@ class MemoryPanel:
         return {'budget': budget, 'read_enabled': can_read, 'message': message}
 
     def refresh_mode(self):
+        from memory_route_runtime import routing_configured
+
         app = self.app
         if self._view == 'retrieval':
             self.retrieval.sync_route()
@@ -222,11 +225,13 @@ class MemoryPanel:
             return
         mode = '联网模式' if app.backend == 'api' else '本地模式'
         options = self.snapshot(app.backend)
+        classified = options['write'] and routing_configured(getattr(app, 'manager', None))
         reading = '开启' if options['read'] else '关闭'
         if app.project.enabled.get():
             from harness_settings import load_preferences
             if load_preferences(app.sessions)['engine'] == 'harness':
-                writing = '自动记录共同经历' if options['write'] else '自动保存关闭'
+                writing = ('本地记忆分类已启用' if classified else
+                           '自动记录共同经历' if options['write'] else '自动保存关闭')
                 self.mode_state.set(f'Harness（{mode}）· 读取{reading} · {writing}')
                 return
         else:
@@ -234,8 +239,8 @@ class MemoryPanel:
             if app.tool_mode.get() or get_skill(app.skill.get())['kind'] == 'tool':
                 self.mode_state.set('当前工具任务不使用长期记忆。')
                 return
-        writing = '开启' if options['write'] else '关闭'
-        self.mode_state.set(f'{mode} · 读取{reading} · 自动保存{writing}')
+        writing = '本地记忆分类已启用' if classified else '自动保存开启' if options['write'] else '自动保存关闭'
+        self.mode_state.set(f'{mode} · 读取{reading} · {writing}')
 
     def save_options(self):
         for name, variable in [('read', self.read_enabled), ('auto', self.auto_enabled), ('remote', self.remote_enabled)]:
@@ -374,6 +379,7 @@ class MemoryPanel:
         self._source_evidence = ''
         self._source_session = None
         self._history_text = ''
+        self._source_task_reply = None
         self.conversation_button.pack_forget()
         self.close_source()
         self.source_button.configure(state='disabled')
@@ -415,18 +421,25 @@ class MemoryPanel:
         self.sync_busy()
 
     def _show_provenance(self, row):
-        from shared_experience import experience_session_id
+        from agent_memory import PROJECT_EXPERIENCE_MODE
+        from shared_experience import experience_source
 
         self.record_details.pack(fill='x', before=self.title_label)
         self._source_session = None
-        session = experience_session_id(row)
+        self._source_task_reply = None
+        citation = experience_source(row)
+        session = citation['session'] if citation else None
+        task_source = citation and citation['mode'] == PROJECT_EXPERIENCE_MODE and row['source'] == 'user'
         if session and row['agent_id'] == self.app.ai_id:
             try:
                 if self.app.sessions.session_agent(session) == self.app.ai_id:
                     self._source_session = session
+                    if task_source:
+                        self._source_task_reply = int(citation['reply'])
             except ValueError:
                 pass
         if self._source_session:
+            self.conversation_button.configure(text='回到原任务' if task_source else '回到原对话')
             self.conversation_button.pack(anchor='w', pady=(0, 5))
         else:
             self.conversation_button.pack_forget()
@@ -445,7 +458,7 @@ class MemoryPanel:
                 self._write_source()
             else:
                 self.close_source()
-        origin = ('聊天对话' if evidence.startswith(('对话', '用户原话')) else
+        origin = ('原项目任务的验收记录' if task_source else '聊天对话' if evidence.startswith(('对话', '用户原话')) else
                   '项目任务' if evidence.startswith('项目运行') else evidence[:60])
         state = '\n已归档，暂不参与自动检索。' if row['archived'] else ''
         self.provenance.configure(text=source + ('\n来源：' + origin if origin else '') + state)
@@ -474,10 +487,19 @@ class MemoryPanel:
         if self.app.busy or not self._source_session:
             return
         try:
-            if self.app.sessions.session_agent(self._source_session) != self.app.ai_id:
+            source = self._source_session
+            if self.app.sessions.session_agent(source) != self.app.ai_id:
                 return
-            self.app.choose_session(self._source_session)
-        except ValueError:
+            index = (self.app.sessions.assistant_message_index(source, self._source_task_reply)
+                     if self._source_task_reply is not None else None)
+            self.app.choose_session(source)
+            if self.app.session_id == source and index is not None:
+                card = next((card for card in self.app.project.cards if card.assistant_index == index), None)
+                if card is not None:
+                    if not card.expanded:
+                        card.toggle()
+                    self.app.transcript.see(card.answer_mark)
+        except (ValueError, sqlite3.Error, OSError):
             self.notice.set('原对话已不在本机，记忆摘录仍然保留。')
 
     def close_source(self):

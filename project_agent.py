@@ -698,7 +698,7 @@ class ProjectAgent:
                  knowledge=None, use_memory=False, personal_memory=None, agent_id='freeai',
                  read_memory=True, write_memory=True, memory_pending=False, permission_mode='standard',
                  allow_web=False, capability_mode='project', integrated_tools=False, csv_path=None,
-                 ai_identity=None):
+                 ai_identity=None, read_memory_workspace=None, answer_review=None):
         if permission_mode not in ('standard', 'readonly', 'automatic') or type(allow_write) is not bool:
             raise ValueError('项目权限设置无效。')
         if type(allow_web) is not bool:
@@ -707,9 +707,11 @@ class ProjectAgent:
             raise ValueError('工具模式设置无效。')
         self.capability_mode = capability_mode
         self._assistant = capability_mode == 'assistant'
+        self.answer_review = answer_review if self._assistant else None
         self._task_label = '助手任务' if self._assistant else '项目任务'
         self.workspace = _workspace(workspace)
         self._memory_workspace = '' if self._assistant else str(self.workspace)
+        self._read_memory_workspace = self._memory_workspace if read_memory_workspace is None else read_memory_workspace
         self.model = model
         self.runs_root = Path(runs_root).absolute()
         self.approve_command = approve_command
@@ -1451,7 +1453,7 @@ class ProjectAgent:
             signature.append((name, normalized))
         return signature
 
-    def _conversation(self, included_ids):
+    def _conversation(self, included_ids, *, history=None, system='', personal_context=''):
         previous_batch = None
         last_change_count = 0
         repeats = 0
@@ -1518,6 +1520,20 @@ class ProjectAgent:
                 raise APIError('模型返回的项目工具调用数量无效。')
             if not calls and (not isinstance(message.get('content'), str) or not message['content'].strip()):
                 raise APIError('模型未返回有效的项目总结。')
+            if self.answer_review is not None and round_index == 0 and not calls:
+                question = self._current_user_task
+
+                def regenerate(guidance, memory):
+                    review_messages, _ = self._starting_messages(system, question, [], '', memory, [],
+                                                                    task_context=(guidance,))
+                    reply = self.model.complete_tools(review_messages, [], cancel_event=self.cancel, context=self.context)
+                    return reply.get('content', '') if reply.get('role') == 'assistant' and not reply.get('tool_calls') else ''
+
+                answer = self.answer_review.revise(question, history, message['content'],
+                    personal_context if included_ids else '', regenerate, cancel_event=self.cancel,
+                    on_stage=lambda: self._event('instructions', '正在结合当前问题复盘…'))
+                if answer != message['content']:
+                    message = {'role': 'assistant', 'content': answer}
             batch = []
             for call in calls:
                 try:
@@ -1679,6 +1695,8 @@ class ProjectAgent:
         memory_context = ''
         personal_context = ''
         personal_ids = []
+        personal_match = None
+        no_recall_record = False
         try:
             self._save_changes([])
             self.journal.save()
@@ -1702,15 +1720,16 @@ class ProjectAgent:
             if self.read_memory and not self.cancel.is_set():
                 try:
                     personal = self.personal_memory.before_call(
-                        self._redact(task), agent_id=self.agent_id, workspace=self._memory_workspace, budget=1800)
+                        self._redact(task), agent_id=self.agent_id, workspace=self._read_memory_workspace, budget=1800)
                     ids = personal.get('memory_ids')
                     context = personal.get('context')
                     if isinstance(ids, list) and ids and isinstance(context, str) and context:
                         personal_context = self._redact(context)
                         personal_ids = ids
+                    personal_match = personal.get('has_topic_match', bool(ids))
                 except Exception:
                     self._event('memory', '未能读取长期记忆。')
-            from memory_policy import is_memory_capability_query
+            from memory_policy import NO_RECALL_RECORD, is_memory_capability_query, is_standalone_recall_question
             if (self.knowledge is not None and self.use_memory and not self.cancel.is_set()
                     and not (self._assistant and is_memory_capability_query(task))):
                 try:
@@ -1727,10 +1746,16 @@ class ProjectAgent:
                 system, task, history, memory_context, personal_context, personal_ids, task_context=context_parts)
             self._history_base = len(self.messages)
             self._checkpoint()
-            if len(_json(self.messages).encode('utf-8')) > self._history_budget():
+            if (self._assistant and personal_match is False and not (history or previous or memory_context)
+                    and self._utilities._csv_path is None and not self.cancel.is_set()
+                    and is_standalone_recall_question(task)):
+                no_recall_record = True
+                status, answer = 'completed', NO_RECALL_RECORD
+            elif len(_json(self.messages).encode('utf-8')) > self._history_budget():
                 status, answer = 'limit', '任务描述超出项目对话容量。'
             else:
-                status, answer = self._conversation(included_ids)
+                status, answer = self._conversation(included_ids, history=history, system=system,
+                    personal_context=personal_context if personal_match else '')
         except APICancelled:
             status, answer = 'stopped', self._task_label + '已停止。'
         except APIError as exc:
@@ -1744,6 +1769,10 @@ class ProjectAgent:
                   'continuation_available': status in ('stopped', 'limit', 'failed', 'unfinished')}
         if self._assistant:
             result['capability_mode'] = self.capability_mode
+        if self.answer_review is not None and self.answer_review.notice:
+            result['answer_review'] = self.answer_review.notice
+        if no_recall_record:
+            result.update(source='personal_memory_lookup', memory_lookup_status='no_match')
         if self.reasoning:
             result['reasoning'] = self._redact(self.reasoning)
         if self.allow_web:
@@ -1759,7 +1788,7 @@ class ProjectAgent:
             result['memory_updates'] = self.memory_updates
         if self.memory_ids:
             result['memory_ids'] = self.memory_ids
-        if self.knowledge is not None and not (self._assistant and self._transient_task):
+        if self.knowledge is not None and not no_recall_record and not (self._assistant and self._transient_task):
             try:
                 result['episode_id'] = self.knowledge.record(
                     self._redact(task), answer, outcome='pending', verification='unverified',

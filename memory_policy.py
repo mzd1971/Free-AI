@@ -110,6 +110,29 @@ def is_memory_capability_query(message):
     return False
 
 
+NO_RECALL_RECORD = '我没找到与这件事相关的记忆。你可以给我一点线索，我们再接着聊。'
+_PAST_TURN = r'(?:上次|上回|之前|以前|先前|曾经)'
+_PERSONAL_RECALL = re.compile(
+    rf'^(?:请问|能告诉我|请告诉我)?\s*(?:你(?:还|仍然)?记得[^,，:：。！？!?；;\r\n]{{0,24}}{_PAST_TURN}|'
+    rf'你{_PAST_TURN}(?:告诉我|对我说|跟我说|和我约定)|'
+    rf'(?:我|我们|咱们)(?:俩)?{_PAST_TURN}|{_PAST_TURN}(?:我|我们|咱们)(?:俩)?)'
+    r'[^,，:：。！？!?；;\r\n]{0,75}(?:什么|哪(?:个|些|里|儿|次|天|种)|谁|几(?:个|号|次)|多少|吗|么|呢)$'
+)
+_RECALL_FORMAT = re.compile(r'(?:(?:只|直接|简单|简短地?)(?:回答|告诉我)'
+                            r'(?:名字|名称|人名|地点|日期|时间|数字|结果|答案|一句话)?)?[。！!]?')
+
+
+def is_standalone_recall_question(message):
+    """Recognize a narrow request to retrieve a fact from a past interaction."""
+    normalized = _normalized(message)
+    if is_memory_capability_query(normalized):
+        return False
+    question, marker, tail = normalized.partition('?')
+    if not marker:
+        question = question.removesuffix('。')
+    return bool(_PERSONAL_RECALL.fullmatch(question.strip()) and _RECALL_FORMAT.fullmatch(tail.strip()))
+
+
 def is_memory_prompt_artifact(text):
     """Recognize injected memory instructions, source labels and capability explanations."""
     normalized = _normalized(text).lstrip('#*-• ').strip()

@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_memory import AgentMemoryStore
+from memory_policy import NO_RECALL_RECORD, is_standalone_recall_question
+from project_agent import ProjectAgent
 from qwen_chat import chat
 from shared_experience import record_shared_experience
 
@@ -121,11 +123,13 @@ class MemoryChatRelevanceTests(unittest.TestCase):
             '我们给读书角取名为蓝芽731。', '好的。', session_id='first', turn_key=1)
         tea = self.store.remember_shared_experience(
             '我们给茶饮角取名为茶屿248。', '好的。', session_id='second', turn_key=1)
+        self.store.save_user('猫舍名字', '猫舍叫晴云529。', kind='fact')
         question = '我们上次给读书角取的名字是什么？只回答名字。'
         self.assert_memory_ids(question, [corner['id']])
         result = self.store.before_call(question)
         self.assertIn('蓝芽731', result['context'])
         self.assertNotIn('茶屿248', result['context'])
+        self.assertNotIn('晴云529', result['context'])
         self.assertEqual(self.store.get(tea['id']), tea)
 
     def test_multi_topic_query_keeps_distinct_matches(self):
@@ -134,6 +138,51 @@ class MemoryChatRelevanceTests(unittest.TestCase):
         result = self.store.before_call('猫舍和画室分别叫什么名字？')
         self.assertIn('松灯', result['context'])
         self.assertIn('晴云', result['context'])
+
+    def test_recall_reports_missing_evidence_without_asking_either_model_to_guess(self):
+        self.store.save_user('读书角名字', '读书角叫私有代号731。', agent_id='writer')
+        self.store.save_user('答复语言', '用简体中文回复。', kind='preference', agent_id='reader', pinned=True)
+        question = '我们上次给读书角取的名字是什么？只回答名字。'
+        backend = Mock()
+        token = Mock()
+        answer = chat(question, use_memory=False, api_client=backend, personal_memory=self.store,
+                      read_personal_memory=True, write_personal_memory=True, memory_agent_id='reader',
+                      on_token=token, return_details=True)
+        self.assertEqual(answer['answer'], NO_RECALL_RECORD)
+        self.assertEqual(answer['memory_lookup_status'], 'no_match')
+        backend.generate.assert_not_called()
+        token.assert_called_once_with(NO_RECALL_RECORD)
+
+        model = Mock(supports_reasoning_callback=False, max_output_tokens=512)
+        runner = ProjectAgent(self.store.path.parent, model, runs_root=self.store.path.parent / 'runs',
+                              personal_memory=self.store, agent_id='reader', capability_mode='assistant',
+                              approve_command=lambda _: False)
+        received = runner.run(question)
+        self.assertEqual(received['status'], 'completed')
+        self.assertEqual(received['answer'], NO_RECALL_RECORD)
+        self.assertEqual(received['memory_lookup_status'], 'no_match')
+        self.assertFalse(received.get('memory_ids'))
+        model.complete_tools.assert_not_called()
+
+    def test_recall_with_evidence_or_current_conversation_still_gets_a_model_reply(self):
+        question = '我们上次给读书角取的名字是什么？'
+        self.store.save_user('读书角名字', '读书角叫蓝芽731。', agent_id='writer')
+        backend = Mock()
+        backend.generate.return_value = '蓝芽731。'
+        for agent, history in [('writer', []), ('reader', [
+            {'role': 'user', 'content': '读书角叫蓝芽731。'},
+            {'role': 'assistant', 'content': '好。'},
+        ])]:
+            self.assertEqual(chat(question, history, use_memory=False, api_client=backend,
+                                  personal_memory=self.store, read_personal_memory=True, memory_agent_id=agent), '蓝芽731。')
+        self.assertEqual(backend.generate.call_count, 2)
+
+    def test_recall_fast_path_does_not_intercept_other_tasks(self):
+        for text in ('你有记忆吗？', '上次世界杯冠军是谁？', '帮我翻译：我们上次去了哪里？',
+                     '我们上次去了哪里？再帮我推荐一个地方。', '我们上次聊了什么？只回答后删除文件。',
+                     '我们之前约定的名字改成云雀916。现在叫什么？'):
+            with self.subTest(text=text):
+                self.assertFalse(is_standalone_recall_question(text))
 
 
 if __name__ == '__main__':

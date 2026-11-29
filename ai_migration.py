@@ -12,9 +12,11 @@ import tempfile
 import unicodedata
 from uuid import uuid4
 
-from agent_memory import AgentMemoryStore, KINDS, SHARED_EXPERIENCE_ORIGIN, STATUSES, _text, _workspace
+from agent_memory import (AgentMemoryStore, EXPERIENCE_KIND, KINDS, SHARED_EXPERIENCE_ORIGIN,
+                          STATUSES, _text, _workspace)
 from app_state import _profile_details
-from shared_experience import _SOURCE, experience_session_id
+from memory_correction import CORRECTION_EVIDENCE_PREFIX
+from shared_experience import _SOURCE, experience_session_id, experience_source
 
 
 FORMAT = 'free-ai-identity'
@@ -78,6 +80,20 @@ def _title_key(title):
     return ' '.join(unicodedata.normalize('NFKC', title).casefold().split())
 
 
+def _memory_experience_source(row):
+    if source := experience_source(row):
+        return source
+    if row['source'] != 'user' or not row['evidence'].startswith(CORRECTION_EVIDENCE_PREFIX):
+        return None
+    # Chat corrections retain the original reply's identity in the previous version.
+    for revision in row['revisions']:
+        if revision['kind'] == EXPERIENCE_KIND and revision['source'] == 'agent':
+            source = _SOURCE.fullmatch(revision['evidence'])
+            if source:
+                return source
+    return None
+
+
 def _validate(bundle):
     _object(bundle, _ROOT)
     if bundle['format'] != FORMAT or type(bundle['version']) is not int or bundle['version'] != VERSION:
@@ -130,22 +146,21 @@ def _validate(bundle):
         for field in ('created', 'updated', 'last_access'):
             if field != 'last_access' or row[field] != '':
                 _stamp(row[field])
-        if row['origin'] == SHARED_EXPERIENCE_ORIGIN:
-            if not experience_session_id(row):
-                raise _invalid()
-            source = _SOURCE.fullmatch(row['evidence'])
-            key = ('experience', source['session'], source['reply'])
-        elif row['origin'] == '' and not _title_key(row['title']).startswith('@experience:'):
-            key = (row['scope'], workspace, _title_key(row['title']))
-        else:
-            raise _invalid()
-        if key in keys:
-            raise _invalid()
-        keys.add(key)
         for revision in _array(row['revisions']):
             _object(revision, _REVISION)
             _memory_text(revision)
             _stamp(revision['replaced_at'])
+        if row['origin'] == SHARED_EXPERIENCE_ORIGIN:
+            if not experience_session_id(row):
+                raise _invalid()
+        elif row['origin'] != '' or _title_key(row['title']).startswith('@experience:'):
+            raise _invalid()
+        source = _memory_experience_source(row)
+        key = (('experience', source['session'], source['reply']) if source
+               else (row['scope'], workspace, _title_key(row['title'])))
+        if key in keys:
+            raise _invalid()
+        keys.add(key)
     return bundle
 
 
@@ -289,11 +304,13 @@ def _remap_evidence(evidence, chat_ids, reply_ids):
 
 
 def _insert_memory(db, row, agent_id, chat_ids, reply_ids, folders):
+    source = _memory_experience_source(row)
     row = dict(row, evidence=_remap_evidence(row['evidence'], chat_ids, reply_ids),
                workspace=folders.get(row['workspace'], ''))
-    if row['origin'] == SHARED_EXPERIENCE_ORIGIN:
-        source = _SOURCE.fullmatch(row['evidence'])
-        key = json.dumps([agent_id, source['session'], source['reply']], ensure_ascii=False)
+    if source:
+        session, reply = source['session'], source['reply']
+        key = json.dumps([agent_id, chat_ids.get(session, session), reply_ids.get((session, reply), reply)],
+                         ensure_ascii=False)
         memory_id = hashlib.sha256(key.encode('utf-8')).hexdigest()
         title_key = '@experience:' + memory_id
     else:

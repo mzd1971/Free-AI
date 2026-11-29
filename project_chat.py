@@ -14,6 +14,7 @@ from keyboard_shortcuts import shortcut_hint
 from paths import ARTIFACTS
 from project_checks import MAX_REPAIR_ATTEMPTS, load_project_check, save_project_check
 from project_controls import ProjectControls
+from project_experience import ExperienceReview, passed_check, review_draft, reviewed_text
 from ui_kit import COLORS as C, FlatButton, label, ui_font
 
 TITLES = {'remember_memory': '保存长期记忆', 'list_files': '查看项目', 'search_text': '搜索项目',
@@ -166,6 +167,8 @@ class ActivityCard:
         self.check_button = FlatButton(self.check_tools, '检查项目结果', self.toggle_check,
                                       variant='ghost', height=30, font_size=10)
         self.check_button.pack(side='left')
+        self.experience_button = FlatButton(self.check_tools, '记为经验', lambda: self.controller.save_experience(self),
+                                            icon='memory', variant='ghost', height=30, font_size=10)
         self.check_box = tk.Frame(self.inner, bg=C['surface'], padx=9, pady=8)
         self.check_hint = label(self.check_box, '填写项目的测试命令，点击后在本机运行。通过只代表这条检查，不代表所有需求已完成。',
                                 size=10, anchor='w', justify='left')
@@ -583,6 +586,8 @@ class ActivityCard:
             lines.append('上次操作结果仍需核实')
         if result.get('engine') == 'harness':
             lines.append('DeepSeek Harness · 执行结果需验收')
+        if result.get('answer_review'):
+            lines.append(result['answer_review'])
         if result.get('web_sources'):
             counts = []
             for kind, source_label in WEB_SOURCE_LABELS.items():
@@ -642,6 +647,11 @@ class ActivityCard:
             self.recovery_button.pack_forget()
         self.run_check_button.configure(state='disabled' if self.assistant or self.app.busy
             or self.controller.permission_mode.get() == 'readonly' else 'normal')
+        if not self.assistant and self.assistant_index is not None and passed_check(self.result):
+            self.experience_button.pack(side='left', padx=(6, 0))
+            self.experience_button.configure(state='disabled' if self.app.busy else 'normal')
+        else:
+            self.experience_button.pack_forget()
 
     def confirm_recovery(self):
         state = (self.result or {}).get('task_state') or {}
@@ -1120,6 +1130,43 @@ class ProjectConversation:
         app.submit('正在检查项目', work, done, cancellable=True)
         self.sync_busy()
 
+    def save_experience(self, card):
+        app = self.app
+        if (app.busy or card.assistant or card not in self.cards or card.identity != app.session_id
+                or card.assistant_index is None):
+            return
+        try:
+            check = passed_check(card.result)
+            source = app.sessions.project_experience_source(card.identity, card.assistant_index, app.ai_id)
+            if (not check or source['workspace'] != card.workspace or passed_check(source['result']) != check):
+                raise ValueError('请先运行并保存一条通过的项目检查。')
+            draft = review_draft(source, check)
+            reviewed = ExperienceReview(app.root, *draft).result
+            if reviewed is None:
+                return
+            title, summary = reviewed_text(*reviewed)
+            latest = app.sessions.project_experience_source(card.identity, card.assistant_index, app.ai_id)
+            if latest != source or app.busy or app.session_id != card.identity:
+                raise ValueError('原任务的验收记录已变化，请重新检查后保存。')
+            row, changed = app.personal_memory.save_project_experience(
+                title, draft[2] + '\n做法：' + summary, agent_id=app.ai_id, workspace=card.workspace,
+                session_id=card.identity, reply_id=source['reply_id'])
+        except ValueError as error:
+            app.status.set(str(error))
+            return
+        except (OSError, sqlite3.Error):
+            logging.exception('Unable to save project experience')
+            app.status.set('未能保存经验，请检查记录文件夹。')
+            return
+        if not row:
+            app.status.set('这张任务卡的经验来源已被其他记录使用。')
+            return
+        notice = '已保存项目经验，可在「长期记忆 → 共同经历」查看来源。' if changed else '这张任务卡已保存过经验。'
+        app.status.set(notice)
+        if changed:
+            app.record_memory_activity('[长期记忆] ' + notice)
+            app.memories.refresh()
+
     def resume(self, card, *, recovery_confirmed=False):
         if self.app.busy or card not in self.cards or not card.can_resume():
             return
@@ -1278,6 +1325,8 @@ class ProjectConversation:
         from harness_connectors import active_connectors
         mcp_servers = active_connectors(app.sessions) if engine == 'harness' else []
         personal_options = app.memories.snapshot(app.backend)
+        from memory_route_runtime import routing_configured
+        routed_writing = personal_options['write'] and routing_configured(getattr(app, 'manager', None))
         ai_id, ai_profile, knowledge = app.ai_id, dict(app.ai_profile), app.knowledge
         try:
             if identity is None:
@@ -1388,12 +1437,19 @@ class ProjectConversation:
                 else:
                     capabilities = ({'capability_mode': 'assistant', 'csv_path': csv_path} if assistant
                                     else {'integrated_tools': True})
+                    if assistant and folder:
+                        capabilities['read_memory_workspace'] = folder
+                    if assistant and not (csv_path or resume_from):
+                        from answer_review import AnswerReview
+
+                        capabilities['answer_review'] = AnswerReview(ARTIFACTS, ai_id, identity, read_method=local)
                     runner = ProjectAgent(workspace, model, runs_root=ARTIFACTS / 'project_runs',
                         approve_command=approve, on_event=on_event,
                         cancel_event=app.generation_cancel, allow_write=allow_write, max_steps=16,
                         context=context, knowledge=knowledge, use_memory=use_memory,
                         personal_memory=app.personal_memory, read_memory=personal_options['read'],
-                        write_memory=personal_options['write'], permission_mode=permission_mode, allow_web=allow_web,
+                        write_memory=personal_options['write'] and not routed_writing,
+                        permission_mode=permission_mode, allow_web=allow_web,
                         agent_id=ai_id, ai_identity=ai_profile,
                         **capabilities)
                 if resume_from:
@@ -1440,10 +1496,15 @@ class ProjectConversation:
                     result['snapshot'] = {'status': 'unavailable', 'count': 0, 'files': [],
                                           'notice': '未能保存执行后的快照，不能自动撤回这轮项目。'}
                     result['answer'] += '\n\n' + result['snapshot']['notice']
+            if (routed_writing and not csv_path and not resume_from and not repair_attempt
+                    and result.get('status') in ('completed', 'review')
+                    and not app.generation_cancel.is_set()):
+                result['_memory_route'] = app.classify_turn_memory(task, context)
             return result
 
         def done(result):
             self.active = None
+            routing = result.pop('_memory_route', None)
             result = {**card.result, **result}
             if result.get('acceptance', {}).get('stale') and result.get('status') == 'completed':
                 result.update(status='review', continuation_available=bool(result.get('run_dir')))
@@ -1475,11 +1536,16 @@ class ProjectConversation:
                 notice = '未能保存本轮对话和任务卡片，请保留运行记录文件夹。'
                 card.append(notice)
             elif not repair_attempt:
-                shared_notice = app.record_shared_experience(task, app.last_answer, session_id=identity,
-                    turn_key='project:' + str(card.assistant_index), agent_id=ai_id,
-                    workspace='' if assistant else workspace, mode='assistant' if assistant else 'project',
-                    allowed=personal_options['write'] and not (assistant and csv_path),
-                    status=result.get('status', 'failed'))
+                record_options = dict(session_id=identity, turn_key='project:' + str(card.assistant_index),
+                    agent_id=ai_id, workspace='' if assistant else workspace,
+                    mode='assistant' if assistant else 'project', status=result.get('status', 'failed'))
+                if routed_writing:
+                    shared_notice = app.record_routed_memory(routing, task, app.last_answer, **record_options)
+                    if routing is not None and routing.hint:
+                        notice = routing.hint
+                else:
+                    shared_notice = app.record_shared_experience(task, app.last_answer,
+                        allowed=personal_options['write'] and not (assistant and csv_path), **record_options)
                 if shared_notice:
                     memory_notice += shared_notice
                     result['memory_notice'] = memory_notice

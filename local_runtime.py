@@ -25,6 +25,7 @@ import zlib
 
 from compute_guard import ComputeLease, WindowsJob
 from ai_identity import IDENTITY_GUIDANCE
+import memory_route_runtime as memory_routing
 from remote_api import APIError, _CompletionText, _background_reference, _stream_events
 
 
@@ -75,6 +76,8 @@ class LocalRuntime:
         self._image_process = None
         self._log_stream = None
         self._signature = None
+        self._memory_router = None
+        self._verified_routing_base = None
         self._base_url = None
         self._token = secrets.token_urlsafe(32)
         self._in_use = set()
@@ -191,13 +194,15 @@ class LocalRuntime:
             return ''
 
     def _start(self, engine, model, context, image_mode, cancel_event,
-               model_id=DEFAULT_MODEL_ID):
+               model_id=DEFAULT_MODEL_ID, *, memory_router=None):
         executable = self._require(engine, '本地运行组件')
         port = self._available_port()
         log_dir = Path(self.manager.root) / 'runtime-logs'
         log_dir.mkdir(parents=True, exist_ok=True)
         command = self._command(executable, model, context, image_mode, port,
                                 gpu=engine == 'engine-cuda', model_id=model_id)
+        if memory_router is not None:
+            command += ['--lora', str(memory_router), '--lora-init-without-apply']
         spec = self._model_spec(model_id)
         dependencies = [spec['base_model_id']] if spec.get('local_training') is True else []
         self._mark_packages([engine, model_id, *dependencies] + (['vision'] if image_mode else []), True)
@@ -235,8 +240,13 @@ class LocalRuntime:
                 if health.get('status') == 'ok':
                     # Health is public; the authenticated probe ensures this is our server.
                     self._json('/v1/models', timeout=3)
+                    if memory_router is not None:
+                        self._initialize_memory_adapter(memory_router)
                     self._signature = (context, image_mode, engine, str(model), model_id)
+                    self._memory_router = memory_router
                     return self._base_url
+            except memory_routing.MemoryRoutingUnavailable:
+                raise
             except (OSError, ValueError, RuntimeError):
                 pass
             if cancel_event is not None:
@@ -246,7 +256,7 @@ class LocalRuntime:
         raise RuntimeError('加载模型超时。请关闭占用显存的应用，或选择“日常聊天”后重试。\n' + self._log_tail())
 
     def ensure_server(self, context=4096, image_mode=False, cancel_event=None,
-                      model_id=DEFAULT_MODEL_ID):
+                      model_id=DEFAULT_MODEL_ID, *, memory_router=None):
         if isinstance(model_id, str) and model_id.startswith('trained-'):
             self.manager.refresh_trained_models()
         spec = self._selection(model_id, context, image_mode)
@@ -261,13 +271,15 @@ class LocalRuntime:
         signature = (context, bool(image_mode), engine, str(model), model_id)
         with self._state_lock:
             if (self._process is not None and self._process.poll() is None
-                    and self._signature == signature):
+                    and self._signature == signature
+                    and (memory_router is None or self._memory_router == memory_router)):
                 return self._base_url
         self.shutdown()
         self._acquire_compute()
         self.last_engine_notice = '使用显卡加速' if engine == 'engine-cuda' else '使用 CPU 运行'
         try:
-            return self._start(engine, model, context, bool(image_mode), cancel_event, model_id=model_id)
+            return self._start(engine, model, context, bool(image_mode), cancel_event,
+                               model_id=model_id, memory_router=memory_router)
         except RuntimeCancelled:
             self.shutdown()
             raise
@@ -278,7 +290,8 @@ class LocalRuntime:
                 self.last_engine_notice = '显卡组件启动失败，已改用 CPU；可在能力中心检查加速包。'
                 try:
                     self._acquire_compute()
-                    return self._start('engine-cpu', model, context, bool(image_mode), cancel_event, model_id=model_id)
+                    return self._start('engine-cpu', model, context, bool(image_mode), cancel_event,
+                                       model_id=model_id, memory_router=memory_router)
                 except Exception:
                     self.shutdown()
                     raise
@@ -310,6 +323,111 @@ class LocalRuntime:
                 return json.load(response)
         except (OSError, urllib.error.URLError) as exc:
             raise RuntimeError(self._error(exc)) from exc
+
+    def _verify_memory_routing_base(self, model, cancel_event):
+        from capability_manager import _hash
+
+        meta = model.stat()
+        signature = (model, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+        if self._verified_routing_base == signature:
+            return
+        if meta.st_size != memory_routing.BASE_SIZE or _hash(model, cancel_event) != memory_routing.BASE_SHA256:
+            raise memory_routing.MemoryRoutingUnavailable('本地记忆分类的基础模型校验失败。')
+        self._verified_routing_base = signature
+
+    def _memory_adapter(self, router):
+        installed = self._json('/lora-adapters', timeout=5)
+        if isinstance(installed, list) and len(installed) == 1 and isinstance(installed[0], dict):
+            adapter = installed[0]
+            if (type(adapter.get('id')) is int and adapter['id'] == 0
+                    and isinstance(adapter.get('path'), str) and Path(adapter['path']) == router
+                    and type(adapter.get('scale')) in (int, float)):
+                return adapter
+        raise memory_routing.MemoryRoutingUnavailable('本地记忆分类适配器的运行状态无效。')
+
+    def _inactive_memory_adapter(self, router):
+        adapter = self._memory_adapter(router)
+        if adapter['scale'] != 0:
+            raise memory_routing.MemoryRoutingUnavailable('本地记忆分类适配器未关闭默认强度。')
+        return adapter['id']
+
+    def _initialize_memory_adapter(self, router):
+        # b11960 loads without applying but may retain scale 1 in request defaults.
+        adapter = self._memory_adapter(router)
+        if adapter['scale'] != 0:
+            self._json('/lora-adapters', [{'id': adapter['id'], 'scale': 0}], timeout=5)
+            self._inactive_memory_adapter(router)
+
+    def _memory_completion(self, tokens, adapter, scale, n_predict):
+        lora = [{'id': adapter, 'scale': scale}]
+        result = self._json('/completion', {'prompt': tokens, 'lora': lora, 'n_predict': n_predict,
+            'temperature': 0, 'seed': 42, 'cache_prompt': False, 'id_slot': 0})
+        settings = result.get('generation_settings') if isinstance(result, dict) else None
+        if not isinstance(settings, dict) or settings.get('lora') != lora:
+            raise memory_routing.MemoryRoutingUnavailable('本地记忆分类适配器未按请求运行。')
+        return result
+
+    def classify_memory(self, message, *, context=4096, cancel_event=None):
+        """Classify one user message with the verified local memory adapter."""
+        self._cancelled(cancel_event)
+        if not self._request_lock.acquire(blocking=False):
+            raise memory_routing.MemoryRoutingUnavailable('另一个本地任务正在进行。')
+        finished = threading.Event()
+        watcher = None
+        try:
+            prompt = memory_routing.routing_prompt(message)
+            router = memory_routing.verified_router(self.manager, cancel_event)
+            model_id = memory_routing.ROUTER_MODEL_ID
+            model = self._require(model_id, 'DeepSeek R1 1.5B')
+            self._verify_memory_routing_base(model, cancel_event)
+            self._cancelled(cancel_event)
+            if cancel_event is not None:
+                watcher = threading.Thread(target=self._watch_cancel,
+                    args=(cancel_event, finished), daemon=True)
+                watcher.start()
+            self.ensure_server(context, cancel_event=cancel_event, model_id=model_id, memory_router=router)
+            try:
+                adapter = self._inactive_memory_adapter(router)
+            except Exception:
+                self.shutdown()
+                raise
+            tokenized = self._json('/tokenize', {'content': prompt, 'add_special': False, 'parse_special': True})
+            tokens = tokenized.get('tokens') if isinstance(tokenized, dict) else None
+            limit = memory_routing.MAX_OUTPUT_TOKENS
+            if (not isinstance(tokens, list) or not tokens or tokens[0] != memory_routing.BASE_BOS
+                    or len(tokens) + limit > context):
+                raise memory_routing.MemoryRoutingUnavailable('用户消息无法放入本地记忆分类的上下文。')
+            self._cancelled(cancel_event)
+            try:
+                result = self._memory_completion(tokens, adapter, 1, limit)
+            finally:
+                # llama.cpp invalidates its slot KV cache on an explicit scale
+                # change. A plain chat request only inherits the default scale.
+                try:
+                    self._cancelled(cancel_event)
+                    self._memory_completion([memory_routing.BASE_BOS], adapter, 0, 1)
+                    self._inactive_memory_adapter(router)
+                except Exception:
+                    self.shutdown()
+                    raise
+            self._cancelled(cancel_event)
+            decision = result.get('content')
+            if result.get('stop_type') != 'eos' or result.get('truncated') or decision not in ('A', 'B', 'C'):
+                raise memory_routing.MemoryRoutingUnavailable('本地记忆分类未返回有效决定。')
+            return decision
+        except RuntimeCancelled:
+            raise
+        except memory_routing.MemoryRoutingUnavailable:
+            self._cancelled(cancel_event)
+            raise
+        except Exception as exc:
+            self._cancelled(cancel_event)
+            raise memory_routing.MemoryRoutingUnavailable('本地记忆分类暂时不可用。') from exc
+        finally:
+            finished.set()
+            if watcher is not None:
+                watcher.join(timeout=11)
+            self._request_lock.release()
 
     @staticmethod
     def _image_content(image_path):
@@ -720,6 +838,7 @@ class LocalRuntime:
             self._speech_process = None
             self._image_process = None
             self._signature = None
+            self._memory_router = None
             self._base_url = None
             self._mark_packages(list(self._in_use), False)
             if self._log_stream is not None:
