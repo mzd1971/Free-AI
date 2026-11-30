@@ -403,6 +403,96 @@ class NativeComposerScenario(unittest.TestCase):
                 self.assertEqual(self.text(), '')
                 self.assertEqual(app.placeholder.winfo_x(), app.input.dlineinfo('1.0')[0])
 
+    def test_ime_hint_stays_hidden_during_transient_native_focus_loss(self):
+        app, root = self.app, self.app.root
+        root.deiconify()
+        app.input.focus_force()
+        root.update()
+        self.assertEqual(self.text(), '')
+        self.assertFalse(app.placeholder.winfo_manager())
+        with patch.object(root, 'focus_get', return_value=None):
+            app.update_placeholder()
+        self.assertFalse(app.placeholder.winfo_manager())
+        app.more_button.focus_set()
+        root.update()
+        self.assertTrue(app.placeholder.winfo_manager())
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows IME position')
+    def test_ime_anchor_follows_moved_composer_with_same_insert_index(self):
+        from ctypes import POINTER, Structure, byref, c_void_p
+        from ctypes.wintypes import BOOL, DWORD, POINT, RECT, HWND
+        from keyboard_shortcuts import _ime_api
+
+        class CompositionForm(Structure):
+            _fields_ = [('style', DWORD), ('point', POINT), ('area', RECT)]
+
+        app, root = self.app, self.app.root
+        root.deiconify()
+        app.input.focus_force()
+        app.input.insert('1.0', '第一行\n第二行')
+        root.update()
+        original = app.input.index('insert')
+        position = int(app.chat_stack.place_info()['y'])
+        app.chat_stack.place_configure(y=position - 72)
+        root.update()
+        self.assertEqual(app.input.index('insert'), original)
+        imm = _ime_api()
+        get_window = imm.ImmGetCompositionWindow
+        get_window.argtypes = (c_void_p, POINTER(CompositionForm))
+        get_window.restype = BOOL
+        hwnd = HWND(root.winfo_id())
+        context = imm.ImmGetContext(hwnd)
+        self.assertTrue(context, 'The Windows test needs an input-method context')
+        form = CompositionForm()
+        try:
+            self.assertTrue(get_window(context, byref(form)))
+        finally:
+            imm.ImmReleaseContext(hwnd, context)
+        x, y, *_ = app.input.bbox('insert')
+        self.assertAlmostEqual(form.point.x, app.input.winfo_rootx() - root.winfo_rootx() + x, delta=1)
+        self.assertAlmostEqual(form.point.y, app.input.winfo_rooty() - root.winfo_rooty() + y, delta=1)
+
+    def test_stream_batches_leave_status_boundaries_and_text_order_intact(self):
+        app, root = self.app, self.app.root
+        rendered = []
+
+        def output(value):
+            rendered.append(value)
+
+        for _ in range(320):
+            app.events.put(('stream', output, '甲'))
+        app.events.put(('update', output, '|复盘|'))
+        for _ in range(200):
+            app.events.put(('stream', output, '乙'))
+        root.after_cancel(app.poll_id)
+        app.poll()
+        self.assertFalse(app.events.empty(), 'A burst should yield to other Tk work')
+        while not app.events.empty():
+            root.after_cancel(app.poll_id)
+            app.poll()
+        self.assertEqual(''.join(rendered), '甲' * 320 + '|复盘|' + '乙' * 200)
+        self.assertLess(len(rendered), 20)
+
+    def test_formatting_new_turn_preserves_existing_marks(self):
+        app = self.app
+        app.append_heading('Free AI', 'assistant')
+        app.finish_answer('第一条 **已排版**')
+        app.format_transcript()
+        old_tags = app.transcript.tag_ranges('md_bold')
+        self.assertEqual(len(old_tags), 2)
+        start = app.transcript.index('end-1c')
+        app.append_heading('你', 'user')
+        app.write(app.transcript, '第二个问题\n\n', True)
+        app.append_heading('Free AI', 'assistant')
+        app.start_answer()
+        app.finish_answer('第二条 **新排版**')
+        with patch.object(app.transcript, 'get', wraps=app.transcript.get) as get:
+            app.format_transcript(start)
+        get.assert_called_once_with(start, 'end-1c')
+        new_tags = app.transcript.tag_ranges('md_bold')
+        self.assertEqual(new_tags[:2], old_tags)
+        self.assertEqual(app.transcript.get(*new_tags[2:]), '新排版')
+
 
 class ClientComposerTests(unittest.TestCase):
     def test_native_composer(self):

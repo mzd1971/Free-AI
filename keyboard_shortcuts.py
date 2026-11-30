@@ -131,6 +131,41 @@ def _ime_api():
     return imm
 
 
+@lru_cache(maxsize=1)
+def _ime_position_api():
+    from ctypes import POINTER, Structure, WinDLL, c_int, c_void_p
+    from ctypes.wintypes import BOOL, DWORD, POINT, RECT
+
+    class CompositionForm(Structure):
+        _fields_ = [('style', DWORD), ('position', POINT), ('area', RECT)]
+
+    composition = _ime_api().ImmSetCompositionWindow
+    composition.argtypes = (c_void_p, POINTER(CompositionForm))
+    composition.restype = BOOL
+    caret = WinDLL('user32').SetCaretPos
+    caret.argtypes = (c_int, c_int)
+    caret.restype = BOOL
+    return CompositionForm, composition, caret
+
+
+def position_windows_ime(root, x, y):
+    """Refresh the native anchor using client coordinates in Tk's top-level HWND."""
+    from ctypes import byref
+    from ctypes.wintypes import POINT
+
+    form_type, set_composition, set_caret = _ime_position_api()
+    set_caret(x, y)
+    hwnd = root.winfo_id()
+    imm = _ime_api()
+    context = imm.ImmGetContext(hwnd)
+    if not context:
+        return False
+    try:
+        return bool(set_composition(context, byref(form_type(0x0002, POINT(x, y)))))  # CFS_POINT
+    finally:
+        imm.ImmReleaseContext(hwnd, context)
+
+
 def is_ime_event(event):
     # VK_PROCESSKEY marks keyboard input handled by the Windows input method.
     if getattr(event, 'keycode', None) == 229:

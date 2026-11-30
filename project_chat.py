@@ -1491,6 +1491,7 @@ class ProjectConversation:
         if not assistant:
             self.invalidate_checks(workspace)
         app.history.append({'role': 'user', 'content': task})
+        turn_start = app.transcript.index('end-1c')
         app.append_heading('自动续修' if repair_attempt else '你', 'user')
         app.chat_scroll.jump_to_latest()
         app.write(app.transcript, task + '\n\n', True)
@@ -1716,7 +1717,7 @@ class ProjectConversation:
             app.pending_chat = None
             app.start_answer(card.answer_mark)
             app.finish_answer(app.last_answer, memory_notice=memory_notice)
-            app.format_transcript()
+            app.format_transcript(turn_start)
             notice = card.status_text(result.get('status')) + '，可以在这里继续提出下一步。'
             saved = self.save_card(card)
             if card.assistant_index is None:

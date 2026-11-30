@@ -22,7 +22,7 @@ from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopo
                                    skill_options)
 from desktop_app import DesktopApp as ExistingActions, size_text
 from epistemology import KnowledgeStore
-from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers,
+from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers, position_windows_ime,
                                 load_shortcut_preferences, save_shortcut_preferences,
                                 shortcut_available, shortcut_hint)
 from memory_route_runtime import routing_configured
@@ -85,12 +85,14 @@ class ClientApp(ExistingActions):
         self._context_usage_popover = None
         self.draft_session_id = None
         self._saved_draft = self._draft_save_id = self._composer_size_id = None
+        self._composer_ime_id = self._composer_ime_anchor = None
         self._memory_drawer = self._closing = False
         self._pending_memory_activity = {}
         self._chat_memory_undo = None
         self.history, self.last_answer, self.streamed = [], '', ''
         self._reasoning_views, self._plain_reasoning_current = [], None
         self._plain_reasoning_buffer = ''
+        self._plain_format_start = '1.0'
         self._reasoning_resizing = False
         self.image_path = None
         self.trainer = None
@@ -495,15 +497,20 @@ class ClientApp(ExistingActions):
             padx=3, pady=7, undo=True)
         self.input.pack(side='left', fill='both', expand=True)
         self.input_scrollbar = ttk.Scrollbar(self.input_frame, command=self.input.yview, orient='vertical')
-        self.input.configure(yscrollcommand=self.input_scrollbar.set)
+        self.input.configure(yscrollcommand=self._input_view_changed)
         self.placeholder = label(self.input, '想聊点什么？', size=12, color=C['muted'], cursor='xterm', anchor='w')
         self.placeholder.configure(padx=0, pady=0)
         self.update_placeholder()
         self.placeholder.bind('<Button-1>', lambda e: self.input.focus_set())
         self.input.bind('<<Modified>>', self._draft_text_changed)
         self.input.bind('<Configure>', self._schedule_composer_size)
-        self.input.bind('<FocusIn>', lambda e: self.update_placeholder())
-        self.input.bind('<FocusOut>', lambda e: self.update_placeholder())
+        self.input.bind('<FocusIn>', self._composer_focus_changed)
+        self.input.bind('<FocusOut>', self._composer_focus_changed)
+        if os.name == 'nt':
+            for container in (page, self.main, self.chat_stack, self.input_frame, self.input):
+                container.bind('<Configure>', self._schedule_composer_ime, add='+')
+            for sequence in ('<KeyRelease>', '<ButtonRelease-1>'):
+                self.input.bind(sequence, self._schedule_composer_ime, add='+')
         self.input.bind('<Return>', self.enter_send)
         self.input.bind('<KP_Enter>', self.enter_send)
         tools = self.composer_tools = tk.Frame(self.composer.body, bg=C['input'])
@@ -523,7 +530,7 @@ class ClientApp(ExistingActions):
         self.hint_label = label(self.chat_stack, size=9, color=C['muted'], wraplength=760,
                                 anchor='w', justify='left')
         self.chat_hint.trace_add('write', self._sync_composer_hint)
-        page.bind('<Configure>', lambda e: self.layout_chat())
+        page.bind('<Configure>', lambda e: self.layout_chat(), add='+')
 
     def _transcript_scrolled(self, first, last):
         self.transcript_scroll.set(first, last)
@@ -666,27 +673,32 @@ class ClientApp(ExistingActions):
             hint = hint[len(hotkeys) + 3:]
         if not hint and self.busy:
             hint = BUSY_DRAFT_HINT
-        self.hint_label.configure(text=hint)
-        if hint and not self.hint_label.winfo_manager():
-            self.hint_label.pack(fill='x', padx=self.px(6), pady=(self.px(6), 0))
-        elif not hint and self.hint_label.winfo_manager():
-            self.hint_label.pack_forget()
+        if hint != self.hint_label.cget('text'):
+            self.hint_label.configure(text=hint)
+            if hint and not self.hint_label.winfo_manager():
+                self.hint_label.pack(fill='x', padx=self.px(6), pady=(self.px(6), 0))
+            elif not hint and self.hint_label.winfo_manager():
+                self.hint_label.pack_forget()
+            self._schedule_composer_size()
         self._sync_footer()
-        self._schedule_composer_size()
 
     def _sync_footer(self, *_):
         page, status = self.current_page, self.status.get()
         if page == 0 and status == self.hint_label.cget('text'):
             status = ''
         can_stop = page not in (0, 3) and self.busy and self.cancellable
-        if can_stop and not self.stop_task_button.winfo_manager():
+        showing_stop = bool(self.stop_task_button.winfo_manager())
+        if can_stop and not showing_stop:
             self.stop_task_button.pack(side='right')
-        elif not can_stop:
+        elif not can_stop and showing_stop:
             self.stop_task_button.pack_forget()
-        self.footer_notice.configure(text=status)
-        if page == 3 or not (status or can_stop):
+        if self.footer_notice.cget('text') != status:
+            self.footer_notice.configure(text=status)
+        showing_footer = bool(self.footer.winfo_manager())
+        show_footer = page != 3 and bool(status or can_stop)
+        if not show_footer and showing_footer:
             self.footer.pack_forget()
-        elif not self.footer.winfo_manager():
+        elif show_footer and not showing_footer:
             self.footer.pack(side='bottom', fill='x', padx=self.px(24), pady=(self.px(2), self.px(7)), before=self.host)
 
     def _sync_send_button(self):
@@ -711,13 +723,50 @@ class ClientApp(ExistingActions):
         if (self.send_button.cget('icon'), self.send_button.cget('state')) != (icon, state):
             self.send_button.configure(icon=icon, state=state)
 
+    def _composer_has_focus(self):
+        try:
+            focus = self.root.focus_get()
+        except KeyError:  # A Tk combobox popdown may exist only in Tcl.
+            return False
+        return focus is self.input or (focus is None and
+            str(self.root.tk.call('focus', '-lastfor', str(self.input))) == str(self.input))
+
+    def _composer_focus_changed(self, _event):
+        self._composer_ime_anchor = None
+        self.update_placeholder()
+        self._schedule_composer_ime()
+
+    def _input_view_changed(self, first, last):
+        self.input_scrollbar.set(first, last)
+        self._schedule_composer_ime()
+
+    def _schedule_composer_ime(self, _event=None):
+        if os.name == 'nt' and self._composer_ime_id is None and not self._closing:
+            self._composer_ime_id = self.root.after_idle(self._sync_composer_ime)
+
+    def _sync_composer_ime(self):
+        self._composer_ime_id = None
+        if self.current_page != 0 or not self.input.winfo_viewable() or not self._composer_has_focus():
+            return
+        bounds = self.input.bbox('insert')
+        if bounds is None:
+            return
+        x = self.input.winfo_rootx() - self.root.winfo_rootx() + bounds[0]
+        y = self.input.winfo_rooty() - self.root.winfo_rooty() + bounds[1]
+        # Tk skips its native update if the caret's widget-local coordinates
+        # did not change, even when an ancestor moved the entire composer.
+        if (x, y) != self._composer_ime_anchor and position_windows_ime(self.root, x, y):
+            self._composer_ime_anchor = x, y
+
     def update_placeholder(self):
-        border = C['focus'] if self.root.focus_get() is self.input else C['line']
+        editing = self._composer_has_focus()
+        border = C['focus'] if editing else C['line']
         if self.composer.border != border:
             self.composer.border = border
             self.composer.draw()
-        if self.input.index('end-1c') != '1.0' or self.root.focus_get() is self.input:
-            self.placeholder.place_forget()
+        if editing or self.input.index('end-1c') != '1.0':
+            if self.placeholder.winfo_manager():
+                self.placeholder.place_forget()
         else:
             line = self.input.dlineinfo('1.0')
             x, y = line[:2] if line else (
@@ -924,6 +973,7 @@ class ClientApp(ExistingActions):
         if self.input.edit_modified():
             self.input.edit_modified(False)
             self.update_placeholder()
+            self._schedule_composer_ime()
             self._sync_send_button()
             self._schedule_composer_size()
             self._schedule_draft_save()
@@ -1496,18 +1546,19 @@ class ClientApp(ExistingActions):
                              reasoning=panel.text if panel else None, memory_notice='')
         self.history.append({'role': 'assistant', 'content': self.last_answer})
         self.pending_chat = None
-        self.format_transcript()
+        self.format_transcript(self._plain_format_start)
 
-    def format_transcript(self):
+    def format_transcript(self, start='1.0'):
         # Style the existing text in place: copying, persistence and undo still use its exact source.
         text = self.transcript
+        start = text.index(f'{start} linestart')
         for tag in ('md_marker', 'md_heading', 'md_bold', 'md_code', 'cjk'):
-            text.tag_remove(tag, '1.0', 'end')
+            text.tag_remove(tag, start, 'end')
         assistant_lines = {int(str(index).split('.')[0]) for index in text.tag_ranges('assistant')[::2]}
         user_lines = {int(str(index).split('.')[0]) for index in text.tag_ranges('user')[::2]}
         assistant, code = False, False
-        for number in range(1, int(text.index('end-1c').split('.')[0]) + 1):
-            line = text.get(f'{number}.0', f'{number}.end')
+        lines = text.get(start, 'end-1c').split('\n')
+        for number, line in enumerate(lines, int(start.split('.')[0])):
             if re.search(r'[\u3400-\u9fff]', line) and not code:
                 text.tag_add('cjk', f'{number}.0', f'{number}.end')
             if number in user_lines or number in assistant_lines:
@@ -1756,6 +1807,7 @@ class ClientApp(ExistingActions):
         self.pending_chat, self.streamed = identity, ''
         self.last_episode, self.last_tool_result = None, None
         self.history.append({'role': 'user', 'content': message})
+        self._plain_format_start = self.transcript.index('end-1c')
         self.append_heading('你', 'user')
         self.write(self.transcript, message + '\n\n', True)
         self.append_heading(ai_profile['name'], 'assistant')
@@ -1768,12 +1820,18 @@ class ClientApp(ExistingActions):
         self.refresh_recent()
         self.chat_hint.set('正在准备回答…')
         started = time.monotonic()
+        shown_seconds = None
+
         def token(value):
+            nonlocal shown_seconds
             visible = value if self.streamed.strip('\r\n') else value.lstrip('\r\n')
             self.streamed += value
             if visible:
                 self.write(self.transcript, visible, True)
-            self.chat_hint.set(f'正在回答 · {time.monotonic()-started:.1f} 秒')
+            elapsed = int(time.monotonic() - started)
+            if elapsed != shown_seconds:
+                shown_seconds = elapsed
+                self.chat_hint.set('正在回答…' if elapsed == 0 else f'正在回答 · {elapsed} 秒')
         def work():
             if correction is not None:
                 if correction_target is None:
@@ -1823,8 +1881,8 @@ class ClientApp(ExistingActions):
                         memory_evidence='对话：' + identity,
                         memory_agent_id=ai_id, ai_identity=ai_profile,
                         on_memory_stage=lambda: self.events.put(('update', lambda _: self.chat_hint.set('回答已生成，正在整理可长期记住的信息…'), None)),
-                        on_reasoning=lambda value: self.events.put(('update', self._show_plain_reasoning, value)),
-                        on_token=lambda value: self.events.put(('update', token, value)), **review)
+                        on_reasoning=lambda value: self.events.put(('stream', self._show_plain_reasoning, value)),
+                        on_token=lambda value: self.events.put(('stream', token, value)), **review)
             if routed_writing and not picture and not skill_file and result['answer'].strip():
                 result['memory_route'] = self.classify_turn_memory(raw_message, context)
             return result
@@ -1872,7 +1930,7 @@ class ClientApp(ExistingActions):
                         logging.exception('Unable to persist shared experience notice')
             self.finish_answer(self.last_answer, memory_notice=memory_notice, streamed=True)
             self.history.append({'role': 'assistant', 'content': self.last_answer})
-            self.format_transcript()
+            self.format_transcript(self._plain_format_start)
             self.pending_chat = None
             import qwen_chat
             if direct_tool:
@@ -2256,34 +2314,62 @@ class ClientApp(ExistingActions):
                 logging.exception('Client task failed: %s', title)
                 self.events.put(('error', None, str(exc)))
         threading.Thread(target=worker, daemon=True).start()
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
+            self.poll_id = self.root.after(16, self.poll)
 
     def poll(self):
+        self.poll_id = None
+        deadline = time.monotonic() + .008
+        chunks = []
+        stream_handler = None
+
+        def flush_stream():
+            if chunks:
+                stream_handler(''.join(chunks))
+                chunks.clear()
+
         try:
-            while True:
-                kind, handler, payload = self.events.get_nowait()
+            for _ in range(128):
+                try:
+                    kind, handler, payload = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == 'stream':
+                    if handler != stream_handler:
+                        flush_stream()
+                        stream_handler = handler
+                    chunks.append(payload)
+                    if time.monotonic() >= deadline:
+                        break
+                    continue
+                flush_stream()
                 if kind == 'update':
                     handler(payload)
-                    continue
-                self.busy = False
-                self._sync_task_controls()
-                if kind == 'error':
-                    reason = '已停止，已有内容已保存。' if self.generation_cancel.is_set() else str(payload)
-                    self.status.set(reason)
-                    self.chat_hint.set(reason)
-                    if self.pending_chat:
-                        self.save_interrupted_answer(reason)
-                    self.refresh_model_state()
                 else:
-                    self.status.set('')
-                    handler(payload)
-                self.update_placeholder()
-        except queue.Empty:
-            pass
+                    self.busy = False
+                    self._sync_task_controls()
+                    if kind == 'error':
+                        reason = '已停止，已有内容已保存。' if self.generation_cancel.is_set() else str(payload)
+                        self.status.set(reason)
+                        self.chat_hint.set(reason)
+                        if self.pending_chat:
+                            self.save_interrupted_answer(reason)
+                        self.refresh_model_state()
+                    else:
+                        self.status.set('')
+                        handler(payload)
+                    self.update_placeholder()
+                if time.monotonic() >= deadline:
+                    break
+            flush_stream()
         except Exception:
             logging.exception('Client task update failed')
             self.status.set('处理任务反馈时发生错误，请查看运行记录。')
         finally:
-            self.poll_id = self.root.after(60, self.poll)
+            if not self._closing:
+                delay = 8 if not self.events.empty() else 20 if self.busy or self.downloading else 60
+                self.poll_id = self.root.after(delay, self.poll)
 
     def close(self):
         self._close_active_popover()
@@ -2309,9 +2395,12 @@ class ClientApp(ExistingActions):
             self.trainer.dispose()
         from qwen_chat import shutdown
         shutdown()
-        self.root.after_cancel(self.poll_id)
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
         if self._composer_size_id is not None:
             self.root.after_cancel(self._composer_size_id)
+        if self._composer_ime_id is not None:
+            self.root.after_cancel(self._composer_ime_id)
         self.root.destroy()
 
 
