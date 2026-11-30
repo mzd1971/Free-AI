@@ -54,8 +54,12 @@ class NativeUnifiedChatScenario(unittest.TestCase):
 
         def send(task):
             draft(task)
+            original_count = len(app.chat_outline.marks)
             app.send_chat()
             self.assertTrue(app.busy, app.status.get())
+            self.assertEqual(len(app.chat_outline.marks), original_count + 1)
+            start = app.transcript.index(app.chat_outline.marks[-1])
+            self.assertEqual(app.transcript.get(f'{start} +1 line', f'{start} +1 line lineend'), task.splitlines()[0])
 
         def wait_for(predicate):
             deadline = time.monotonic() + 10

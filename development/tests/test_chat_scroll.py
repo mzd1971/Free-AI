@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -140,6 +141,83 @@ class NativeChatScroll(unittest.TestCase):
         self.assertFalse(app.chat_scroll.button.winfo_manager())
         self.assertFalse(app.chat_scroll.unread)
         self.assertFalse(errors, errors)
+        self.exercise_outline(app, root)
+        self.assertFalse(errors, errors)
+
+    def exercise_outline(self, app, root):
+        identity = app.sessions.create()
+        for index in range(72):
+            prompt = '两次都用了同一句提问。' if index < 2 else f'第 {index + 1} 条提问。'
+            app.sessions.append(identity, 'user', prompt)
+            app.sessions.append(identity, 'assistant', (f'第 {index + 1} 条回答正文。\n' * 12).strip())
+        width, height = root.minsize()
+        root.geometry(f'{width}x{height}+10+10')
+        self.assertTrue(app.load_conversation(identity))
+        root.update()
+        outline, text = app.chat_outline, app.transcript
+        canvas = outline.canvas
+        self.assertTrue(canvas.winfo_viewable())
+        self.assertEqual(len(outline.marks), 72)
+        self.assertGreaterEqual(text.yview()[1], .9999)
+
+        # The first prompt stays reachable when the number of turns exceeds the rail height.
+        canvas.focus_force()
+        root.update()
+        canvas.event_generate('<Home>')
+        canvas.event_generate('<Return>')
+        root.update()
+        self.assertIsNotNone(text.dlineinfo(outline.marks[0]))
+        self.assertFalse(app.chat_scroll.following)
+
+        app.input.insert('1.0', '还没发送的草稿')
+        app.input.focus_force()
+        root.update()
+        ticks = canvas.find_withtag('outline-tick')
+        self.assertGreater(len(ticks), 2)
+        self.assertLess(len(ticks), len(outline.marks))
+        x1, y1, x2, y2 = canvas.bbox(ticks[1])
+        pointer = {'x': (x1 + x2) // 2, 'y': (y1 + y2) // 2}
+        canvas.event_generate('<Enter>', **pointer)
+        canvas.event_generate('<Motion>', **pointer)
+        deadline = time.monotonic() + 2
+        while not outline.preview.winfo_viewable() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        self.assertTrue(outline.preview.winfo_viewable())
+        self.assertIn('两次都用了同一句提问。', outline.preview_text.cget('text'))
+
+        app.busy = True
+        try:
+            canvas.event_generate('<ButtonPress-1>', **pointer)
+            canvas.event_generate('<ButtonRelease-1>', **pointer)
+            root.update()
+            # The same text appears twice. Clicking the second tick must select its own anchor.
+            self.assertIsNotNone(text.dlineinfo(outline.marks[1]))
+            self.assertIsNone(text.dlineinfo(outline.marks[0]))
+            anchor = text.index('@0,0')
+            app.write(text, '\n新到的流式片段。', True)
+            root.update()
+            self.assertEqual(text.index('@0,0'), anchor)
+            self.assertIs(root.focus_get(), app.input)
+            self.assertEqual(app.input.get('1.0', 'end-1c'), '还没发送的草稿')
+            canvas.event_generate('<MouseWheel>', delta=-120, **pointer)
+            root.update()
+            self.assertGreater(outline._visible.start, 0)
+            self.assertEqual(text.index('@0,0'), anchor)
+        finally:
+            app.busy = False
+
+        prior_marks = set(outline.marks)
+        app.new_conversation()
+        root.update()
+        self.assertFalse(outline.marks)
+        self.assertFalse(prior_marks.intersection(text.mark_names()))
+        self.assertFalse(canvas.winfo_viewable())
+        self.assertFalse(outline.preview.winfo_viewable())
+        self.assertTrue(app.load_conversation(identity))
+        root.update()
+        self.assertEqual(len(outline.marks), 72)
+        self.assertEqual(app.input.get('1.0', 'end-1c'), '还没发送的草稿')
 
 
 class ChatScrollUITests(unittest.TestCase):

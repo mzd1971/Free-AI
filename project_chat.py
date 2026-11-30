@@ -1492,7 +1492,7 @@ class ProjectConversation:
             self.invalidate_checks(workspace)
         app.history.append({'role': 'user', 'content': task})
         turn_start = app.transcript.index('end-1c')
-        app.append_heading('自动续修' if repair_attempt else '你', 'user')
+        app.append_heading('自动续修' if repair_attempt else '你', 'user', prompt=task)
         app.chat_scroll.jump_to_latest()
         app.write(app.transcript, task + '\n\n', True)
         app.append_heading(ai_profile['name'], 'assistant')

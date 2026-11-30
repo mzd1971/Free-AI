@@ -467,8 +467,10 @@ class ClientApp(ExistingActions):
              highlightthickness=0, padx=20, pady=12, font=ui_font(self.root, 12), spacing1=2, spacing2=6, spacing3=5,
              selectbackground=C['selection_bg'], selectforeground=C['selection_fg'], state='disabled', height=8)
         self.transcript.pack(side='left', fill='both', expand=True)
+        from chat_outline import ChatOutline
         from chat_scroll import ChatScroll
         self.chat_scroll = ChatScroll(self.transcript)
+        self.chat_outline = ChatOutline(self.transcript, self.chat_scroll.scroll)
         self.transcript.configure(yscrollcommand=self._transcript_scrolled)
         transcript_scroll.configure(command=self.chat_scroll.scroll)
         self.transcript.tag_configure('user', font=ui_font(self.root, 10, bold=True), foreground=C['accent'], spacing1=22, spacing3=10)
@@ -540,6 +542,7 @@ class ClientApp(ExistingActions):
         elif not needed and self.transcript_scroll.winfo_manager():
             self.transcript_scroll.pack_forget()
         self.chat_scroll.view_changed(first, last)
+        self.chat_outline.view_changed(first, last)
 
     def write(self, widget, value, append=False):
         if widget is not getattr(self, 'transcript', None):
@@ -548,6 +551,7 @@ class ClientApp(ExistingActions):
         try:
             if not append:
                 self.chat_scroll.reset()
+                self.chat_outline.reset()
                 widget.delete('1.0', 'end')
             widget.insert('end', value)
         finally:
@@ -1436,7 +1440,7 @@ class ClientApp(ExistingActions):
         self.write(self.transcript, '')
         for index, message in enumerate(self.history):
             if message['role'] == 'user':
-                self.append_heading('你', 'user')
+                self.append_heading('你', 'user', prompt=message['content'])
                 self.write(self.transcript, message['content'] + '\n\n', True)
                 continue
             self.append_heading(self.ai_profile['name'], 'assistant')
@@ -1586,7 +1590,9 @@ class ClientApp(ExistingActions):
                     text.tag_add('md_marker', f'{number}.{end - delimiter}', f'{number}.{end}')
                     text.tag_add(tag, f'{number}.{start + delimiter}', f'{number}.{end - delimiter}')
 
-    def append_heading(self, text, role):
+    def append_heading(self, text, role, *, prompt=None):
+        if prompt is not None:
+            self.chat_outline.add(prompt)
         self.transcript.configure(state='normal')
         self.transcript.insert('end', text + '\n', role)
         self.transcript.configure(state='disabled')
@@ -1808,7 +1814,7 @@ class ClientApp(ExistingActions):
         self.last_episode, self.last_tool_result = None, None
         self.history.append({'role': 'user', 'content': message})
         self._plain_format_start = self.transcript.index('end-1c')
-        self.append_heading('你', 'user')
+        self.append_heading('你', 'user', prompt=message)
         self.write(self.transcript, message + '\n\n', True)
         self.append_heading(ai_profile['name'], 'assistant')
         self._plain_reasoning_current = None
@@ -2385,6 +2391,7 @@ class ClientApp(ExistingActions):
             self.status.set('正在停止，请稍候再关闭。')
             return
         self._closing = True
+        self.chat_outline.dispose()
         self.chat_scroll.dispose()
         self.memory_automation.dispose()
         self.download_cancel.set()
