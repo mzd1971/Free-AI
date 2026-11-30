@@ -12,14 +12,17 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from app_state import ACTIVE_DRAFT_SESSION, Sessions, CONTEXTS
+from app_state import ACTIVE_DRAFT_SESSION, CONTEXTS, FOLLOWUP_LIMIT, Sessions
 from capability_manager import PackageManager
-from model_catalog import chat_models, is_chat_model, model_name
+from composer_recall import ComposerRecall
+from model_catalog import RECOMMENDED_CHAT_MODEL_ID, chat_models, is_chat_model, model_name
 from app_skills import skill_catalog, get_skill, execute_skill
 from api_settings import APISettings
-from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopover, answer_options,
-                                   attachment_options, capability_options, context_options, model_options,
-                                   skill_options)
+from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopover, ConversationSearchPopover,
+                                   ProjectFilePopover, answer_options, attachment_options, capability_options,
+                                   context_options, model_options, project_workspace_options, quick_action_options,
+                                   skill_options, workspace_mode_options)
+from conversation_sidebar import ConversationSidebar
 from desktop_app import DesktopApp as ExistingActions, size_text
 from epistemology import KnowledgeStore
 from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers, position_windows_ime,
@@ -27,10 +30,13 @@ from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers
                                 shortcut_available, shortcut_hint)
 from memory_route_runtime import routing_configured
 from paths import ROOT, ARTIFACTS
-from ui_kit import COLORS as C, CLIENT_SKINS, CLIENT_LIGHT_COLORS, FONT, FlatButton, RoundedFrame, ScrollArea, label, setup_theme, ui_font, set_text_size, text_scale
-from ui_motion import animate, settle_page, show_page
+from accent_colors import ACCENT_CHOICES, accent_palette
+from system_theme import SystemThemeWatcher, system_theme
+from ui_kit import (COLORS as C, CLIENT_SKINS, CLIENT_LIGHT_COLORS, CYBER_COLORS, DARK_COLORS,
+                    FONT, FlatButton, RoundedFrame, ScrollArea,
+                    apply_theme, label, paint_circuit, setup_theme, ui_font, set_text_size, text_scale)
+from ui_motion import ActivityPulse, animate, settle_page, show_page
 from ui_preferences import TEXT_SIZES, load_text_size, save_text_size
-from ui_vectors import brand_image
 
 
 BUSY_DRAFT_HINT = '当前任务结束后再发送。你可以继续编辑草稿。'
@@ -58,12 +64,15 @@ class ClientApp(ExistingActions):
         self._ai_panel = self._composer_api = None
         self._model_available = False
         self._knowledge_stores = {}
-        self.theme = self.sessions.get('client_theme', 'light')
-        if self.theme not in CLIENT_SKINS.values():
-            self.theme = 'light'
+        self.theme_preference = self.sessions.get('client_theme', 'light')
+        if self.theme_preference not in CLIENT_SKINS.values():
+            self.theme_preference = 'light'
+        self.accent_preference = self.sessions.get('client_accent', 'default')
+        if self.accent_preference not in ACCENT_CHOICES.values():
+            self.accent_preference = 'default'
+        self.theme = system_theme() if self.theme_preference == 'system' else self.theme_preference
         setup_theme(root, 'Free AI', (px(1440), px(900)), theme=self.theme, text_size=load_text_size(),
-                    min_size=(px(940), px(640)),
-                    palette=CLIENT_LIGHT_COLORS if self.theme == 'light' else None)
+                    min_size=(px(940), px(640)), palette=self._appearance_palette(self.theme))
         self.events, self.buttons = queue.Queue(), []
         self.busy, self.cancellable, self.downloading = False, False, None
         self.generation_cancel, self.download_cancel = threading.Event(), threading.Event()
@@ -81,19 +90,25 @@ class ClientApp(ExistingActions):
         self.skill_file = None
         self.cap_section = 'models'
         self.session_id, self.pending_chat, self.last_episode = None, None, None
+        self._conversation_titles = {}
+        self._active_chat_archived = False
         self._session_context_usage = {}
         self._context_usage_popover = None
         self.draft_session_id = None
         self._saved_draft = self._draft_save_id = self._composer_size_id = None
+        self._followups = []
+        self._armed_followups = None
+        self._followup_editor = None
         self._composer_ime_id = self._composer_ime_anchor = None
         self._memory_drawer = self._closing = False
         self._pending_memory_activity = {}
         self._chat_memory_undo = None
         self.history, self.last_answer, self.streamed = [], '', ''
         self._reasoning_views, self._plain_reasoning_current = [], None
+        self._plain_wait_pulse = None
         self._plain_reasoning_buffer = ''
         self._plain_format_start = '1.0'
-        self._reasoning_resizing = False
+        self._reasoning_width = None
         self.image_path = None
         self.trainer = None
         self.plugins_panel = None
@@ -109,38 +124,12 @@ class ClientApp(ExistingActions):
         self.send_key, self.shortcut_keys = load_shortcut_preferences(self.sessions)
         self.chat_hint = tk.StringVar(value=shortcut_hint(self.send_key))
         self.download_status = tk.StringVar()
-        self.sidebar = tk.Frame(root, bg=C['side'], width=280)
+        self.sidebar = ConversationSidebar(self)
         self.sidebar.pack(side='left', fill='y')
-        self.sidebar.pack_propagate(False)
-        brand = tk.Frame(self.sidebar, bg=C['side'])
-        brand.pack(fill='x', padx=px(20), pady=(px(21), px(14)))
-        brand_button = tk.Button(brand, image=brand_image(brand, px(32)), command=lambda: self.select_page(0),
-            width=px(36), height=px(38), bg=C['side'], activebackground=C['hover'], bd=0, relief='flat',
-            highlightthickness=0, cursor='hand2')
-        brand_button.pack(side='left', padx=(0, px(9)))
-        self.brand_label = label(brand, 'Free AI', size=19, bold=True, color=C.get('brand', C['text']))
-        self.brand_label.pack(side='left')
-        self.new_chat_button = FlatButton(self.sidebar, '新对话', self.new_conversation,
-            icon='plus', variant='selected', anchor='w', height=42, font_size=11, radius=12)
-        self.new_chat_button.pack(fill='x', padx=px(16), pady=(0, px(8)))
-        self.plugins_button = FlatButton(self.sidebar, '工具与插件', self.show_plugins,
-            icon='grid', variant='ghost', anchor='w', height=40, font_size=11, radius=10)
-        self.plugins_button.pack(fill='x', padx=px(16), pady=(0, px(9)))
-        bottom = tk.Frame(self.sidebar, bg=C['side'])
-        bottom.pack(side='bottom', fill='x', padx=px(14), pady=px(12))
-        FlatButton(bottom, '设置', lambda: self.select_page(2), icon='settings', variant='ghost',
-            anchor='w', height=38, font_size=11).pack(fill='x')
-        section = tk.Frame(self.sidebar, bg=C['side'])
-        section.pack(fill='x', padx=px(16), pady=(px(7), px(4)))
-        label(section, '工作区', size=10, bold=True, color=C['muted']).pack(side='left', padx=(px(8), 0))
-        self.workspace_button = FlatButton(section, '', self.choose_workspace_from_sidebar,
-            icon='folder', variant='ghost', width=30, height=30, font_size=10)
-        self.workspace_button.pack(side='right')
-        self.session_search_button = FlatButton(section, '', self.search_sessions,
-            icon='search', variant='ghost', width=30, height=30, font_size=10)
-        self.session_search_button.pack(side='right', padx=(0, px(3)))
-        self.recent_area = ScrollArea(self.sidebar, bg=C['side'])
-        self.recent_area.pack(fill='both', expand=True, padx=px(14))
+        self.buttons.append(self.sidebar.mode_button)
+        self.new_chat_button = self.sidebar.new_chat_button
+        self.plugins_button = self.sidebar.plugins_button
+        self.session_search_button = self.sidebar.search_button
         main = self.main = tk.Frame(root, bg=C['bg'])
         main.pack(side='left', fill='both', expand=True)
         header = self.header = tk.Frame(main, bg=C['bg'], height=58)
@@ -151,24 +140,13 @@ class ClientApp(ExistingActions):
         self.back_to_chat_button = FlatButton(header, '返回对话', self.return_to_chat,
             icon='arrow_left', variant='ghost', height=34, font_size=11)
         self.details_button = FlatButton(header, '', self.toggle_project_details, icon='panel', variant='ghost', width=36, height=34, font_size=11)
-        self.identity_group = RoundedFrame(header, bg=C['side'], radius=12, padding=(4, 2))
-        identity_controls = self.identity_group.body
-        self.ai_button = FlatButton(identity_controls, self.ai_profile['name'], self.open_ai_identities,
-            icon='chevron_down', icon_side='right', variant='ghost', max_width=154, height=32, font_size=10)
-        self.ai_button.pack(side='left')
-        self.memory_button = FlatButton(identity_controls, '长期记忆', self.open_memory,
-            icon='memory', variant='ghost', height=32, font_size=10)
-        self.memory_button.pack(side='left', padx=(px(2), 0))
-        self.identity_group.pack(side='right', padx=(px(6), 0))
         self.undo_memory_button = FlatButton(header, '撤销记忆更正', self.undo_memory_correction,
                                             icon='arrow_left', variant='ghost', height=34, font_size=10)
+        self._archive_badge = label(header, '已归档', size=9, color=C['muted'])
         self.header_title = label(header, textvariable=self.page_title, size=11, anchor='w')
         self.header_title.pack(side='left', fill='x', expand=True, pady=px(12))
-        if self.theme == 'cyberpunk':
-            from ui_kit import paint_circuit
-            circuit = tk.Canvas(main, bg=C['bg'], height=18, highlightthickness=0, bd=0)
-            circuit.pack(fill='x', padx=24, pady=(0, 2))
-            circuit.bind('<Configure>', lambda event: paint_circuit(event.widget))
+        self._header_circuit = tk.Canvas(main, bg=C['bg'], height=18, highlightthickness=0, bd=0)
+        self._header_circuit.bind('<Configure>', lambda event: paint_circuit(event.widget))
         self.footer = tk.Frame(main, bg=C['bg'])
         self.footer_notice = label(self.footer, size=9, color=C['muted'], anchor='w', justify='left')
         self.footer_notice.pack(side='left', fill='x', expand=True)
@@ -177,11 +155,12 @@ class ClientApp(ExistingActions):
         self.progress = ttk.Progressbar(main, mode='indeterminate', length=30)
         self.host = tk.Frame(main, bg=C['bg'])
         self.host.pack(fill='both', expand=True)
-        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(5)]
+        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(4)]
         self.current_page = 0
         self.build_chat(self.pages[0])
         from project_chat import ProjectConversation
         self.project = ProjectConversation(self)
+        self.project.enabled.trace_add('write', self._sync_workspace_mode)
         from memory_panel import MemoryPanel
         self.memories = MemoryPanel(self)
         self.build_capabilities(self.pages[1])
@@ -212,6 +191,9 @@ class ClientApp(ExistingActions):
         self.poll_id = root.after(60, self.poll)
         from memory_algorithm_auto import MemoryAlgorithmAutomation
         self.memory_automation = MemoryAlgorithmAutomation(self)
+        self._system_theme_watcher = SystemThemeWatcher(root, self._apply_skin)
+        self._sync_skin_decorations()
+        self._sync_skin_preference()
 
     def px(self, value):
         return round(value * self.density)
@@ -316,10 +298,6 @@ class ClientApp(ExistingActions):
         self._close_active_popover()
         if index == 3:
             self._ensure_training()
-        elif index == 4 and self.plugins_panel is None:
-            from plugin_center import PluginCenter
-            self.plugins_panel = PluginCenter(self, self.pages[4])
-            self.plugins_panel.pack(fill='both', expand=True)
         if index == 2 and self.current_page != 2:
             self._sidebar_before_settings = bool(self.sidebar.winfo_manager())
             self.sidebar.pack_forget()
@@ -333,9 +311,9 @@ class ClientApp(ExistingActions):
             self.back_to_chat_button.pack_forget()
         else:
             self.back_to_chat_button.pack(side='left', padx=(0, self.px(10)), before=self.sidebar_button)
-        self.plugins_button.configure(variant='selected' if index in (1, 3, 4) else 'ghost')
-        self.page_title.set(dict(self.recent_rows).get(self.session_id, '新对话') if index == 0 else
-                            ['对话', '模型与扩展', '设置', '训练工作台', '工具与插件'][index])
+        self.plugins_button.configure(variant='selected' if index in (1, 3) else 'ghost')
+        self.page_title.set(self._conversation_titles.get(self.session_id, '新对话') if index == 0 else
+                            ['对话', '模型与扩展', '设置', '训练工作台'][index])
         self.update_chat_header()
         self._sync_footer()
         if index == 3:
@@ -343,7 +321,7 @@ class ClientApp(ExistingActions):
         if index == 0:
             self.layout_chat()
         elif index == 2 and hasattr(self, 'settings_panel'):
-            self.settings_panel.sync_busy()
+            self.settings_panel.on_show()
 
     def return_to_chat(self):
         """Leave settings without creating a session or replacing the draft."""
@@ -351,17 +329,18 @@ class ClientApp(ExistingActions):
         self.input.focus_set()
 
     def show_plugins(self, tab=None):
-        self.select_page(4)
+        if self.current_page != 2:
+            self.select_page(2)
+        self.settings_panel.select_category('plugins')
         if tab:
             self.plugins_panel.show_tab(tab)
-        else:
-            self.plugins_panel.refresh()
 
     def open_plugin_action(self, key):
         if key == 'web':
             self.show_plugins('network')
         elif key in ('execution', 'harness'):
-            self.select_page(2)
+            if self.current_page != 2:
+                self.select_page(2)
             self.settings_panel.select_category('coding')
             if key == 'harness' and not self.busy:
                 from harness_panel import ENGINES
@@ -387,16 +366,11 @@ class ClientApp(ExistingActions):
             show_preview_plugin(self)
         elif key in ('official_release', 'official_plugins'):
             import webbrowser
-            base = 'https://github.com/deepseek-ai/deepseek-harness'
-            page = ('/releases/tag/dsh-v0.2.3-alpha.3' if key == 'official_release'
-                    else '/blob/dsh-v0.2.3-alpha.3/docs/user/guide/plugin-market.zh.md')
-            webbrowser.open(base + page)
+            url = ('https://github.com/deepseek-ai/deepseek-harness/releases' if key == 'official_release'
+                   else 'https://deepseek-harness.github.io/deepseek-harness/guide/plugin-market')
+            webbrowser.open(url)
         else:
             raise ValueError('未知插件入口。')
-
-    def choose_workspace_from_sidebar(self):
-        if not self.busy:
-            self.project.choose_workspace()
 
     def attach_office(self):
         from office_panel import attach_office
@@ -408,37 +382,80 @@ class ClientApp(ExistingActions):
 
         export_office(self)
 
-    def search_sessions(self):
-        def options(app):
-            rows = []
-            for identity, title in app.recent_rows:
-                workspace = app.sessions.project_settings(identity).get('workspace')
-                rows.append(ActionOption(identity, title, workspace or '默认工作区',
-                    'folder' if workspace else 'file', lambda item=identity: app.choose_session(item),
-                    enabled=not app.busy, selected=identity == app.session_id))
-            return (('', rows),)
-        return self._show_conversation_popover(self.session_search_button, '查找对话', options,
-                                               icon='search', search='搜索标题或工作区')
+    def search_sessions(self, anchor=None):
+        anchor = anchor or (self.session_search_button if self.session_search_button.winfo_ismapped()
+                            else self.sidebar_button)
+        previous = getattr(self, '_conversation_popover', None)
+        if previous is not None:
+            old_anchor, _, panel = previous
+            if isinstance(panel, ConversationSearchPopover) and panel.opened and old_anchor is anchor:
+                panel.dismiss()
+                return panel
+            panel.destroy()
+        panel = ConversationSearchPopover(self)
+        self._conversation_popover = (anchor, None, panel)
+        panel.open(anchor)
+        return panel
+
+    def show_workspace_modes(self):
+        if not self.busy:
+            return self._show_conversation_popover(self.sidebar.mode_button, '切换模式', workspace_mode_options,
+                                                   compact=True, width=288)
+
+    def _sync_workspace_mode(self, *_):
+        button = self.sidebar.mode_button
+        title = 'freeagents' if self.project.enabled.get() else 'Free AI'
+        if button.cget('text') != title:
+            button.configure(text=title)
+
+    def show_workspace_picker(self):
+        if self.busy:
+            return
+        current = self.project.workspace.get()
+        recent = (folder for _, _, folder, _ in self._sidebar_rows if folder)
+        # Deduplicate using path syntax only. Opening the menu must not wait on a disconnected drive.
+        folders = {}
+        for folder in (current, *recent):
+            if folder:
+                folders.setdefault(os.path.normcase(os.path.normpath(folder)), folder)
+        if not folders:
+            return self.project.choose_workspace()
+
+        anchor = self.project.folder_button
+        if not anchor.winfo_ismapped():
+            anchor = self.input if self.current_page == 0 else self.back_to_chat_button
+        return self._show_conversation_popover(
+            anchor, '选择项目', project_workspace_options, build_args=(tuple(folders.values()),),
+            icon='folder', compact=True, width=420, search='名称或路径',
+            empty_message='没有匹配的最近项目',
+            footer_actions=(('browse', '浏览文件夹', 'folder', lambda _: self.project.choose_workspace(), True),))
 
     def update_chat_header(self):
-        self.identity_group.pack(side='right', padx=(self.px(6), 0))
-        if self.current_page == 0:
-            self.memory_button.pack(side='left', padx=(self.px(2), 0))
-            if self.project.enabled.get():
-                self.details_button.pack(side='right', padx=(self.px(4), 0), before=self.identity_group)
-            else:
-                self.details_button.pack_forget()
+        self._sync_archive_badge()
+        if self.current_page == 0 and (self.project.enabled.get() or any(self._session_detail_groups().values())):
+            self.details_button.pack(side='right', padx=(self.px(4), 0), before=self.header_title)
         else:
-            self.memory_button.pack_forget()
             self.details_button.pack_forget()
         if (self.current_page == 0 and not self.busy and self._chat_memory_undo is not None
                 and self._chat_memory_undo[:2] == (self.ai_id, self.session_id)):
-            self.undo_memory_button.pack(side='right', padx=(3, 0), before=self.identity_group)
+            self.undo_memory_button.pack(side='right', padx=(3, 0), before=self.header_title)
         else:
             self.undo_memory_button.pack_forget()
 
+    def _sync_archive_badge(self):
+        if self.current_page == 0 and self._active_chat_archived:
+            if not self._archive_badge.winfo_manager():
+                self._archive_badge.pack(side='right', padx=self.px(6), before=self.header_title)
+        else:
+            self._archive_badge.pack_forget()
+
     def build_chat(self, page):
         self.show_project_details = True
+        self._show_conversation_details = False
+        self._office_receipts = ()
+        self._details_cache = {}
+        self._sidebar_paths_cache = (None, ())
+        self._detail_draft_files = ()
         self._project_drawer = self._project_drawer_requested = False
         self.project_summary = RoundedFrame(page, bg=C['surface'], radius=16, padding=16, border=C['line'])
         self.summary_scroll = ScrollArea(self.project_summary.body, bg=C['surface'], scrollbar=True)
@@ -446,15 +463,15 @@ class ClientApp(ExistingActions):
         self.summary_content = self.summary_scroll.body
         self.chat_stack = tk.Frame(page, bg=C['bg'])
         self.hero = tk.Frame(self.chat_stack, bg=C['bg'])
-        if self.theme == 'cyberpunk':
-            grid = tk.Canvas(self.hero, bg=C['bg'], highlightthickness=0, bd=0)
-            grid.place(x=0, y=0, relwidth=1, relheight=1)
-            def draw_grid(event):
-                grid.delete('all')
-                for x in range(22, event.width, 42):
-                    for y in range(20, event.height, 42):
-                        grid.create_oval(x, y, x+2, y+2, fill='#19393c', outline='')
-            grid.bind('<Configure>', draw_grid)
+        grid = self._hero_grid = tk.Canvas(self.hero, bg=C['bg'], highlightthickness=0, bd=0)
+
+        def draw_grid(event):
+            grid.delete('all')
+            for x in range(22, event.width, 42):
+                for y in range(20, event.height, 42):
+                    grid.create_oval(x, y, x+2, y+2, fill='#19393c', outline='')
+
+        grid.bind('<Configure>', draw_grid)
         self.hero_content = tk.Frame(self.hero, bg=C['bg'])
         self.hero_content.pack(pady=(0, self.px(14)))
         hero_heading = tk.Frame(self.hero_content, bg=C['bg'])
@@ -463,9 +480,10 @@ class ClientApp(ExistingActions):
         self.hero_title.pack(side='left')
         self.transcript_area = tk.Frame(self.chat_stack, bg=C['bg'])
         transcript_scroll = self.transcript_scroll = ttk.Scrollbar(self.transcript_area, orient='vertical')
+        # The transcript expands into spare space so a short window can still fit the composer.
         self.transcript = tk.Text(self.transcript_area, bg=C['bg'], fg=C['text'], wrap='word', bd=0,
              highlightthickness=0, padx=20, pady=12, font=ui_font(self.root, 12), spacing1=2, spacing2=6, spacing3=5,
-             selectbackground=C['selection_bg'], selectforeground=C['selection_fg'], state='disabled', height=8)
+             selectbackground=C['selection_bg'], selectforeground=C['selection_fg'], state='disabled', height=1)
         self.transcript.pack(side='left', fill='both', expand=True)
         from chat_outline import ChatOutline
         from chat_scroll import ChatScroll
@@ -481,23 +499,34 @@ class ClientApp(ExistingActions):
         self.transcript.tag_configure('md_bold', font=ui_font(self.root, 12, bold=True))
         self.transcript.tag_configure('md_code', font=ui_font(self.root, 11, family='Consolas'), background=C['side'], spacing1=2, spacing3=2)
         self.transcript.tag_configure('answer_heading', font=ui_font(self.root, 12, bold=True), spacing1=6, spacing3=5)
+        self.transcript.tag_configure('search-hit', background=C['selection_bg'], foreground=C['selection_fg'])
+        self.transcript.tag_raise('sel')
         self.context_bar = tk.Frame(self.chat_stack, bg=C['bg'])
-        self.context_bar.pack(fill='x', padx=6, pady=(0, 10))
         self.composer = RoundedFrame(self.chat_stack, bg=C['input'], radius=22, padding=(16, 11), border=C['line'])
         self.composer.pack(fill='x')
         self.composer.bind('<Configure>', self._schedule_composer_size, add='+')
         self.attachment_bar = tk.Frame(self.composer.body, bg=C['input'])
         self.attachment_label = label(self.attachment_bar, size=10, color=C['muted'], justify='left', anchor='w')
-        self.attachment_label.pack(side='left', fill='x', expand=True)
         self.clear_attachments_button = FlatButton(self.attachment_bar, '移除附件', self.clear_attachments,
                                                   variant='ghost', height=26, font_size=10)
         self.clear_attachments_button.pack(side='right', padx=(6, 0))
+        self.preview_attachments_button = FlatButton(self.attachment_bar, '预览', self.preview_draft_attachments,
+                                                     variant='ghost', height=26, font_size=10)
+        self.preview_attachments_button.pack(side='right')
+        self.attachment_label.pack(side='left', fill='x', expand=True)
+        from followup_queue_view import FollowupQueueView
+        self.followup_view = FollowupQueueView(self.composer.body, resume=self._resume_followups,
+            edit=self._edit_followup, remove=self._remove_followup, on_layout=self._schedule_composer_size)
         self.input_frame = tk.Frame(self.composer.body, bg=C['input'])
         self.input_frame.pack(fill='x')
+        self.draft_action_button = FlatButton(self.composer.body, '', self._apply_draft_action,
+                                              variant='selected', height=28, font_size=10)
         self.input = tk.Text(self.input_frame, bg=C['input'], fg=C['text'], font=ui_font(self.root, 12),
             height=2, width=1, wrap='char', bd=0, highlightthickness=0, insertbackground=C['accent'],
             padx=3, pady=7, undo=True)
         self.input.pack(side='left', fill='both', expand=True)
+        self.composer_recall = ComposerRecall(self.input, lambda: self.history,
+            blocked=lambda: bool(self.image_path or self.skill_file or getattr(self.root, '_free_ai_popover', None)))
         self.input_scrollbar = ttk.Scrollbar(self.input_frame, command=self.input.yview, orient='vertical')
         self.input.configure(yscrollcommand=self._input_view_changed)
         self.placeholder = label(self.input, '想聊点什么？', size=12, color=C['muted'], cursor='xterm', anchor='w')
@@ -515,6 +544,8 @@ class ClientApp(ExistingActions):
                 self.input.bind(sequence, self._schedule_composer_ime, add='+')
         self.input.bind('<Return>', self.enter_send)
         self.input.bind('<KP_Enter>', self.enter_send)
+        self.input.bind('<KeyPress-at>', self._project_file_key, add='+')
+        self.input.bind('<KeyPress-slash>', self._quick_action_key, add='+')
         tools = self.composer_tools = tk.Frame(self.composer.body, bg=C['input'])
         tools.pack(fill='x', pady=(5, 0))
         self.add_button = FlatButton(tools, '', self.attachment_menu, icon='plus', variant='secondary', width=34, height=34, radius=17, font_size=11)
@@ -559,13 +590,10 @@ class ClientApp(ExistingActions):
         self.chat_scroll.changed(content=bool(value))
 
     def apply_text_layout(self):
-        scale = text_scale(self.root)
         if hasattr(self, 'text_size_choice'):
             current_size = getattr(self.root, '_free_ai_text_size', 'normal')
             self.text_size_choice.set(next(name for name, value in TEXT_SIZES.items() if value == current_size))
         self._layout_sidebar()
-        if hasattr(self, 'settings_panel'):
-            self.settings_panel.navigation.configure(width=round(156 * scale))
         self.layout_chat()
         self.layout_composer_tools()
         if hasattr(self, 'project'):
@@ -574,8 +602,8 @@ class ClientApp(ExistingActions):
     def _layout_sidebar(self, event=None):
         if event is not None and event.widget is not self.root:
             return
-        width = round(min(self.px(260) * min(text_scale(self.root) / self.density, 1.2),
-                          max(self.px(240), self.root.winfo_width() * .24)))
+        preferred = max(self.px(238), self.root.winfo_width() * .19)
+        width = round(min(self.px(302), preferred + max(0, text_scale(self.root) - self.density) * 52))
         if int(self.sidebar.cget('width')) != width:
             self.sidebar.configure(width=width)
 
@@ -665,7 +693,9 @@ class ClientApp(ExistingActions):
             self.layout_chat()
 
     def _sync_composer_activity(self):
-        self._close_active_popover()
+        # A reply can finish while the user is still editing a queued message.
+        if getattr(self.root, '_free_ai_popover', None) is not self._followup_editor:
+            self._close_active_popover()
         self._sync_composer_hint()
 
     def _sync_composer_hint(self, *_):
@@ -675,8 +705,6 @@ class ClientApp(ExistingActions):
             hint = ''
         elif hint.startswith(hotkeys + ' · '):
             hint = hint[len(hotkeys) + 3:]
-        if not hint and self.busy:
-            hint = BUSY_DRAFT_HINT
         if hint != self.hint_label.cget('text'):
             self.hint_label.configure(text=hint)
             if hint and not self.hint_label.winfo_manager():
@@ -706,11 +734,13 @@ class ClientApp(ExistingActions):
             self.footer.pack(side='bottom', fill='x', padx=self.px(24), pady=(self.px(2), self.px(7)), before=self.host)
 
     def _sync_send_button(self):
+        draft = self.input.get('1.0', 'end-1c')
+        message = draft.strip()
         if self.busy:
-            icon, state = ('stop', 'normal') if self.cancellable else ('clock', 'disabled')
+            can_stop = self.cancellable and not self.generation_cancel.is_set()
+            icon, state = ('stop', 'normal') if can_stop else ('clock', 'disabled')
         else:
             icon, state = 'arrow_up', 'disabled'
-            message = self.input.get('1.0', 'end-1c').strip()
             project_mode = hasattr(self, 'project') and self.project.enabled.get()
             skill = self.skill.get()
             direct = not project_mode and get_skill(skill)['kind'] == 'tool'
@@ -726,6 +756,154 @@ class ClientApp(ExistingActions):
                 state = 'normal'
         if (self.send_button.cget('icon'), self.send_button.cget('state')) != (icon, state):
             self.send_button.configure(icon=icon, state=state)
+        if message and self._can_queue_followup():
+            action = ('排队发送', 'clock')
+        elif message and self._draft_continue_source():
+            action = ('带上补充继续', 'play')
+        else:
+            action = None
+        button = self.draft_action_button
+        if action and (button.cget('text'), button.cget('icon')) != action:
+            button.configure(text=action[0], icon=action[1])
+        showing = bool(button.winfo_manager())
+        if bool(action) != showing:
+            if action:
+                button.pack(anchor='w', before=self.input_frame, pady=(0, self.px(2)))
+            else:
+                button.pack_forget()
+            self._schedule_composer_size()
+        self._sync_followup_view()
+
+    def _followup_context(self):
+        project = self.project
+        return (self.ai_id, self.session_id, self.backend, self.selected_model, self.skill.get(),
+                self.tool_mode.get(), project.enabled.get(), project.workspace.get(),
+                project.assistant_enabled.get(), project.permission_mode.get(), project.allow_write.get(),
+                project.allow_web.get(), project.use_memory.get())
+
+    def _can_send_followup(self):
+        return (self.session_id is not None and not self._active_chat_archived
+                and self.skill.get() == 'general' and not self.tool_mode.get()
+                and not (self.image_path or self.skill_file))
+
+    def _can_queue_followup(self):
+        return (self.cancellable and not self.generation_cancel.is_set()
+                and len(self._followups) < FOLLOWUP_LIMIT and self._can_send_followup()
+                and self._conversation_task_running())
+
+    def _conversation_task_running(self):
+        return (self.busy and self.session_id is not None and
+                (self.pending_chat == self.session_id or
+                 (self.project.active is not None and self.project.active.identity == self.session_id)))
+
+    def _sync_followup_view(self):
+        view = self.followup_view
+        show = bool(self._followups)
+        if show:
+            active = self._armed_followups is not None
+            view.refresh(self._followups, active=active, maximum_rows=2,
+                         can_resume=not active and not self.busy and self._can_send_followup())
+        if show != bool(view.winfo_manager()):
+            if show:
+                view.pack(fill='x', before=self.draft_action_button if self.draft_action_button.winfo_manager()
+                          else self.input_frame, pady=(0, self.px(5)))
+            else:
+                view.pack_forget()
+            self._schedule_composer_size()
+
+    def _edit_followup(self, followup_id):
+        from followup_queue_view import edit_followup
+
+        original = next((text for key, text in self._followups if key == followup_id), None)
+        if original is None:
+            return
+        identity, ai_id = self.session_id, self.ai_id
+
+        def save(text):
+            if (self.session_id, self.ai_id) != (identity, ai_id):
+                return False
+            try:
+                self.sessions.edit_followup(identity, followup_id, text, agent_id=ai_id)
+            except (sqlite3.Error, OSError, ValueError):
+                self.status.set('排队消息未能修改。')
+                return False
+            self._followups = [(key, text if key == followup_id else content) for key, content in self._followups]
+            self._sync_followup_view()
+            return True
+
+        self._followup_editor = edit_followup(self.root, original, save, anchor=self.followup_view)
+        return self._followup_editor
+
+    def _remove_followup(self, followup_id):
+        try:
+            self.sessions.remove_followup(self.session_id, followup_id, agent_id=self.ai_id)
+        except (sqlite3.Error, OSError, ValueError):
+            self.status.set('排队消息未能移除。')
+            return
+        self._followup_submitted(followup_id)
+        self._sync_send_button()
+
+    def _followup_submitted(self, followup_id):
+        self._followups = [(key, text) for key, text in self._followups if key != followup_id]
+        if not self._followups:
+            self._armed_followups = None
+
+    def _resume_followups(self):
+        if not self._followups or self.busy or not self._can_send_followup():
+            return
+        self._armed_followups = self._followup_context()
+        self._send_queued_followup(succeeded=True)
+
+    def _draft_continue_source(self):
+        if (self.busy or not self._model_available or self.skill.get() != 'general' or self.tool_mode.get()
+                or self.image_path or self.skill_file or not hasattr(self, 'project') or not self.project.cards):
+            return None
+        card = self.project.cards[-1]
+        if (card.identity != self.session_id or getattr(card, 'history_index', card.assistant_index) != len(self.history) - 1
+                or not card.can_resume() or (card.result.get('task_state') or {}).get('uncertain')):
+            return None
+        if card.assistant:
+            return card if not self.project.enabled.get() and self.project.assistant_enabled.get() else None
+        folder = self.project.workspace.get().strip()
+        if self.project.enabled.get() and folder and os.path.normcase(os.path.abspath(folder)) == os.path.normcase(card.workspace):
+            return card
+        return None
+
+    def _apply_draft_action(self):
+        draft = self.input.get('1.0', 'end-1c')
+        if not draft.strip():
+            return
+        if self._can_queue_followup():
+            if not self.flush_draft():
+                return
+            try:
+                entry = self.sessions.enqueue_followup(self.session_id, draft, agent_id=self.ai_id)
+            except (sqlite3.Error, OSError, ValueError):
+                self.status.set('未能加入发送队列，草稿仍保留。')
+                return
+            if not self._followups:
+                self._armed_followups = self._followup_context()
+            self._followups.append(entry)
+            self.clear_submitted_draft()
+            self.input.focus_set()
+            return
+        card = self._draft_continue_source()
+        if card is not None:
+            self.project.resume(card)
+
+    def _send_queued_followup(self, *, succeeded):
+        if self.busy or not self._followups or self._armed_followups is None:
+            return
+        editing = self._followup_editor is not None and self._followup_editor.opened
+        if succeeded and not editing and self._can_send_followup() and self._armed_followups == self._followup_context():
+            if self.send_chat(followup=self._followups[0]):
+                return
+            try:
+                self._followups = self.sessions.followups(self.session_id, agent_id=self.ai_id)
+            except (sqlite3.Error, OSError, ValueError):
+                logging.exception('Could not reload queued messages')
+        self._armed_followups = None
+        self._sync_send_button()
 
     def _composer_has_focus(self):
         try:
@@ -785,15 +963,25 @@ class ClientApp(ExistingActions):
         if not hasattr(self, 'chat_stack'):
             return
         page_width = self.pages[0].winfo_width()
-        project_mode = hasattr(self, 'project') and self.project.enabled.get()
+        project = getattr(self, 'project', None)
+        project_mode = project is not None and project.enabled.get()
+        show_workspace = project_mode or (project is not None and bool(project.workspace.get()))
+        if show_workspace and not self.context_bar.winfo_manager():
+            self.context_bar.pack(fill='x', padx=self.px(6), pady=(0, self.px(10)), before=self.composer)
+        elif not show_workspace and self.context_bar.winfo_manager():
+            self.context_bar.pack_forget()
+        composer_top = self.context_bar if show_workspace else self.composer
         memory_open = hasattr(self, 'memories') and self.memories.opened
         scale = text_scale(self.root)
         memory_width = round(328 * scale)
         self._memory_drawer = bool(memory_open and page_width < memory_width + round(420 * scale) + 54)
-        self._project_drawer = bool(project_mode and self.show_project_details and not memory_open
-                                    and page_width < 1000 * scale and self._project_drawer_requested)
+        show_details = self.show_project_details if project_mode else (
+            self._show_conversation_details and any(self._session_detail_groups().values()))
+        wide = page_width >= 1000 * scale
+        open_drawer = self._project_drawer_requested if project_mode else self._show_conversation_details
+        self._project_drawer = bool(show_details and not memory_open and not wide and open_drawer)
         aside = (0 if self._memory_drawer else memory_width) if memory_open else (
-            round(220 * scale) if project_mode and self.show_project_details and page_width >= 1000 * scale else 0)
+            round(264 * scale) if show_details and wide else 0)
         available = page_width - aside
         cap = round(self.px(960 if self.history else 920) * min(scale / self.density, 1.1))
         preferred = cap
@@ -817,7 +1005,7 @@ class ClientApp(ExistingActions):
             height, y = page_height - 16, 4
         else:
             height = min(page_height - 16, max(1, self.chat_stack.winfo_reqheight()))
-            y = max(8, round((page_height - height) * .46))
+            y = max(8, round((page_height - height) * .48))
         self.chat_stack.place(x=max(12, (available - width) // 2), y=y, width=width, height=height, relheight=0)
         self.hint_label.configure(wraplength=width - 24)
         self.hero_title.configure(wraplength=max(200, width - 32))
@@ -825,17 +1013,20 @@ class ClientApp(ExistingActions):
         self.attachment_label.configure(wraplength=max(80, width - 140))
         if self.history:
             self.hero.pack_forget()
-            self.transcript_area.pack(fill='both', expand=True, before=self.context_bar, pady=(0, 16))
+            self.transcript_area.pack(fill='both', expand=True, before=composer_top, pady=(0, 16))
         else:
             self.transcript_area.pack_forget()
             if self._memory_drawer or self._project_drawer:
-                self.hero.pack(fill='both', expand=True, before=self.context_bar)
+                self.hero.pack(fill='both', expand=True, before=composer_top)
             else:
-                self.hero.pack(fill='x', expand=False, before=self.context_bar, pady=(0, 12))
+                self.hero.pack(fill='x', expand=False, before=composer_top, pady=(0, 12))
         if self._memory_drawer:
             self._place_memory_drawer()
         elif self._project_drawer:
             self._place_chat_drawer(self.project_summary, round(260 * scale))
+        variant = 'selected' if self.project_summary.winfo_manager() else 'ghost'
+        if self.details_button.variant != variant:
+            self.details_button.configure(variant=variant)
         self._schedule_composer_size()
 
     def _place_memory_drawer(self):
@@ -844,7 +1035,8 @@ class ClientApp(ExistingActions):
     def _place_chat_drawer(self, frame, preferred_width):
         page = self.pages[0]
         width = min(preferred_width, max(160, page.winfo_width() - 24))
-        controls_top = self.context_bar.winfo_rooty() - page.winfo_rooty()
+        controls = self.context_bar if self.context_bar.winfo_manager() else self.composer
+        controls_top = controls.winfo_rooty() - page.winfo_rooty()
         height = max(1, controls_top - 14)
         frame.place(relx=1, x=self._aside_x(frame), y=8, anchor='ne', width=width, height=height, relheight=0)
         frame.lift()
@@ -875,8 +1067,19 @@ class ClientApp(ExistingActions):
             self.sidebar.pack(side='left', fill='y', before=self.main)
         settle_page(self.pages[self.current_page], dx=self.px(10 if self.sidebar.winfo_manager() else -10), dy=0)
 
+    def toggle_activity_view(self):
+        if self.current_page != 0:
+            return False
+        self._close_active_popover()
+        if not self.sidebar.winfo_manager():
+            self.toggle_sidebar()
+        self.sidebar.toggle_activity()
+
     def open_memory(self):
-        self.memories.toggle()
+        if self.current_page == 2:
+            self.memories.show_management()
+        else:
+            self.memories.toggle()
         self._refresh_memory_activity()
 
     def _refresh_memory_activity(self):
@@ -894,49 +1097,280 @@ class ClientApp(ExistingActions):
             self._refresh_memory_activity()
 
     def toggle_project_details(self):
-        if not self.project.enabled.get():
-            self.status.set('切换到“项目助手”后，这里会显示项目文件和执行结果。')
+        project_mode = self.project.enabled.get()
+        if not project_mode and not any(self._session_detail_groups().values()):
             return
-        self.show_project_details = not bool(self.project_summary.winfo_manager())
-        self._project_drawer_requested = self.show_project_details
+        opened = not bool(self.project_summary.winfo_manager())
+        if project_mode:
+            self.show_project_details = self._project_drawer_requested = opened
+        else:
+            self._show_conversation_details = opened
         if self.memories.opened:
             self.memories.toggle()
         self.layout_chat()
+        self.refresh_project_summary()
         self.animate_chat_panel(self.project_summary)
 
-    def refresh_project_summary(self):
+    def _session_detail_groups(self):
+        if self._details_cache is None:
+            from session_detail_records import collect_details
+            from sidebar_file_preview import reference_rows
+
+            self._details_cache = collect_details(self.project.cards, self._office_receipts,
+                                                  self.session_id, active=self.project.active)
+            self._details_cache['files'] = reference_rows(self._sidebar_paths(self.session_id), self._detail_draft_files)
+        return self._details_cache
+
+    def _sidebar_paths(self, identity):
+        from sidebar_file_preview import merge_paths
+
+        key = f'client_sidebar_files:{self.ai_id}:{identity or "draft"}'
+        if self._sidebar_paths_cache[0] != key:
+            try:
+                stored = self.sessions.get(key, [])
+                self._sidebar_paths_cache = key, merge_paths(*stored) if isinstance(stored, list) else ()
+            except (sqlite3.Error, OSError, ValueError):
+                logging.exception('Could not load sidebar file references')
+                return ()
+        return self._sidebar_paths_cache[1]
+
+    def _save_sidebar_paths(self, identity, paths):
+        key = f'client_sidebar_files:{self.ai_id}:{identity or "draft"}'
+        try:
+            self.sessions.set(key, list(paths))
+        except (sqlite3.Error, OSError, ValueError):
+            self.status.set('未能保存侧栏文件记录。')
+            return False
+        self._sidebar_paths_cache = key, paths
+        self._details_cache = None
+        return True
+
+    def add_sidebar_files(self):
+        from sidebar_file_preview import merge_paths
+
+        chosen = merge_paths(*filedialog.askopenfilenames(parent=self.root, title='选择要在侧栏预览的文件'))
+        if not chosen:
+            return
+        paths = merge_paths(*chosen, *self._sidebar_paths(self.session_id))
+        if self._save_sidebar_paths(self.session_id, paths):
+            self.invalidate_session_details()
+            self.show_sidebar_preview(chosen[0], Path(chosen[0]).name)
+
+    def _forget_sidebar_path(self, path):
+        paths = tuple(item for item in self._sidebar_paths(self.session_id)
+                      if os.path.normcase(item) != os.path.normcase(path))
+        if self._save_sidebar_paths(self.session_id, paths):
+            self._close_sidebar_preview()
+            self.invalidate_session_details()
+            self.refresh_project_summary()
+
+    def show_sidebar_preview(self, path, name, *, receipt=None):
+        self._close_active_popover()
+        if self.memories.opened:
+            self.memories.toggle()
+        if self.project.enabled.get():
+            self.show_project_details = self._project_drawer_requested = True
+        else:
+            self._show_conversation_details = True
+        self.layout_chat()
+        if not hasattr(self, '_sidebar_preview'):
+            self._build_project_summary()
+        self.refresh_project_summary()
+        forget = None
+        if receipt is None and any(os.path.normcase(path) == os.path.normcase(item)
+                                   for item in self._sidebar_paths(self.session_id)):
+            forget = lambda: self._forget_sidebar_path(path)
+        self._summary_list.grid_remove()
+        self._sidebar_preview.grid()
+        self._sidebar_preview.open(path, name, receipt, forget=forget)
+        self.summary_scroll.canvas.yview_moveto(0)
+
+    def _close_sidebar_preview(self):
+        if hasattr(self, '_sidebar_preview') and self._sidebar_preview.active is not None:
+            self._sidebar_preview.clear()
+            self._sidebar_preview.grid_remove()
+            self._summary_list.grid()
+            self.summary_scroll.canvas.yview_moveto(0)
+
+    def invalidate_session_details(self):
+        self._details_cache = None
+        self.update_chat_header()
+
+    def record_office_delivery(self, receipt):
+        if receipt.get('session_id') == self.session_id and self.session_id is not None:
+            self._office_receipts = (receipt, *self._office_receipts)
+            self.invalidate_session_details()
+            self.refresh_project_summary()
+
+    def refresh_project_summary(self, _event=None):
         if not hasattr(self, 'project'):
             return
-        for child in self.summary_content.winfo_children():
-            child.destroy()
-        def section(title, text):
-            label(self.summary_content, title, size=10, color=C['muted']).pack(anchor='w', pady=(10, 7))
-            detail = label(self.summary_content, text, size=11, wraplength=178, justify='left', anchor='w')
+        mode = self.project.enabled.get()
+        groups = self._session_detail_groups()
+        layout_state = (mode, self._show_conversation_details and any(groups.values()))
+        previous_layout = getattr(self, '_summary_layout_state', None)
+        if previous_layout is None:
+            self.project_summary.bind('<Map>', self.refresh_project_summary, add='+')
+        if layout_state != previous_layout:
+            self._summary_layout_state = layout_state
+            self.layout_chat()
+        if not self.pages[0].winfo_viewable() or not self.project_summary.winfo_viewable():
+            return
+        if not hasattr(self, '_summary_fields'):
+            self._build_project_summary()
+        self._detail_sections.refresh(groups, self.session_id)
+        if mode or any(groups.values()):
+            if not self._detail_sections.winfo_manager():
+                self._detail_sections.grid()
+        elif self._detail_sections.winfo_manager():
+            self._detail_sections.grid_remove()
+
+        workspace = self.project.workspace.get() if mode else ''
+        candidate = self.project.active
+        workspace_key = os.path.normcase(workspace)
+
+        def same_workspace(card):
+            return workspace_key and not card.assistant and os.path.normcase(card.workspace) == workspace_key
+
+        latest = candidate if candidate is not None and same_workspace(candidate) else next(
+            (card for card in reversed(self.project.cards) if same_workspace(card)), None)
+        self._summary_task = latest
+        result = (latest.result or {}) if latest else {}
+        state = result.get('task_state') or {}
+        plan = state.get('plan') or []
+        current = next((step['text'] for step in plan if step.get('status') == 'in_progress'), '')
+        progress = ''
+        if plan:
+            done = sum(step.get('status') == 'completed' for step in plan)
+            progress = f'{done}/{len(plan)} 步已完成' + ('\n' + current if current else '')
+        snapshot = result.get('snapshot') or {}
+        files = snapshot.get('files', []) if snapshot.get('status') in ('ready', 'partial') else list(
+            dict.fromkeys(row['path'] for row in result.get('changes', [])))
+        paths = '\n'.join(files[:8])
+        if len(files) > 8:
+            paths += f'\n另有 {len(files) - 8} 个文件'
+        if snapshot.get('status') == 'partial':
+            paths = (paths + '\n' if paths else '') + '快照只覆盖部分文件'
+        if latest and '[已撤回文件修改]' in latest.activity:
+            paths = (paths + '\n' if paths else '') + '已执行撤回'
+        checks = []
+        check_labels = {'passed': '已通过', 'failed': '未通过', 'stopped': '已停止',
+                        'timeout': '超时', 'error': '未能执行', 'stale': '需重新运行', 'blocked': '尚未执行'}
+        for key, name in (('acceptance', '手动检查'), ('fixed_check', '固定检查')):
+            check = result.get(key)
+            if check:
+                outcome = 'stale' if check.get('stale') else check.get('status')
+                checks.append(f'{name} · {check_labels.get(outcome, "尚未确认")}')
+        if latest and not checks:
+            verification = latest.verification_summary(state)
+            if verification:
+                checks.append(verification)
+        values = (
+            ((Path(workspace).name or workspace) if workspace else '尚未选择文件夹') if mode else '',
+            (latest.status.get() if latest else '尚未开始项目任务') if mode else '',
+            progress,
+            '\n'.join(checks),
+            paths,
+        )
+        projection = (values, bool(workspace), latest is not None)
+        if projection == getattr(self, '_summary_projection', None):
+            return
+        self._summary_projection = projection
+        for (section, detail), value in zip(self._summary_fields, values):
+            if detail.cget('text') != value:
+                detail.configure(text=value)
+            if value and not section.winfo_manager():
+                section.grid()
+            elif not value and section.winfo_manager():
+                section.grid_remove()
+        for button, visible in ((self._summary_folder_button, bool(workspace)),
+                                (self._summary_jump_button, latest is not None)):
+            if visible and not button.winfo_manager():
+                button.grid()
+            elif not visible and button.winfo_manager():
+                button.grid_remove()
+
+    def _build_project_summary(self):
+        self.summary_content.columnconfigure(0, weight=1)
+        holder = self._summary_list = tk.Frame(self.summary_content, bg=C['surface'])
+        holder.grid(row=0, column=0, sticky='ew')
+        holder.columnconfigure(0, weight=1)
+        self._summary_fields = []
+        for row, title in ((0, '当前项目'), (2, '执行状态'), (4, '计划'), (5, '检查结果'), (6, '本轮记录的改动')):
+            section = tk.Frame(holder, bg=C['surface'])
+            section.grid(row=row, column=0, sticky='ew', pady=(self.px(8), self.px(2)))
+            label(section, title, size=10, color=C['muted']).pack(anchor='w', pady=(0, self.px(4)))
+            detail = label(section, size=10, wraplength=self.px(154), justify='left', anchor='w')
             detail.pack(fill='x')
-            detail.bind('<Configure>', lambda event: event.widget.configure(wraplength=max(80, event.width)))
-        workspace = self.project.workspace.get()
-        section('当前项目', Path(workspace).name if workspace else '尚未选择文件夹')
-        if workspace:
-            FlatButton(self.summary_content, '打开文件夹', lambda: self.open_project_folder(workspace),
-                       icon='external_link', icon_side='right', variant='ghost', height=30, font_size=10
-                       ).pack(anchor='w', pady=(5, 2))
-        cards = self.project.cards
-        latest = self.project.active or (cards[-1] if cards else None)
-        section('执行状态', latest.status.get() if latest else '发送一个目标，开始处理')
-        files = list(dict.fromkeys(row['path'] for card in cards if card.workspace == workspace
-                   for row in (card.result or {}).get('changes', [])))
-        tk.Frame(self.summary_content, height=1, bg=C['line']).pack(fill='x', pady=(14, 0))
-        section('修改过的文件', '\n'.join('▱ ' + path for path in files[-8:]) or '暂时没有修改')
-        if latest:
-            checks = latest.activity.count('退出码：0\n')
-            failures = latest.activity.count('退出码：') - checks
-            section('本轮命令结果', f'{checks} 次正常结束 · {failures} 次需检查' if checks or failures else '暂无命令结果')
-            if '[已撤回文件修改]' in latest.activity:
-                label(self.summary_content, '已执行撤回，详情见聊天记录。', size=10,
-                      color=C['muted'], wraplength=178, justify='left').pack(anchor='w', pady=(8, 0))
-        self.summary_scroll.bind_wheel(self.summary_content)
-        self.layout_chat()
-        self.root.after_idle(self.layout_chat)
+            detail.bind('<Configure>', lambda event: event.widget.configure(wraplength=max(1, event.width)))
+            self._summary_fields.append((section, detail))
+
+        self._summary_folder_button = FlatButton(holder, '打开文件夹',
+            lambda: self.open_project_folder(self.project.workspace.get()),
+            icon='external_link', icon_side='right', variant='ghost', height=30, font_size=10)
+        self._summary_folder_button.grid(row=1, column=0, sticky='w')
+        self._summary_jump_button = FlatButton(holder, '定位任务', self._jump_to_project_card,
+            icon='chevron_right', icon_side='right', variant='ghost', height=30, font_size=10)
+        self._summary_jump_button.grid(row=3, column=0, sticky='w')
+        self.summary_content.bind('<Configure>', self._fit_project_summary, add='+')
+        self.summary_scroll.bind_wheel(holder)
+        from session_details_view import SessionDetailsSections
+        from sidebar_file_preview import SidebarFilePreview
+
+        self._detail_sections = SessionDetailsSections(holder, self._open_session_detail,
+                                                        self.summary_scroll.bind_wheel, self._fit_project_summary,
+                                                        add_files=self.add_sidebar_files)
+        self._detail_sections.grid(row=7, column=0, sticky='ew')
+        self._detail_sections.grid_remove()
+        self._sidebar_preview = SidebarFilePreview(self.summary_content, self, self._close_sidebar_preview)
+        self._sidebar_preview.grid(row=1, column=0, sticky='ew')
+        self._sidebar_preview.grid_remove()
+        self.summary_scroll.bind_wheel(self._sidebar_preview)
+
+    def _fit_project_summary(self, _event=None):
+        if not self.project_summary.winfo_manager() or self._project_drawer:
+            return
+        height = min(max(80, self.pages[0].winfo_height() - 28),
+                     self.summary_content.winfo_reqheight() + self.px(40))
+        if str(height) != self.project_summary.place_info().get('height'):
+            self.project_summary.place_configure(height=height)
+
+    def _jump_to_project_card(self):
+        card = self._summary_task
+        if card in self.project.cards and card.frame.winfo_exists():
+            self.chat_scroll.scroll(str(card.frame))
+
+    def _open_session_detail(self, group, row, anchor):
+        if group == 'files':
+            self.show_sidebar_preview(row['path'], row['title'])
+        elif group == 'sources':
+            import webbrowser
+            from agent_web import _parse_url
+
+            try:
+                url, _, _ = _parse_url(row['url'])
+                if not webbrowser.open(url):
+                    self.status.set('无法打开网页，请检查默认浏览器。')
+            except (KeyError, OSError, ValueError, webbrowser.Error):
+                self.status.set('无法打开这条网页来源。')
+        elif group == 'deliverables':
+            from deliverables_panel import open_receipt
+            from project_deliverables import task_check
+
+            receipt = row['receipt']
+            if receipt.get('workspace'):
+                card = next((card for card in self.project.cards if card.assistant_index == row['turn']), None)
+                if card is not None:
+                    receipt = {**receipt, 'project_result': task_check(card.result or {})}
+            return open_receipt(self, receipt, anchor, sidebar_preview=True)
+        elif group == 'subagents':
+            card = next((card for card in self.project.cards if card.assistant_index == row['turn']), None)
+            if card is not None:
+                if self._project_drawer:
+                    self.toggle_project_details()
+                if not card.expanded:
+                    card.toggle()
+                self.chat_scroll.scroll(str(card.frame))
 
     def open_project_folder(self, folder):
         try:
@@ -1007,6 +1441,7 @@ class ClientApp(ExistingActions):
         return True
 
     def _replace_draft_text(self, value):
+        self.composer_recall.reset()
         self.input.delete('1.0', 'end')
         if value:
             self.input.insert('1.0', value)
@@ -1015,7 +1450,7 @@ class ClientApp(ExistingActions):
         self.update_placeholder()
         self._schedule_composer_size()
 
-    def _refresh_draft_attachments(self):
+    def _refresh_draft_attachments(self, *, refresh_sidebar=True):
         names = []
         for title, path in (('图片', self.image_path), ('CSV', self.skill_file)):
             if path:
@@ -1028,6 +1463,12 @@ class ClientApp(ExistingActions):
             self.attachment_bar.pack_forget()
         self._sync_send_button()
         self._schedule_composer_size()
+        paths = tuple(path for path in (self.image_path, self.skill_file) if path)
+        if paths != self._detail_draft_files:
+            self._detail_draft_files = paths
+            if refresh_sidebar:
+                self.invalidate_session_details()
+                self.refresh_project_summary()
 
     def _restore_draft(self, identity, draft):
         text, self.image_path, self.skill_file, skill_id = draft
@@ -1038,17 +1479,29 @@ class ClientApp(ExistingActions):
         self.draft_session_id = identity
         self.draft_ai_id = self.ai_id
         self._replace_draft_text(text)
-        self._refresh_draft_attachments()
+        self._refresh_draft_attachments(refresh_sidebar=False)
         self._saved_draft = (text, self.image_path, self.skill_file, self.skill.get())
 
     def clear_submitted_draft(self):
         """Reset the editor after the message and draft consumption commit together."""
+        from sidebar_file_preview import merge_paths
+
+        first_send = self.session_id and self.draft_session_id is None
+        draft_paths = self._sidebar_paths(None) if first_send else ()
+        submitted_paths = merge_paths(self.image_path, self.skill_file, *draft_paths)
+        if self.session_id and submitted_paths:
+            paths = merge_paths(*submitted_paths, *self._sidebar_paths(self.session_id))
+            if self._save_sidebar_paths(self.session_id, paths) and draft_paths:
+                self._save_sidebar_paths(None, ())
         self._cancel_draft_save()
         self.draft_session_id = self.session_id
         self.draft_ai_id = self.ai_id
         self._replace_draft_text('')
         self.image_path = self.skill_file = None
         self._refresh_draft_attachments()
+        if submitted_paths:
+            self.invalidate_session_details()
+            self.refresh_project_summary()
         self._saved_draft = ('', None, None, self.skill.get())
 
     def fill_prompt(self, text):
@@ -1081,6 +1534,132 @@ class ClientApp(ExistingActions):
 
     def attachment_menu(self):
         return self._show_conversation_popover(self.add_button, '附件与媒体', attachment_options, icon='plus')
+
+    def choose_attachment(self, *, office_only=False):
+        if self.busy:
+            return
+        from attachment_preview import ALL_FILE_FILTER, FILE_FILTERS, OFFICE_FILE_FILTER
+
+        filters = [OFFICE_FILE_FILTER, ALL_FILE_FILTER] if office_only else FILE_FILTERS
+        selected = filedialog.askopenfilename(parent=self.root, title='选择要预览的文件', filetypes=filters)
+        if not selected:
+            return
+        path = Path(selected)
+        identity = (self.ai_id, self.session_id)
+
+        def show_preview():
+            if not self._closing and self.current_page == 0 and identity == (self.ai_id, self.session_id):
+                return self._open_attachment_preview(self.add_button, (('文件', path),),
+                                                     add=lambda result: self._apply_attachment_preview(identity, result))
+
+        if self.current_page == 0:
+            return show_preview()
+        self.select_page(0)
+        self.root.after_idle(show_preview)
+
+    def preview_draft_attachments(self):
+        files = tuple((name, Path(path)) for name, path in (('图片', self.image_path), ('CSV', self.skill_file)) if path)
+        if files:
+            return self._open_attachment_preview(self.preview_attachments_button, files)
+
+    def _open_attachment_preview(self, anchor, files, *, add=None):
+        from attachment_preview_panel import AttachmentPreview
+
+        previous = getattr(self, '_attachment_preview', None)
+        if previous is not None:
+            previous.destroy()
+        panel = self._attachment_preview = AttachmentPreview(self.root, files, add=add)
+        panel.open(anchor)
+        return panel
+
+    def _apply_attachment_preview(self, identity, result):
+        if self.busy or self.current_page != 0 or identity != (self.ai_id, self.session_id):
+            return
+        if result.can_insert_text:
+            self.fill_prompt(result.draft_text())
+        elif result.can_attach_image:
+            self.image_path = str(result.path)
+            if self.backend != 'local' or not self.manager.catalog.get(self.selected_model, {}).get('supports_vision'):
+                self.chat_hint.set('发送图片前，请在输入框旁切换到本地看图模型。')
+            self._refresh_draft_attachments()
+            self._schedule_draft_save()
+            self.input.focus_set()
+
+    def _quick_action_key(self, event):
+        if (self.current_page == 0 and key_modifiers(event) in (0, SHIFT)
+                and shortcut_available(event, self.root)
+                and self.input.compare('1.0', '==', 'end-1c')):
+            self.root.after_idle(self._open_typed_quick_actions)
+
+    def _open_typed_quick_actions(self):
+        if (not self._closing and self._composer_has_focus()
+                and self.input.get('1.0', 'end-1c') == '/'):
+            self.open_quick_actions(draft_marker=(self.ai_id, self.session_id))
+
+    def open_quick_actions(self, *, draft_marker=None):
+        if self.current_page != 0 or self._closing:
+            return False
+        return self._show_conversation_popover(self.input, '快捷操作', quick_action_options,
+            build_args=(draft_marker,), search='搜索操作', width=440,
+            empty_message='没有找到该操作', compact=True)
+
+    def run_quick_action(self, command, draft_marker):
+        if self.current_page != 0:
+            return
+        if draft_marker is not None:
+            if (draft_marker != (self.ai_id, self.session_id)
+                    or self.input.get('1.0', 'end-1c') != '/'):
+                return
+            self.input.delete('1.0', 'end-1c')
+            self._draft_text_changed()
+        return command()
+
+    def _project_file_key(self, event):
+        if not (self.project.enabled.get() and self.project.workspace.get().strip()
+                and shortcut_available(event, self.root)) or self.input.tag_ranges('sel'):
+            return
+        before = self.input.get('insert -1c', 'insert')
+        if before and before.isascii() and (before.isalnum() or before in '._+-@'):
+            return  # Keep ordinary addresses and identifiers as text.
+        self.root.after_idle(self._open_typed_project_reference)
+
+    def _open_typed_project_reference(self):
+        if self._closing or not self._composer_has_focus():
+            return
+        start, end = self.input.index('insert -1c'), self.input.index('insert')
+        if self.input.get(start, end) == '@':
+            self.open_project_files((start, end))
+
+    def open_project_files(self, typed_range=None):
+        workspace = self.project.workspace.get().strip()
+        if self.current_page != 0 or not self.project.enabled.get() or not workspace:
+            return None
+        owner = self.ai_id, self.session_id, workspace
+        start, end = typed_range or (self.input.index('insert'),) * 2
+
+        def choose(path):
+            from project_file_picker import file_reference
+
+            if (self.current_page != 0 or not self.project.enabled.get()
+                    or owner != (self.ai_id, self.session_id, self.project.workspace.get().strip())
+                    or (typed_range and self.input.get(start, end) != '@')):
+                return
+            before = self.input.get(start + ' -1c', start)
+            after = self.input.get(end, end + ' +1c')
+            prefix = ' ' if before and not before.isspace() else ''
+            suffix = ' ' if end == self.input.index('end-1c') or not after.isspace() else ''
+            self.input.mark_set('insert', start)
+            self.input.replace(start, end, prefix + file_reference(path) + suffix)
+            self.input.focus_set()
+            self.input.see('insert')
+
+        previous = getattr(self, '_conversation_popover', None)
+        if previous is not None:
+            previous[2].destroy()
+        panel = ProjectFilePopover(self.root, workspace, choose)
+        self._conversation_popover = (self.input, None, panel)
+        panel.open(self.input)
+        return panel
 
     def mode_changed(self):
         if self.tool_mode.get() and self.project.enabled.get():
@@ -1139,11 +1718,16 @@ class ClientApp(ExistingActions):
     def model_menu(self):
         online_ready = self.backend != 'api' and self.api_settings.public()['key_available']
         api_action = self.enable_api if online_ready else self.open_composer_api
+        recommendation = RECOMMENDED_CHAT_MODEL_ID
         footer_actions = (
             ('online-search', '联网搜索模型', 'globe', self.open_model_search, True),
             ('api-settings', '切换到 API' if online_ready else '配置 API', 'settings',
              lambda _: api_action(), not self.busy),
         )
+        if not self.manager.ready(recommendation):
+            name = model_name(self.manager.catalog, recommendation)
+            footer_actions = (('recommended-model', f'下载 {name}', 'download',
+                               lambda _: self.show_capabilities('models'), not self.busy), *footer_actions)
         return self._show_conversation_popover(
             self.model_button, '选择本机模型', model_options, icon='grid',
             subtitle='从已下载的模型中选择。', search='筛选本机模型',
@@ -1338,36 +1922,19 @@ class ClientApp(ExistingActions):
             panel.update_usage(self._session_context_usage.get(identity))
 
     def refresh_recent(self):
-        self.recent_rows = self.sessions.recent(agent_id=self.ai_id)
+        self._sidebar_rows = self.sessions.sidebar_rows(self.ai_id, active_id=self.session_id)
+        archived = self.sessions.archived_rows(self.ai_id, active_id=self.session_id)
+        self.recent_rows = [(identity, title) for identity, title, _, _ in self._sidebar_rows]
+        titles = {identity: title for identity, title, _, _ in archived}
+        self._active_chat_archived = self.session_id in titles
+        titles.update(self.recent_rows)
+        self._conversation_titles = titles
         if hasattr(self, 'page_title') and self.current_page == 0:
-            self.page_title.set(dict(self.recent_rows).get(self.session_id, '新对话'))
-        for child in self.recent_area.body.winfo_children():
-            child.destroy()
-        if not self.recent_rows:
-            label(self.recent_area.body, '暂无对话', size=9, color=C['muted']).pack(anchor='w', padx=9, pady=(6, 0))
-        projects, chats = {}, []
-        for identity, title in self.recent_rows:
-            folder = self.sessions.project_settings(identity).get('workspace')
-            if folder:
-                projects.setdefault(folder, []).append((identity, title))
-            else:
-                chats.append((identity, title))
-        def conversation(identity, title, indent=False):
-            button = FlatButton(self.recent_area.body, title, lambda i=identity: self.choose_session(i),
-                                variant='selected' if identity == self.session_id else 'ghost', anchor='w', height=36, font_size=10)
-            button.pack(fill='x', pady=1, padx=(8 if indent else 0, 0))
-        if projects:
-            label(self.recent_area.body, '项目工作区', size=9, color=C['muted']).pack(anchor='w', padx=13, pady=(9, 6))
-        for folder, rows in projects.items():
-            FlatButton(self.recent_area.body, Path(folder).name, lambda i=rows[0][0]: self.choose_session(i),
-                icon='folder', variant='ghost', anchor='w', height=36, font_size=10).pack(fill='x', pady=(6, 2))
-            for identity, title in rows:
-                conversation(identity, title, True)
-        if chats:
-            label(self.recent_area.body, '默认工作区', size=9, color=C['muted']).pack(anchor='w', padx=13, pady=(9, 6))
-        for identity, title in chats:
-            conversation(identity, title)
-        self.recent_area.bind_wheel(self.recent_area.body)
+            title = titles.get(self.session_id, '新对话')
+            if self.page_title.get() != title:
+                self.page_title.set(title)
+        self.sidebar.refresh(self._sidebar_rows, archived)
+        self._sync_archive_badge()
 
     def new_conversation(self):
         if self.busy:
@@ -1376,14 +1943,32 @@ class ClientApp(ExistingActions):
         if self.load_conversation(None):
             self.select_page(0)
 
-    def choose_session(self, identity):
+    def choose_session(self, identity, *, message_index=None, message_query=''):
         if self.busy:
             self.status.set('先停止当前回答，再切换对话。')
             return
-        if self.load_conversation(identity):
-            self.select_page(0)
+        if not self.load_conversation(identity, message_index=message_index):
+            return
+        self.select_page(0)
+        if message_index is not None:
+            marker = self._search_jump = object()
+            self.root.after_idle(self._jump_to_message, marker, message_query)
 
-    def load_conversation(self, identity, *, agent_id=None):
+    def _jump_to_message(self, marker, query):
+        text = self.transcript
+        if (self.current_page != 0 or self._search_jump is not marker
+                or 'search-message-start' not in text.mark_names()):
+            return
+        start, end = 'search-message-start', 'search-message-end'
+        length = tk.IntVar(self.root)
+        match = text.search(query, start, stopindex=end, exact=True, nocase=True, count=length) if query else ''
+        if match:
+            text.tag_add('search-hit', match, f'{match} + {length.get()} chars')
+        self.chat_scroll.scroll(match or start)
+        text.mark_unset(start, end)
+        self._search_jump = None
+
+    def load_conversation(self, identity, *, agent_id=None, message_index=None):
         self._close_active_popover()
         if not self.flush_draft():
             return False
@@ -1394,6 +1979,7 @@ class ClientApp(ExistingActions):
             profile = self.sessions.ai_profile(target_ai)
             knowledge = self.knowledge_for_ai(target_ai)
             draft = self.sessions.draft(identity, agent_id=target_ai)
+            followups = self.sessions.followups(identity, agent_id=target_ai)
             history = self.sessions.messages(identity) if identity else []
             reasoning_rows = self.sessions.reasoning(identity) if identity else {}
             memory_notices = self.sessions.memory_notices(identity) if identity else {}
@@ -1420,6 +2006,15 @@ class ClientApp(ExistingActions):
             if self.trainer is not None:
                 self.trainer.switch_knowledge(knowledge)
         self.session_id = identity
+        self._details_cache = {}
+        self._office_receipts = ()
+        self._followups = followups
+        if changed_conversation:
+            self._armed_followups = None
+            self._close_sidebar_preview()
+            if hasattr(self, '_detail_sections'):
+                self._detail_sections.refresh({}, identity)
+                self._detail_sections.grid_remove()
         self.chat_scroll.reset()
         self.history = history
         self.last_episode = None
@@ -1433,40 +2028,58 @@ class ClientApp(ExistingActions):
         except (sqlite3.Error, OSError, ValueError):
             logging.exception('Could not load Office file receipts')
             office_rows = {}
+        self._office_receipts = tuple(receipt for receipts in office_rows.values() for receipt in receipts)
         self._plain_reasoning_current = None
+        self._clear_plain_wait()
         for wrapper, panel in self._reasoning_views:
             wrapper.destroy()
         self._reasoning_views.clear()
+        self._search_jump = None
+        self.transcript.mark_unset('search-message-start', 'search-message-end')
+        self.transcript.tag_remove('search-hit', '1.0', 'end')
         self.write(self.transcript, '')
         for index, message in enumerate(self.history):
-            if message['role'] == 'user':
+            user_message = message['role'] == 'user'
+            if user_message:
                 self.append_heading('你', 'user', prompt=message['content'])
+            else:
+                self.append_heading(self.ai_profile['name'], 'assistant')
+                notice, mark = memory_notices.get(index), None
+                if index in project_rows:
+                    card = self.project.restore(project_rows[index])
+                    notice, mark = card.result.get('memory_notice'), card.answer_mark
+                elif index in reasoning_rows:
+                    panel = self._mount_reasoning_view()
+                    panel.set_text(reasoning_rows[index])
+                    panel.finish()
+                content = message['content']
+                if notice is None and (suffix := LEGACY_MEMORY_NOTICE.search(content.rstrip('\r\n'))):
+                    content = content[:suffix.start()]
+                self.last_answer = content
+                self.start_answer(mark)
+            if index == message_index:
+                self.transcript.mark_set('search-message-start', 'end-1c')
+                self.transcript.mark_gravity('search-message-start', 'left')
+            if user_message:
                 self.write(self.transcript, message['content'] + '\n\n', True)
-                continue
-            self.append_heading(self.ai_profile['name'], 'assistant')
-            notice, mark = memory_notices.get(index), None
-            if index in project_rows:
-                card = self.project.restore(project_rows[index])
-                notice, mark = card.result.get('memory_notice'), card.answer_mark
-            elif index in reasoning_rows:
-                panel = self._mount_reasoning_view()
-                panel.set_text(reasoning_rows[index])
-                panel.finish()
-            content = message['content']
-            if notice is None and (suffix := LEGACY_MEMORY_NOTICE.search(content.rstrip('\r\n'))):
-                content = content[:suffix.start()]
-            self.last_answer = content
-            self.start_answer(mark)
-            self.finish_answer(content)
-            render_office_deliveries(self, index, office_rows.get(index))
+            else:
+                self.finish_answer(content)
+            if index == message_index:
+                self.transcript.mark_set('search-message-end', 'end-1c')
+                self.transcript.mark_gravity('search-message-end', 'left')
+            if not user_message:
+                render_office_deliveries(self, index, office_rows.get(index))
         if identity and self.project.cards:
             last_card = self.project.cards[-1]
             if last_card.assistant_index == len(self.history) - 1:
                 self.set_context_usage(identity, (last_card.result or {}).get('context_usage'))
         self.update_placeholder()
         self.refresh_recent()
+        self.invalidate_session_details()
         self.layout_chat()
+        self.refresh_project_summary()
         self.format_transcript()
+        self._sync_send_button()
         self.refresh_ai_identity()
         self._refresh_memory_activity()
         if changed_conversation and self.pages[0].winfo_viewable():
@@ -1475,33 +2088,36 @@ class ClientApp(ExistingActions):
 
     def _mount_reasoning_view(self, index='end-1c'):
         from reasoning_view import ReasoningPanel
-        wrapper = tk.Frame(self.transcript, bg=C['bg'])
-        panel = ReasoningPanel(wrapper, on_resize=self._resize_reasoning_views, compact=True)
-        panel.pack(fill='x')
+        width = max(180, self.transcript.winfo_width() - 28)
+        wrapper = tk.Frame(self.transcript, bg=C['bg'], width=width, height=7)
+        panel = ReasoningPanel(wrapper, compact=True)
+        # Place fixes the width but leaves the panel at its requested height.
+        # Its configure event sizes only this embedded window after Tk lays it out.
+        panel.place(x=0, y=0, relwidth=1)
+
+        def fit_height(event):
+            height = event.height + 6
+            if int(wrapper.cget('height')) != height:
+                wrapper.configure(height=height)
+                self.chat_scroll.changed()
+
+        panel.bind('<Configure>', fit_height, add='+')
         self._reasoning_views.append((wrapper, panel))
         self.transcript.configure(state='normal')
         position = self.transcript.index(index)
         self.transcript.window_create(position, window=wrapper)
         self.transcript.insert(position + ' + 1 chars', '\n')
         self.transcript.configure(state='disabled')
-        self._resize_reasoning_views()
         self.chat_scroll.changed(content=True)
         return panel
 
     def _resize_reasoning_views(self):
-        if self._reasoning_resizing or self._closing:
+        width = max(180, self.transcript.winfo_width() - 28)
+        if width == self._reasoning_width or self._closing:
             return
-        self._reasoning_resizing = True
-        try:
-            width = max(180, self.transcript.winfo_width() - 28)
-            for wrapper, panel in self._reasoning_views:
-                if wrapper.winfo_exists():
-                    wrapper.pack_propagate(False)
-                    wrapper.configure(width=width)
-                    wrapper.update_idletasks()
-                    wrapper.configure(height=panel.winfo_reqheight() + 6)
-        finally:
-            self._reasoning_resizing = False
+        self._reasoning_width = width
+        for wrapper, _ in self._reasoning_views:
+            wrapper.configure(width=width)
         self.chat_scroll.changed()
 
     def _show_plain_reasoning(self, text):
@@ -1511,11 +2127,14 @@ class ClientApp(ExistingActions):
             self._plain_reasoning_buffer = (self._plain_reasoning_buffer + text)[:24000]
             if not self._plain_reasoning_buffer.strip():
                 return
+            self._clear_plain_wait()
             self._plain_reasoning_current = self._mount_reasoning_view('reasoning_insert')
             self._plain_reasoning_current.append(self._plain_reasoning_buffer)
             self._plain_reasoning_buffer = ''
         else:
             self._plain_reasoning_current.append(text)
+        if self.generation_cancel.is_set():
+            self._plain_reasoning_current.finish()
         self.chat_scroll.changed(content=True)
 
     def _show_plain_activity(self, event):
@@ -1598,17 +2217,41 @@ class ClientApp(ExistingActions):
         self.transcript.configure(state='disabled')
         self.chat_scroll.changed(content=True)
 
-    def start_answer(self, mark=None):
-        self.append_heading('回答', 'answer_heading')
+    def start_answer(self, mark=None, *, title='回答', thinking=False):
+        self.append_heading(title, 'answer_heading')
+        if thinking:
+            pulse = self._plain_wait_pulse = ActivityPulse(self.transcript, bg=C['bg'], color=C['accent'],
+                                                          muted=C['line'], scale=text_scale(self.root))
+            self.transcript.configure(state='normal')
+            try:
+                self.transcript.window_create('end-2c', window=pulse, padx=self.px(7))
+            finally:
+                self.transcript.configure(state='disabled')
+            pulse.start()
         if mark is not None:
             self.transcript.mark_set(mark, 'end-1c')
             self.transcript.mark_gravity(mark, 'left')
+
+    def _clear_plain_wait(self):
+        pulse, self._plain_wait_pulse = self._plain_wait_pulse, None
+        if pulse is not None and pulse.winfo_exists():
+            pulse.destroy()
+
+    def _show_plain_answer_title(self):
+        self._clear_plain_wait()
+        text = self.transcript
+        start = 'plain_answer_start -1 lines linestart'
+        end = 'plain_answer_start -1 lines lineend'
+        if text.get(start, end) != '回答':
+            text.replace(start, end, '回答', 'answer_heading')
 
     def finish_answer(self, content, *, memory_notice='', streamed=False):
         text = self.transcript
         content = content.strip('\r\n')
         text.configure(state='normal')
         try:
+            if streamed:
+                self._show_plain_answer_title()
             if streamed and self.streamed != content:
                 text.delete('plain_answer_start', 'end-1c')
             if not streamed or self.streamed != content:
@@ -1631,6 +2274,16 @@ class ClientApp(ExistingActions):
             self.status.set(self.trainer.status.get())
             return
         super().stop_generation()
+        if self.busy:
+            self._armed_followups = None
+            self._sync_send_button()
+            if self.pending_chat:
+                self._clear_plain_wait()
+                if self._plain_reasoning_current is not None:
+                    self._plain_reasoning_current.finish()
+                self.chat_hint.set(self.status.get())
+            elif self.project.active is not None:
+                self.project.active.stop_analysis()
 
     def _choose_memory_to_correct(self, message, choices):
         owner = (self.ai_id, self.session_id)
@@ -1647,7 +2300,7 @@ class ClientApp(ExistingActions):
             return (('', [ActionOption(row['id'], row['title'], row['content'][:250], 'memory',
                                        lambda current=row: choose(current)) for row in choices]),)
 
-        self._show_conversation_popover(self.memory_button, '选择要更正的记忆', options, icon='edit',
+        self._show_conversation_popover(self.send_button, '选择要更正的记忆', options, icon='edit',
                                        subtitle='找到多条可能的记录，选择一条后保存更正。')
 
     def undo_memory_correction(self):
@@ -1709,11 +2362,13 @@ class ClientApp(ExistingActions):
         except (OSError, ValueError):
             self.status.set('无法打开 Markdown 文件，请检查数据目录和默认编辑器。')
 
-    def send_chat(self, *, correction_target=None, review_requested=False):
+    def send_chat(self, *, correction_target=None, review_requested=False, followup=None):
         if self.busy:
             self.chat_hint.set(BUSY_DRAFT_HINT)
             return
         if self.project.enabled.get():
+            if followup is not None:
+                return self.project.send(followup=followup)
             self.project.send()
             return
         skill_id = self.skill.get()
@@ -1729,7 +2384,7 @@ class ClientApp(ExistingActions):
             self.chat_hint.set('已选 CSV 仍保留。请使用智能助手并开启自动工具、移除图片，'
                                '或选择“表格统计”；不需要表格时可在 + 菜单移除。')
             return
-        raw_message = self.input.get('1.0', 'end-1c')
+        raw_message = self.input.get('1.0', 'end-1c') if followup is None else followup[1]
         message = raw_message.strip()
         if skill_id == 'csv_summary':
             if not skill_file:
@@ -1749,7 +2404,10 @@ class ClientApp(ExistingActions):
                 if correction is not None and correction_target is None:
                     candidates = correction_candidates(self.personal_memory, correction, agent_id=self.ai_id)
                     if len(candidates) > 1:
-                        self._choose_memory_to_correct(raw_message, candidates)
+                        if followup is None:
+                            self._choose_memory_to_correct(raw_message, candidates)
+                        else:
+                            self.chat_hint.set('这条排队消息涉及多条记忆，请说明要更正哪一条。')
                         return
                     correction_target = next(iter(candidates), None)
             except (sqlite3.Error, OSError, ValueError):
@@ -1764,6 +2422,8 @@ class ClientApp(ExistingActions):
             direct_tool, use_api = True, False
         elif (skill_id == 'general' and not self.image_path and not self.tool_mode.get()
               and self.project.assistant_enabled.get() and not review_requested):
+            if followup is not None:
+                return self.project.send(assistant=True, followup=followup)
             self.project.send(assistant=True)
             return
         if use_api:
@@ -1800,16 +2460,22 @@ class ClientApp(ExistingActions):
         try:
             identity = self.session_id or self.sessions.create(agent_id=ai_id)
             self.project.save_settings(session_id=identity)
-            self.sessions.append(identity, 'user', message, draft_from=self.draft_session_id,
-                                 draft_agent_id=self.draft_ai_id)
-            self.sessions.set('client_ai_session:' + ai_id, identity)
+            if followup is None:
+                self.sessions.append(identity, 'user', message, draft_from=self.draft_session_id,
+                                     draft_agent_id=self.draft_ai_id)
+                self.sessions.set('client_ai_session:' + ai_id, identity)
+            else:
+                self.sessions.append(identity, 'user', message, followup_id=followup[0])
         except (sqlite3.Error, OSError, ValueError):
-            self.status.set('消息未能保存，草稿仍保留。请检查数据目录后重试。')
+            self.status.set('消息未能保存，草稿仍保留。' if followup is None else '未能发送排队消息。')
             return
         self.session_id = identity
-        self.chat_scroll.jump_to_latest()
         self.set_context_usage(identity, None)
-        self.clear_submitted_draft()
+        if followup is None:
+            self.chat_scroll.jump_to_latest()
+            self.clear_submitted_draft()
+        else:
+            self._followup_submitted(followup[0])
         self.pending_chat, self.streamed = identity, ''
         self.last_episode, self.last_tool_result = None, None
         self.history.append({'role': 'user', 'content': message})
@@ -1821,21 +2487,32 @@ class ClientApp(ExistingActions):
         self._plain_reasoning_buffer = ''
         self.transcript.mark_set('reasoning_insert', 'end-1c')
         self.transcript.mark_gravity('reasoning_insert', 'left')
-        self.start_answer('plain_answer_start')
+        title = '正在更正记忆' if correction is not None else '正在执行本机技能' if direct_tool else '正在准备回答'
+        self.start_answer('plain_answer_start', title=title + '…' if direct_tool else title,
+                          thinking=not direct_tool)
         self.layout_chat()
         self.refresh_recent()
-        self.chat_hint.set('正在准备回答…')
+        self.chat_hint.set('')
         started = time.monotonic()
         shown_seconds = None
 
         def token(value):
             nonlocal shown_seconds
-            visible = value if self.streamed.strip('\r\n') else value.lstrip('\r\n')
+            has_answer = bool(self.streamed.strip('\r\n'))
+            visible = value if has_answer else value.lstrip('\r\n')
             self.streamed += value
             if visible:
+                if not has_answer:
+                    if self._plain_reasoning_current is not None:
+                        self._plain_reasoning_current.finish()
+                    self.transcript.configure(state='normal')
+                    try:
+                        self._show_plain_answer_title()
+                    finally:
+                        self.transcript.configure(state='disabled')
                 self.write(self.transcript, visible, True)
             elapsed = int(time.monotonic() - started)
-            if elapsed != shown_seconds:
+            if elapsed != shown_seconds and not self.generation_cancel.is_set():
                 shown_seconds = elapsed
                 self.chat_hint.set('正在回答…' if elapsed == 0 else f'正在回答 · {elapsed} 秒')
         def work():
@@ -1949,8 +2626,9 @@ class ClientApp(ExistingActions):
                 self.memories.refresh()
             if not direct_tool:
                 self.refresh_model_state()
-        title = '正在更正记忆' if correction is not None else '正在执行本机技能' if direct_tool else '正在准备回答'
+            return bool(self.last_answer.strip())
         self.submit(title, work, done, cancellable=not direct_tool)
+        return True
 
     def open_project_assistant(self):
         self.project.set_mode(True)
@@ -2052,20 +2730,24 @@ class ClientApp(ExistingActions):
         return right
 
     def refresh_capabilities(self):
-        self.manager.refresh_trained_models()
+        online_search = self.cap_section == 'hf-models'
+        if not online_search:
+            self.manager.refresh_trained_models()
+            self.package_rows = {row['id']: row for row in self.manager.list_packages()}
         for widget in self.cap_cards.winfo_children():
             if widget is self.hf_model_panel:
-                widget.pack_forget()
+                if not online_search:
+                    widget.pack_forget()
             else:
                 widget.destroy()
-        self.package_rows = {row['id']: row for row in self.manager.list_packages()}
         for section, button in self.cap_tabs.items():
             button.configure(variant='selected' if section == self.cap_section else 'ghost')
         if self.downloading:
-            self.download_panel.pack(fill='x', pady=(12, 8), after=self.cap_cards)
+            placement = {'before' if online_search else 'after': self.cap_cards}
+            self.download_panel.pack(fill='x', pady=(12, 8), **placement)
         else:
             self.download_panel.pack_forget()
-        if self.cap_section == 'hf-models':
+        if online_search:
             self.hf_model_panel.pack(fill='x')
             self.hf_model_panel.sync_busy()
         elif self.cap_section == 'skills':
@@ -2239,9 +2921,60 @@ class ClientApp(ExistingActions):
 
     def save_skin(self, event=None):
         choice = CLIENT_SKINS.get(self.skin_choice.get())
-        if choice:
+        if choice is None:
+            return
+        try:
             self.sessions.set('client_theme', choice)
-            self.skin_notice.set('已保存「' + self.skin_choice.get() + '」。重新打开 Free AI 后生效。')
+        except (OSError, sqlite3.Error):
+            self.skin_choice.set(next(name for name, value in CLIENT_SKINS.items() if value == self.theme_preference))
+            self.skin_notice.set('皮肤设置未能保存。')
+            return
+        self.theme_preference = choice
+        self._sync_skin_preference()
+
+    def _sync_skin_preference(self):
+        if self.theme_preference == 'system':
+            self._apply_skin(self._system_theme_watcher.start())
+        else:
+            self._system_theme_watcher.stop()
+            self._apply_skin(self.theme_preference)
+
+    def _apply_skin(self, theme):
+        if theme != self.theme:
+            self.theme = theme
+            apply_theme(self.root, theme, palette=self._appearance_palette(theme))
+            self._sync_skin_decorations()
+        if self.theme_preference == 'system':
+            self.skin_notice.set('当前为深色' if theme == 'dark' else '当前为浅色')
+        else:
+            self.skin_notice.set('')
+
+    def _appearance_palette(self, theme):
+        base = {'light': CLIENT_LIGHT_COLORS, 'dark': DARK_COLORS, 'cyberpunk': CYBER_COLORS}[theme]
+        return accent_palette(base, theme, self.accent_preference)
+
+    def save_accent(self, _event=None):
+        choice = ACCENT_CHOICES.get(self.accent_choice.get())
+        if choice is None or choice == self.accent_preference:
+            return
+        try:
+            self.sessions.set('client_accent', choice)
+        except (OSError, sqlite3.Error):
+            self.accent_choice.set(next(name for name, value in ACCENT_CHOICES.items() if value == self.accent_preference))
+            self.status.set('强调色设置未能保存。')
+            return
+        self.accent_preference = choice
+        apply_theme(self.root, self.theme, palette=self._appearance_palette(self.theme))
+
+    def _sync_skin_decorations(self):
+        if self.theme == 'cyberpunk':
+            self._header_circuit.pack(fill='x', padx=24, pady=(0, 2), after=self.header)
+            self._hero_grid.place(x=0, y=0, relwidth=1, relheight=1)
+            self._hero_grid.tk.call('lower', self._hero_grid._w)
+            paint_circuit(self._header_circuit)
+        else:
+            self._header_circuit.pack_forget()
+            self._hero_grid.place_forget()
 
     def open_model_folder(self):
         try:
@@ -2310,8 +3043,10 @@ class ClientApp(ExistingActions):
         if self.busy:
             return
         self.busy, self.cancellable = True, cancellable
-        self._sync_task_controls()
         self.generation_cancel.clear()
+        self._sync_task_controls()
+        if self.sidebar.activity_view and self._conversation_task_running():
+            self.refresh_recent()
         self.status.set('' if self.pending_chat and self.current_page == 0 else title + '…')
         def worker():
             try:
@@ -2353,6 +3088,7 @@ class ClientApp(ExistingActions):
                 if kind == 'update':
                     handler(payload)
                 else:
+                    refresh_activity = self.sidebar.activity_view and self._conversation_task_running()
                     self.busy = False
                     self._sync_task_controls()
                     if kind == 'error':
@@ -2362,15 +3098,23 @@ class ClientApp(ExistingActions):
                         if self.pending_chat:
                             self.save_interrupted_answer(reason)
                         self.refresh_model_state()
+                        self._send_queued_followup(succeeded=False)
                     else:
                         self.status.set('')
-                        handler(payload)
+                        outcome = handler(payload)
+                        self._send_queued_followup(succeeded=outcome is True and not self.generation_cancel.is_set())
                     self.update_placeholder()
+                    self._sync_send_button()
+                    if refresh_activity:
+                        self.refresh_recent()
                 if time.monotonic() >= deadline:
                     break
             flush_stream()
         except Exception:
             logging.exception('Client task update failed')
+            if self._armed_followups is not None:
+                self._armed_followups = None
+                self._sync_send_button()
             self.status.set('处理任务反馈时发生错误，请查看运行记录。')
         finally:
             if not self._closing:
@@ -2388,9 +3132,12 @@ class ClientApp(ExistingActions):
             return
         if self.busy:
             self.generation_cancel.set()
+            self._armed_followups = None
+            self._sync_send_button()
             self.status.set('正在停止，请稍候再关闭。')
             return
         self._closing = True
+        self._system_theme_watcher.stop()
         self.chat_outline.dispose()
         self.chat_scroll.dispose()
         self.memory_automation.dispose()

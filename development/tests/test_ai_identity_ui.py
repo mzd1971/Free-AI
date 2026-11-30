@@ -83,11 +83,14 @@ class NativeAIIdentityScenario(unittest.TestCase):
     def draft(self):
         return self.app.input.get('1.0', 'end-1c')
 
+    def open_identity_settings(self):
+        self.app.select_page(2)
+        self.app.settings_panel.select_category('general')
+        self.update()
+
     def identities(self):
         app = self.app
-        if not app.sidebar.winfo_manager():
-            app.sidebar_button.invoke()
-            self.update()
+        self.open_identity_settings()
         self.root.focus_force()
         self.assertTrue(app.ai_button.winfo_viewable())
         app.ai_button.invoke()
@@ -155,6 +158,7 @@ class NativeAIIdentityScenario(unittest.TestCase):
         self.assertEqual(len({first, second, 'freeai'}), 3)
         self.select_ai(first)
         first_knowledge = app.knowledge
+        self.open_identity_settings()
         app.memory_button.invoke()
         self.assertTrue(app.memories.opened)
         personal = self.save_preference('小舟与潮汐图', '潮汐图使用琥珀色图例。')
@@ -220,7 +224,7 @@ class NativeAIIdentityScenario(unittest.TestCase):
         self.assertNotEqual(app.knowledge.path, first_knowledge.path)
         self.assertEqual(self.draft(), '')
         self.assertEqual(app.recent_rows, [])
-        self.assertFalse(any(getattr(widget, 'command', None) for widget in app.recent_area.body.winfo_children()))
+        self.assertFalse(app.sidebar.rows)
         self.assertEqual(app.memories.listbox.get(0, 'end'), ())
         app.memories.manage_tab.invoke()
         self.assertEqual([row['id'] for row in app.memories.rows], [common['id']])
@@ -327,6 +331,7 @@ class NativeAIIdentityScenario(unittest.TestCase):
         app = self.app
         second = self.create_ai('青杉', '')
         first = self.create_ai('小舟', '')
+        self.open_identity_settings()
         app.memory_button.invoke()
         panel = app.memories
         personal = self.save_preference('小舟的私人记录', '在白鹭码头见。')

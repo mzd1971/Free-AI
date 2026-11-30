@@ -38,6 +38,10 @@ class NativeSettingsScenario(unittest.TestCase):
             return {category: sum(bool(widget.winfo_manager()) for widget, _ in sections)
                     for category, sections in panel.sections.items() if any(widget.winfo_manager() for widget, _ in sections)}
 
+        def visible_navigation(widgets):
+            root.update_idletasks()
+            return [key for key, widget in widgets.items() if widget.winfo_viewable()]
+
         def find_button(parent, title):
             pending = [parent]
             while pending:
@@ -60,16 +64,46 @@ class NativeSettingsScenario(unittest.TestCase):
         app.toggle_sidebar()
         self.assertTrue(panel.navigation.winfo_manager())
         app.select_page(0)
+        root.update_idletasks()
         self.assertTrue(app.sidebar.winfo_manager())
+        self.assertFalse(app.ai_button.winfo_viewable())
+        self.assertFalse(app.memory_button.winfo_viewable())
         app.select_page(2)
+        root.update_idletasks()
+        self.assertTrue(app.ai_button.winfo_viewable())
+        self.assertTrue(app.memory_button.winfo_viewable())
+        self.assertEqual(list(panel.navigation_groups), ['应用', '模型与工具', '本机', '集成'])
         self.assertEqual(list(panel.category_buttons),
-                         ['general', 'coding', 'models', 'appearance', 'shortcuts', 'storage', 'about'])
+                         ['general', 'appearance', 'shortcuts', 'models', 'coding', 'skills', 'storage', 'about', 'plugins'])
         self.assertEqual([button.cget('icon') for button in panel.category_buttons.values()],
-                         ['shield', 'code', 'memory', 'sparkle', 'keyboard', 'folder', 'info'])
+                         ['shield', 'sparkle', 'keyboard', 'memory', 'code', 'sparkle', 'folder', 'info', 'grid'])
+        self.assertEqual(visible_navigation(panel.navigation_groups), list(panel.navigation_groups))
+        self.assertTrue(panel.navigation_area.winfo_viewable())
+        self.assertTrue(panel.search_entry.winfo_viewable())
+        self.assertFalse(panel.clear_search_button.winfo_viewable())
         self.assertEqual(visible_sections(), {'general': 2})
         self.assertEqual(panel.heading.cget('text'), '常规与权限')
         self.assertEqual(app.project.permission_mode.get(), 'standard')
         self.assertEqual(panel.permission_buttons['standard'].cget('icon'), 'check')
+
+        library = panel.skills_library
+        panel.query.set('ＡＮＴＨＲＯＰＩＣ 周报')
+        self.assertEqual(visible_sections(), {'skills': 1})
+        self.assertEqual(library.visible_ids, ('weekly_update',))
+        self.assertFalse(library.search_bar.winfo_manager())
+        panel.category_buttons['skills'].invoke()
+        self.assertTrue(library.search_bar.winfo_manager())
+        library.query.set('meeting recap')
+        self.assertEqual(library.visible_ids, ('meeting_notes',))
+        library.query.set('这条技能不存在')
+        self.assertTrue(library.empty.winfo_manager())
+        library.query.set('会议纪要')
+        library.rows['meeting_notes'][1].invoke()
+        self.assertEqual(app.current_page, 0)
+        self.assertEqual(app.skill.get(), 'meeting_notes')
+        app.select_skill('general')
+        app.select_page(2)
+        panel.category_buttons['general'].invoke()
 
         for query in ('长期记忆', '外置上下文', '记忆'):
             panel.query.set(query)
@@ -78,6 +112,9 @@ class NativeSettingsScenario(unittest.TestCase):
             if query != '外置上下文':
                 expected_sections['shortcuts'] = 1
             self.assertEqual(visible_sections(), expected_sections)
+            self.assertEqual(visible_navigation(panel.category_buttons), list(expected_sections))
+            self.assertEqual(visible_navigation(panel.navigation_groups), ['应用'])
+            self.assertTrue(panel.clear_search_button.winfo_viewable())
             self.assertTrue(panel.memory_settings_button.winfo_viewable())
         find_button(panel, '打开记忆设置').invoke()
         root.update_idletasks()
@@ -89,18 +126,50 @@ class NativeSettingsScenario(unittest.TestCase):
         self.assertTrue(app.memories.read_enabled.get())
         self.assertTrue(app.memories.opened)
         self.assertTrue(app.memories.frame.winfo_manager())
+        app.input.insert('1.0', '还没发送的草稿')
+        app.select_page(2)
+        app.memory_button.invoke()
+        root.update_idletasks()
+        self.assertEqual(app.current_page, 0)
+        self.assertTrue(app.memories.management.winfo_viewable())
+        self.assertEqual(app.input.get('1.0', 'end-1c'), '还没发送的草稿')
         app.open_memory()
         app.select_page(2)
 
         panel.query.set('api 密钥')
         self.assertEqual(visible_sections(), {'models': 1})
+        self.assertEqual(visible_navigation(panel.category_buttons), ['models'])
+        self.assertEqual(visible_navigation(panel.navigation_groups), ['模型与工具'])
         api = app.api_panel
         api.model.set('fixture-draft-model')
+        panel.search_entry.focus_force()
+        root.update()
+        panel.search_entry.event_generate('<Down>')
+        root.update()
+        self.assertIs(root.focus_get(), panel.category_buttons['models'])
+        panel.category_buttons['models'].event_generate('<Return>')
+        self.assertEqual(panel.category, 'models')
+        self.assertEqual(panel.query.get(), '')
+        self.assertEqual(visible_sections(), {'models': 2})
+        self.assertEqual(api.model.get(), 'fixture-draft-model')
+
         panel.query.set('powershell')
         self.assertEqual(visible_sections(), {'coding': 1})
+        self.assertEqual(visible_navigation(panel.category_buttons), ['coding'])
         panel.query.set('没有这个功能')
         self.assertEqual(visible_sections(), {})
+        self.assertEqual(visible_navigation(panel.category_buttons), [])
+        self.assertEqual(visible_navigation(panel.navigation_groups), [])
         self.assertTrue(panel.empty_message.winfo_manager())
+        self.assertTrue(panel.clear_search_button.winfo_viewable())
+        panel.clear_search_button.invoke()
+        self.assertEqual(panel.query.get(), '')
+        self.assertEqual(visible_sections(), {'models': 2})
+        self.assertEqual(visible_navigation(panel.navigation_groups), list(panel.navigation_groups))
+        self.assertFalse(panel.clear_search_button.winfo_viewable())
+        self.assertEqual(api.model.get(), 'fixture-draft-model')
+
+        panel.query.set('powershell')
         app.show_api_settings()
         root.update()
         self.assertEqual(panel.query.get(), '')
@@ -112,11 +181,12 @@ class NativeSettingsScenario(unittest.TestCase):
             self.assertLessEqual(button.winfo_x() + button.winfo_width(), button.master.winfo_width())
         # The client no longer reserves a permanent icon rail; deliberately
         # narrow the content enough to exercise the two-row button layout.
+        nav_width = panel.navigation.cget('width')
         panel.navigation.configure(width=400)
         root.update()
         self.assertEqual([button.grid_info()['row'] for button in api.connection_buttons], [0, 0, 1, 1])
-        panel.navigation.configure(width=156)
-        root.geometry('1350x720+2500+1400')
+        panel.navigation.configure(width=nav_width)
+        root.geometry('1350x720+45+55')
         root.update()
         self.assertEqual([button.grid_info()['row'] for button in api.connection_buttons], [0, 0, 0, 0])
 
@@ -154,6 +224,7 @@ class NativeSettingsScenario(unittest.TestCase):
         app.new_conversation()
         self.assertEqual(app.project.permission_mode.get(), 'standard')
 
+        app.select_page(2)
         panel.category_buttons['coding'].invoke()
         self.assertEqual(visible_sections(), {'coding': 2})
         self.assertFalse(panel.editor_path_row.winfo_manager())
@@ -185,25 +256,95 @@ class NativeSettingsScenario(unittest.TestCase):
 
         panel.category_buttons['appearance'].invoke()
         self.assertEqual(visible_sections(), {'appearance': 2})
-        app.skin_choice.set('经典深色')
-        app.skin_picker.event_generate('<<ComboboxSelected>>')
-        self.assertEqual(app.sessions.get('client_theme'), 'dark')
-        self.assertIn('重新打开', app.skin_notice.get())
         for category in ('storage', 'about'):
             panel.category_buttons[category].invoke()
             self.assertEqual(visible_sections(), {category: 2})
         self.assertFalse(callback_errors, callback_errors)
 
+    def test_live_skin(self):
+        import tkinter as tk
+
+        from client_app import ClientApp
+        from ui_kit import COLORS
+
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        app = ClientApp(root)
+        self.addCleanup(lambda: root.after_cancel(app.poll_id))
+        callback_errors = []
+        root.report_callback_exception = lambda kind, error, traceback: callback_errors.append(error)
+        app.select_page(2)
+        panel = app.settings_panel
+        panel.category_buttons['appearance'].invoke()
+        root.geometry('940x680+2500+1400')
+        root.deiconify()
+        root.update()
+
+        def choose_skin(name):
+            app.skin_choice.set(name)
+            app.skin_picker.event_generate('<<ComboboxSelected>>')
+            root.update()
+
+        draft, session = app.input, app.session_id
+        draft.delete('1.0', 'end')
+        draft.insert('1.0', '换色后继续写')
+        draft.mark_set('insert', '1.4')
+        choose_skin('经典深色')
+        self.assertEqual(app.sessions.get('client_theme'), 'dark')
+        self.assertEqual(app.theme, 'dark')
+        self.assertEqual(root.cget('bg'), COLORS['bg'])
+        self.assertEqual(app.sidebar.cget('bg'), COLORS['side'])
+        self.assertEqual(app.transcript.tag_cget('assistant', 'foreground'), COLORS['secondary'])
+        choose_skin('边缘行者 · 霓虹')
+        self.assertTrue(app._header_circuit.winfo_manager())
+        self.assertEqual(app.composer.color, COLORS['input'])
+
+        system = ['light']
+        app._system_theme_watcher._read = lambda: system[0]
+        with patch('system_theme._POLL_INTERVAL_MS', 10):
+            choose_skin('跟随系统')
+            self.assertFalse(app._header_circuit.winfo_manager())
+            self.assertEqual(app.sessions.get('client_theme'), 'system')
+            self.assertEqual(app.theme, 'light')
+            system[0] = 'dark'
+            deadline = time.monotonic() + 2
+            while app.theme != 'dark' and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.01)
+            self.assertEqual(app.theme, 'dark')
+            self.assertEqual(app.skin_choice.get(), '跟随系统')
+            self.assertEqual(app.skin_notice.get(), '当前为深色')
+            choose_skin('白蓝（默认）')
+            self.assertIsNone(app._system_theme_watcher._job)
+        with patch.object(app.sessions, 'set', side_effect=OSError):
+            choose_skin('经典深色')
+        self.assertEqual(app.skin_choice.get(), '白蓝（默认）')
+        self.assertEqual(app.theme, 'light')
+        self.assertEqual(app.current_page, 2)
+        self.assertEqual(panel.category, 'appearance')
+        self.assertEqual(app.session_id, session)
+        self.assertIs(app.input, draft)
+        self.assertEqual(draft.get('1.0', 'end-1c'), '换色后继续写')
+        self.assertEqual(draft.index('insert'), '1.4')
+        self.assertFalse(callback_errors, callback_errors)
+
 
 class ClientSettingsTests(unittest.TestCase):
     def test_native_settings(self):
+        self.run_native('runTest')
+
+    def test_native_live_skin(self):
+        self.run_native('test_live_skin')
+
+    def run_native(self, test_method):
         with tempfile.TemporaryDirectory(prefix='ui-settings-', dir=ROOT / 'development') as scratch:
             env = dict(os.environ, AI_TRAINING_DATA=scratch)
             executable = str(BUNDLED_PYTHON) if BUNDLED_PYTHON.is_file() else sys.executable
             code = ('import sys, unittest; from pathlib import Path; '
                     'sys.path.insert(0, str(Path("development/tests").resolve())); '
                     'from test_client_settings import NativeSettingsScenario; '
-                    'result = unittest.TextTestRunner(verbosity=2).run(NativeSettingsScenario()); '
+                    f'result = unittest.TextTestRunner(verbosity=2).run(NativeSettingsScenario({test_method!r})); '
                     'sys.exit(not result.wasSuccessful())')
             result = subprocess.run([executable, '-E', '-s', '-B', '-X', 'utf8', '-c', code],
                 cwd=ROOT, env=env, capture_output=True, text=True, encoding='utf-8', timeout=30)

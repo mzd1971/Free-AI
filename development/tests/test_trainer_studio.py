@@ -155,6 +155,73 @@ class TrainerStudioTests(unittest.TestCase):
                 finally:
                     app.close()
 
+    def test_advanced_options_reflow_and_presets_keep_experiment_notes_separate(self):
+        app = self.open_studio()
+        panel = app.advanced_options
+        self.assertFalse(panel.body.winfo_manager())
+        panel._expand.invoke()
+        self.resize(760, 650)
+        self.assertTrue(panel.body.winfo_manager())
+        self.assertTrue(panel._groups['prompt'].winfo_manager())
+        self.assertFalse(panel._groups['sampling'].winfo_manager())
+        self.assertFalse(panel._groups['output'].winfo_manager())
+        self.assertEqual(panel._discard_button.cget('state'), 'disabled')
+        self.assert_button_fits(panel._save_button)
+        self.assert_button_fits(panel._discard_button)
+
+        panel._values['temperature'].set('0.8')
+        panel._notes.insert('1.0', '本轮只检查中文样例')
+        self.root.update()
+        self.assertEqual(panel._discard_button.cget('state'), 'normal')
+        with patch.object(panel._discard_button, 'configure', wraps=panel._discard_button.configure) as redraw:
+            for character in '连续编辑系统提示词':
+                panel._prompt.insert('end', character)
+                self.root.update()
+        redraw.assert_not_called()
+        with patch('training_options_panel.simpledialog.askstring', return_value='中文验收'):
+            panel._save_button.invoke()
+        from training_options import load_active_training_options, load_training_presets
+        self.assertEqual(load_active_training_options(app.settings)['notes'], '本轮只检查中文样例')
+        self.assertEqual(load_training_presets(app.settings)['中文验收']['notes'], '')
+        self.assertEqual(panel._preset.get(), '中文验收')
+        panel._values['temperature'].set('0.2')
+        panel._discard_button.invoke()
+        self.assertEqual(panel.snapshot()['temperature'], 0.8)
+
+        panel._tabs['output'].invoke()
+        self.root.update()
+        self.assertFalse(panel._groups['prompt'].winfo_manager())
+        self.assertTrue(panel._groups['output'].winfo_manager())
+        self.assertEqual(panel.snapshot()['notes'], '本轮只检查中文样例')
+        panel._schema_switch.invoke()
+        self.assertTrue(panel.structured_enabled())
+        self.assertEqual(panel.snapshot()['response_schema']['required'], ['answer'])
+        panel.sync_busy(True)
+        self.assertEqual(panel._schema.cget('state'), 'disabled')
+        panel.sync_busy(False)
+        self.assertEqual(panel._schema.cget('state'), 'normal')
+        self.assertEqual(self.errors, [])
+
+    def test_training_log_keeps_reading_position_as_updates_arrive(self):
+        from trainer_studio import set_log_visible
+
+        app = self.open_studio()
+        set_log_visible(app, True)
+        app.write_log('训练日志\n' * 70)
+        self.root.update()
+        app.log.yview_moveto(.25)
+        first_visible = app.log.index('@0,0')
+        for _ in range(10):
+            app.write_log('新生成的日志\n', append=True)
+        self.root.update()
+        self.assertEqual(app.log.index('@0,0'), first_visible)
+        app.log.see('end')
+        app.write_log('最新进度\n', append=True)
+        self.root.update()
+        self.assertGreaterEqual(app.log.yview()[1], .9999)
+        self.assertIn('最新进度', app.log.get('1.0', 'end'))
+        self.assertEqual(self.errors, [])
+
     def test_navigation_records_and_online_panel_are_idle(self):
         completed = fixture_run(self.outputs / 'qwen-lora-studio-fixture')
         interrupted = self.outputs / 'qwen-lora-interrupted'

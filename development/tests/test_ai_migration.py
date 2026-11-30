@@ -59,6 +59,18 @@ class AIMigrationTests(unittest.TestCase):
     def collect(self):
         return collect_bundle(self.source_sessions, self.source_memory, self.agent_id)
 
+    def test_renamed_archived_chat_still_travels_with_identity(self):
+        original = self.source_sessions.create(self.agent_id)
+        self.source_sessions.append(original, 'user', '保留这条旧对话')
+        self.source_sessions.rename_session(original, '观星复核记录', agent_id=self.agent_id)
+        self.source_sessions.set_session_archived(original, True, agent_id=self.agent_id)
+
+        result = import_bundle(self.target_sessions, self.target_memory, self.collect())
+        restored, = self.target_sessions.recent(result['ai_id'])
+        self.assertEqual(restored, (result['session_id'], '观星复核记录'))
+        self.assertEqual(self.target_sessions.messages(restored[0]), self.source_sessions.messages(original))
+        self.assertEqual(self.target_sessions.archived_rows(result['ai_id']), [])
+
     def target_rows(self):
         with self.target_sessions.connect() as sessions, closing(sqlite3.connect(self.target_memory.path)) as memory:
             conversation_tables = ('profiles', 'sessions', 'session_identity', 'messages', 'settings')

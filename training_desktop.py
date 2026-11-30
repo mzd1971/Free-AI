@@ -4,6 +4,8 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -11,11 +13,22 @@ FILES = ('sft_train.jsonl', 'sft_validation.jsonl', 'sft_test.jsonl', 'sft_gener
 
 
 def inspect_data(directory):
+    counts, _ = _inspect_splits(directory, require_all=True)
+    return counts
+
+
+def _inspect_splits(directory, *, require_all):
     directory = Path(directory)
     seen, identities, counts = set(), set(), {}
     for name in FILES:
-        rows = [json.loads(line) for line in (directory / name).read_text(encoding='utf-8-sig').splitlines() if line.strip()]
-        if not rows:
+        try:
+            raw = (directory / name).read_text(encoding='utf-8-sig')
+        except FileNotFoundError:
+            if require_all:
+                raise
+            continue
+        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        if require_all and not rows:
             raise ValueError(f'{name} 不能为空。')
         for row in rows:
             if not isinstance(row, dict) or any(not isinstance(row.get(key), str) or not row[key].strip() for key in ('id', 'prompt', 'response')):
@@ -25,10 +38,49 @@ def inspect_data(directory):
             identities.add(row['id'])
             seen.add(row['prompt'].strip())
         counts[name] = len(rows)
-    return counts
+    return counts, seen
 
 
-def training_command(directory, epochs, rate, initial, agent, stop_file):
+def add_training_sample(directory, prompt, response):
+    """Append one human-approved sample and keep the holdout splits independent."""
+    from compute_guard import _contended, _lock
+
+    prompt, response = prompt.strip(), response.strip()
+    if not prompt or not response:
+        raise ValueError('请填写问题和参考回答。')
+    if not str(directory).strip() or not Path(directory).expanduser().is_dir():
+        raise ValueError('请选择已有的训练数据文件夹。')
+    directory = Path(directory).expanduser().resolve()
+    train_file = directory / FILES[0]
+    with (directory / '.sft-write.lock').open('a+b') as lock:
+        try:
+            _lock(lock)
+        except OSError as exc:
+            if _contended(exc):
+                raise ValueError('另一个窗口正在保存练习题，请稍后重试。') from exc
+            raise
+        _, seen = _inspect_splits(directory, require_all=False)
+        if prompt in seen:
+            raise ValueError('这个问题已在练习题或检查题中，请使用新的问题。')
+        sample = {'id': f'human-{uuid.uuid4().hex}', 'prompt': prompt, 'response': response}
+        encoded = (json.dumps(sample) + '\n').encode('utf-8')
+        previous = train_file.read_bytes() if train_file.exists() else b''
+        separator = b'\n' if previous and not previous.endswith(b'\n') else b''
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory, prefix='.sft-write-', delete=False) as output:
+                temporary = Path(output.name)
+                output.write(previous)
+                output.write(separator)
+                output.write(encoded)
+            os.replace(temporary, train_file)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    return train_file
+
+
+def training_command(directory, epochs, rate, initial, agent, stop_file, options_path=None):
     epochs, rate = int(epochs), float(rate)
     if not 1 <= epochs <= 10 or not math.isfinite(rate) or not 0 < rate <= 0.01:
         raise ValueError('学习遍数必须为 1–10，每次调整幅度必须大于 0 且不超过 0.01。')
@@ -42,6 +94,8 @@ def training_command(directory, epochs, rate, initial, agent, stop_file):
         args += ['--initial-adapter', str(initial)]
     if agent:
         args += ['--agent']
+    if options_path is not None:
+        args += ['--advanced-options', str(options_path)]
     return args
 
 

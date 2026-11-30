@@ -10,6 +10,7 @@ from paths import ARTIFACTS, ROOT
 
 ENV = ARTIFACTS / 'training-tools'
 REQUIREMENTS = ['transformers==4.57.6', 'peft==0.18.0', 'accelerate==1.12.0', 'numpy==2.2.6']
+STRUCTURED_REQUIREMENTS = ('lm-format-enforcer==0.11.3', 'jsonschema==4.25.1')
 
 
 class TrainingCancelled(RuntimeError):
@@ -194,15 +195,30 @@ def training_python():
         return base / 'python.exe'
     return None
 
-def install_training(emit, cancel_event=None):
+def _training_site_packages(interpreter):
+    parent = Path(interpreter).parent
+    root = parent.parent if parent.name.casefold() == 'scripts' else parent
+    return root / 'Lib/site-packages'
+
+
+def structured_output_ready(interpreter=None):
+    interpreter = interpreter or training_python()
+    if interpreter is None:
+        return False
+    site = _training_site_packages(interpreter)
+    return ((site / '.freeai-structured-output-ready').is_file()
+            and all((site / module / '__init__.py').is_file() for module in ('lmformatenforcer', 'jsonschema')))
+
+
+def install_training(emit, cancel_event=None, *, structured_output=False):
     _check_cancel(cancel_event)
     ready = training_python()
-    if ready:
+    if ready and (not structured_output or structured_output_ready(ready)):
         emit('已有训练工具，无需重复下载。')
         return str(ready)
     import shutil
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(ARTIFACTS).free < 12_000_000_000:
+    if ready is None and shutil.disk_usage(ARTIFACTS).free < 12_000_000_000:
         raise RuntimeError('训练工具需要预留至少 12 GB 空间，请先清理数据盘。')
     interpreter = Path(sys.executable).with_name('python.exe')
     cache = ARTIFACTS / 'download-cache'
@@ -211,6 +227,10 @@ def install_training(emit, cancel_event=None):
     env = dict(os.environ, PIP_CACHE_DIR=str(cache), TMP=str(temporary), TEMP=str(temporary), PYTHONUTF8='1', PYTHONUNBUFFERED='1')
     def run(command):
         return _run_command(command, emit, cancel_event, cwd=ROOT, env=env)
+    if ready and structured_output:
+        _install_structured_output(ready, run, emit)
+        _check_cancel(cancel_event)
+        return str(ready)
     emit('正在创建独立训练环境；文件保存在数据盘。')
     run([str(interpreter), '-E', '-s', '-m', 'venv', '--copies', str(ENV)])
     python = ENV / 'Scripts/python.exe'
@@ -218,6 +238,8 @@ def install_training(emit, cancel_event=None):
     run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check', 'torch==2.6.0', '--index-url', 'https://download.pytorch.org/whl/cu124'])
     run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check', '--index-url', 'https://pypi.org/simple', *REQUIREMENTS])
     run([str(python), '-c', 'import torch,transformers,peft,accelerate,tkinter; print("训练工具检查通过")'])
+    if structured_output:
+        _install_structured_output(python, run, emit)
     _check_cancel(cancel_event)
     marker = ENV / 'ready.json.tmp'
     try:
@@ -228,3 +250,15 @@ def install_training(emit, cancel_event=None):
         marker.unlink(missing_ok=True)
     emit('训练环境已准备好。入门训练模型可在能力中心单独下载。')
     return str(python)
+
+
+def _install_structured_output(python, run, emit):
+    emit('正在补装训练验收的 JSON 规则工具。')
+    run([str(python), '-c', 'from importlib.util import find_spec\n'
+         'if find_spec("pip") is None:\n    import ensurepip\n    ensurepip.bootstrap()'])
+    run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check', '--index-url',
+         'https://pypi.org/simple', *STRUCTURED_REQUIREMENTS])
+    run([str(python), '-c', 'from lmformatenforcer.integrations.transformers import '
+         'build_transformers_prefix_allowed_tokens_fn; from jsonschema import Draft202012Validator; '
+         'print("JSON 规则工具检查通过")'])
+    (_training_site_packages(python) / '.freeai-structured-output-ready').touch()

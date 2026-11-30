@@ -79,6 +79,7 @@ Path('removed').rmdir()
         self.assertEqual(result['status'], 'ready')
         self.assertEqual(result['files'], ['created/new.txt', 'removed/old.txt', 'update.txt'])
         self.assertEqual(result['count'], 3)
+        self.assertEqual(result['line_counts'], [[1, 0], [0, 1], [1, 1]])
         diffs = {row['path']: row for row in self.review(snapshot)['files']}
         self.assertEqual((diffs['created/new.txt']['status'], diffs['created/new.txt']['added']),
                          ('new', 1))
@@ -142,7 +143,25 @@ Path('removed').rmdir()
                       ['track.txt', '../escape'], ['track.txt', 'unknown.txt']):
             with self.subTest(paths=paths), self.assertRaises(ToolError):
                 self.restore(snapshot, paths=paths)
+            with self.subTest(paths=paths), self.assertRaises(ToolError):
+                self.review(snapshot, paths=paths)
             self.assertEqual((self.workspace / 'track.txt').read_text(), 'after')
+
+    def test_line_counts_are_bounded_and_one_file_can_be_reviewed_beyond_the_cap(self):
+        snapshot = self.start()
+        self.write('00.txt', 'many lines\n' * 1601)
+        for number in range(1, 41):
+            self.write(f'{number:02}.txt', 'new text\n')
+        result = self.finish(snapshot)
+        self.assertEqual(result['count'], 41)
+        self.assertEqual(result['line_counts'], [None, *([[1, 0]] * 39)])
+        self.assertNotIn('40.txt', [file['path'] for file in self.review(snapshot)['files']])
+
+        selected = self.review(snapshot, paths=['40.txt'])
+        self.assertFalse(selected['truncated'])
+        row, = selected['files']
+        self.assertEqual((row['path'], row['status'], row['added'], row['removed']), ('40.txt', 'new', 1, 0))
+        self.assertIn('+new text\n', row['diff'])
 
     def test_summary_can_be_rebuilt_from_archives_without_saved_task_metadata(self):
         self.write('tracked.txt', 'before')
@@ -161,6 +180,7 @@ Path('removed').rmdir()
             recovered = self.describe(snapshot)
         self.assertEqual((recovered['status'], recovered['files'], recovered['count']),
                          ('ready', ['tracked.txt'], 1))
+        self.assertNotIn('line_counts', recovered)
         self.assertEqual((snapshot / 'after.zip').read_bytes(), saved)
 
     def test_finish_is_idempotent_and_diffs_do_not_follow_the_live_file(self):
@@ -219,6 +239,7 @@ Path('removed').rmdir()
             summary = self.finish(snapshot)
             self.assertEqual(summary['status'], 'partial')
             self.assertEqual(summary['files'], ['a.txt'])
+            self.assertEqual(summary['line_counts'], [[0, 1]])
             self.assertEqual(self.restore(snapshot)['restored'], ['a.txt'])
         self.assertEqual((self.workspace / 'z.txt').read_text(), 'updated pre-existing file')
 

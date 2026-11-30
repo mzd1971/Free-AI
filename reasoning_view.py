@@ -4,8 +4,8 @@ import tkinter as tk
 from tkinter import ttk
 
 from app_state import REASONING_LIMIT
-from ui_kit import COLORS as C, FlatButton, Icon, background, label, ui_font
-from ui_motion import settle_packed
+from ui_kit import COLORS as C, FlatButton, Icon, background, display_scale, label, ui_font
+from ui_motion import ActivityPulse, settle_packed
 
 
 class ReasoningPanel(tk.Frame):
@@ -27,8 +27,11 @@ class ReasoningPanel(tk.Frame):
         self._activity = tk.Frame(self, bg=color)
         self._activity_labels = {}
 
-        self._header = FlatButton(self, '', self.toggle, variant='ghost', height=26, font_size=10,
+        self._header_row = tk.Frame(self, bg=color)
+        self._header = FlatButton(self._header_row, '', self.toggle, variant='ghost', height=26, font_size=10,
                                   anchor='w', icon='chevron_up', icon_side='right')
+        self._header.pack(side='left')
+        self._pulse = None
         self._body = tk.Frame(self, bg=color, padx=8, pady=4)
         viewport = tk.Frame(self._body, bg=color)
         viewport.pack(fill='x')
@@ -58,8 +61,8 @@ class ReasoningPanel(tk.Frame):
         entry = self._activity_labels.get(key)
         if entry is None:
             if not self._activity.winfo_manager():
-                if self._header.winfo_manager():
-                    self._activity.pack(fill='x', before=self._header)
+                if self._header_row.winfo_manager():
+                    self._activity.pack(fill='x', before=self._header_row)
                 else:
                     self._activity.pack(fill='x')
             color = background(self._activity)
@@ -107,7 +110,7 @@ class ReasoningPanel(tk.Frame):
         self._cancel_flush()
         self._flush()
         if self._has_content:
-            settle_packed(self._body if self.expanded else self._header)
+            settle_packed(self._body if self.expanded else self._header_row)
 
     def _cancel_flush(self, _event=None):
         if self._pending is not None:
@@ -138,7 +141,7 @@ class ReasoningPanel(tk.Frame):
 
     def _flush(self):
         self._pending = None
-        header_shown = bool(self._header.winfo_manager())
+        header_shown = bool(self._header_row.winfo_manager())
         body_shown = bool(self._body.winfo_manager())
         body_visible = self._has_content and self.expanded
         resized = header_shown != self._has_content or body_shown != body_visible
@@ -152,9 +155,21 @@ class ReasoningPanel(tk.Frame):
             if self._header.value != heading or self._header.cget('icon') != icon:
                 self._header.configure(text=heading, icon=icon)
             if not header_shown:
-                self._header.pack(anchor='w')
+                self._header_row.pack(anchor='w')
         elif header_shown:
-            self._header.pack_forget()
+            self._header_row.pack_forget()
+
+        pulse_visible = self._has_content and not self._finished
+        if pulse_visible and self._pulse is None:
+            scale = display_scale(self)
+            self._pulse = ActivityPulse(self._header_row, bg=background(self._header_row),
+                                        color=C['accent'], muted=C['line'], scale=scale)
+            self._pulse.pack(side='left', padx=(round(5 * scale), 0))
+            self._pulse.start()
+        elif not pulse_visible and self._pulse is not None:
+            self._pulse.stop()
+            self._pulse.destroy()
+            self._pulse = None
 
         if body_shown:
             self._following = self._display.yview()[1] >= 1

@@ -98,9 +98,13 @@ def _jump(app, record):
     try:
         if app.sessions.session_agent(session) != app.ai_id:
             raise ValueError('交付文件属于另一段会话。')
-        app.choose_session(session)
+        app._close_active_popover()
+        if app.session_id != session:
+            app.choose_session(session)
         if app.session_id != session or (index := record.get('assistant_index')) is None:
             return
+        if app._project_drawer:
+            app.toggle_project_details()
         project = next((card for card in app.project.cards if card.assistant_index == index), None)
         mark = str(project.frame) if project is not None else f'office-delivery-{index}'
         if project is not None or mark in app.transcript.mark_names():
@@ -109,7 +113,7 @@ def _jump(app, record):
         app.status.set('找不到该交付文件的原对话。')
 
 
-def _file_card(parent, app, data, *, source_link=True):
+def _file_card(parent, app, data, *, source_link=True, sidebar_preview=False):
     row = tk.Frame(parent, bg=C['surface'], padx=8, pady=5)
     row.pack(fill='x', pady=(0, 4))
     title = data['name']
@@ -129,6 +133,8 @@ def _file_card(parent, app, data, *, source_link=True):
         FlatButton(actions, title, command, icon=icon, variant='ghost', height=26,
                    font_size=9).pack(side='left', padx=(0, 3))
 
+    if sidebar_preview:
+        button('侧栏预览', 'panel', lambda: app.show_sidebar_preview(data['path'], data['name'], receipt=data))
     if Path(data['path']).suffix.lower() in DIRECT_OPEN_FORMATS and data.get('structure') != 'invalid':
         button('打开', 'file', lambda: _details(app, data, 'open'))
     elif data.get('workspace') and data['structure'] == 'unverified' and data['size'] <= TEXT_PREVIEW_LIMIT:
@@ -192,6 +198,19 @@ def render_office_deliveries(app, index, records):
     text.insert('end', '\n')
     text.configure(state='disabled')
     app.chat_scroll.changed(content=True)
+
+
+def open_receipt(app, record, anchor, *, sidebar_preview=False):
+    if app.busy or not app.session_id or record.get('session_id') != app.session_id:
+        return
+    previous = getattr(app, '_selected_delivery_panel', None)
+    if previous is not None:
+        previous.destroy()
+    panel = app._selected_delivery_panel = Popover(app.root, '交付文件', icon='file', width=420, compact=True)
+    _file_card(panel.body, app, record, sidebar_preview=sidebar_preview)
+    panel.finish()
+    panel.open(anchor)
+    return panel
 
 
 def open_recent(app):

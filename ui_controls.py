@@ -65,9 +65,12 @@ class SwitchRow(tk.Frame):
         self._draw()
 
     def _set_wrap(self, width):
-        width = min(width, self._wraplength) if self._wraplength else width
+        width = max(1, min(width, self._wraplength) if self._wraplength else width)
+        if width == getattr(self, '_applied_wrap', None):
+            return
+        self._applied_wrap = width
         for widget in (self._title, self._description):
-            widget.configure(wraplength=max(1, width))
+            widget.configure(wraplength=width)
 
     def _wrap(self, event):
         self._set_wrap(event.width)
@@ -113,6 +116,8 @@ class SwitchRow(tk.Frame):
         theme = getattr(self._root(), '_free_ai_theme', 'light')
         if disabled:
             track_fill = C['selection_bg'] if active else C['disabled_bg']
+        elif active and 'switch_on' in C:
+            track_fill = C['switch_on']
         elif theme == 'dark':
             track_fill = '#4778c6' if active else '#626b79'
         elif theme == 'cyberpunk':
@@ -135,6 +140,9 @@ class SwitchRow(tk.Frame):
         self._title.configure(fg=C['disabled_fg'] if disabled else C['text'])
         self._description.configure(fg=C['disabled_fg'] if disabled else C['muted'])
         self._draw()
+
+    def refresh_theme(self, _replacements):
+        self._update_style()
 
     def configure(self, cnf=None, **options):
         if isinstance(cnf, str):

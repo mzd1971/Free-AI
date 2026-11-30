@@ -95,7 +95,7 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         from ui_kit import COLORS
 
         root, app = self.root, self.app
-        self.assertEqual(len(app.pages), 5)
+        self.assertEqual(len(app.pages), 4)
         self.assertIsNone(app.trainer)
         app.sessions.set('trainer_theme', 'dark')
         conversation = app.sessions.create()
@@ -114,7 +114,8 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
 
         self.assertTrue(app.plugins_button.winfo_viewable())
         app.plugins_button.invoke()
-        self.assertEqual(app.current_page, 4)
+        self.assertEqual(app.current_page, 2)
+        self.assertEqual(app.settings_panel.category, 'plugins')
         app.open_plugin_action('training')
         root.update()
         self.assertEqual(app.current_page, 3)
@@ -141,11 +142,15 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         trainer.learning_rate.set('0.0003')
         trainer.toggle_parameters()
         trainer.agent_target.set(True)
-        for page in (0, 1, 2, 4, 0):
+        for page, category in ((0, None), (1, None), (2, 'general'), (2, 'plugins'), (0, None)):
             app.select_page(page)
+            if category:
+                app.settings_panel.select_category(category)
             root.update()
             self.assertEqual(app.current_page, page)
             self.assertTrue(app.pages[page].winfo_viewable())
+            if category:
+                self.assertEqual(app.settings_panel.category, category)
             self.assertFalse(trainer.train_scroll.winfo_viewable())
             app.open_training()
             root.update()
@@ -175,6 +180,28 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         self.assertEqual(app.session_id, conversation)
         self.assertEqual(app.input.get('1.0', 'end-1c'), draft)
         self.assertEqual(app.transcript.get('1.0', 'end-1c'), transcript)
+        self.assertFalse(self.callback_errors, self.callback_errors)
+
+    def test_embedded_training_follows_host_theme_without_rebuilding(self):
+        from tkinter import ttk
+
+        from ui_kit import COLORS, apply_theme
+
+        root, app = self.root, self.app
+        app.open_training()
+        trainer = app.trainer
+        trainer.epochs.set('7')
+        body = trainer.body
+        before = root.winfo_rgb(body.cget('bg'))
+        theme = 'dark' if trainer.theme != 'dark' else 'light'
+        apply_theme(root, theme)
+        root.update()
+        self.assertEqual(trainer.theme, theme)
+        self.assertIsNone(trainer._theme_watcher)
+        self.assertIs(trainer.body, body)
+        self.assertEqual(trainer.epochs.get(), '7')
+        self.assertNotEqual(root.winfo_rgb(body.cget('bg')), before)
+        self.assertEqual(ttk.Style(root).lookup('Studio.TEntry', 'fieldbackground'), COLORS['input'])
         self.assertFalse(self.callback_errors, self.callback_errors)
 
     def test_training_page_exposes_stop_for_active_client_job(self):

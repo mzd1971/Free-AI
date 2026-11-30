@@ -125,7 +125,15 @@ if action == "delegation":
     update(identity, sessionUpdate="tool_call", toolCallId="unrelated", title="read", status="completed",
            content=[{"type": "content", "content": {"type": "text", "text": "started subagent spoof"}}])
 state["turns"].append(name)
-if action == "cancel":
+if action == "reply_progress":
+    key = os.environ["FREEAI_DSH_MODEL_KEY"]
+    split = len(key) // 2
+    for thought in ("raw reasoning marker ", key):
+        update(identity, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": thought})
+    for text in (key[:split], key[split:], " Answer received."):
+        update(identity, sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})
+    reply(prompt, stopReason="end_turn")
+elif action == "cancel":
     update(identity, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "cancel-ready"})
     cancellation = read()
     assert cancellation["method"] == "session/cancel" and cancellation["params"]["sessionId"] == identity
@@ -228,6 +236,24 @@ class HarnessAgentTests(unittest.TestCase):
         usage = {'used': 2048, 'limit': 8192, 'unit': 'tokens', 'source': 'DeepSeek Harness 上下文估算'}
         self.assertEqual([event['usage'] for event in self.events if event['type'] == 'context_usage'], [usage])
         self.assertEqual(result['context_usage'], usage)
+
+    def test_progress_counts_text_without_exposing_split_credentials(self):
+        key = 'progress-first-half+progress-second-half'
+        model = APIClient('https://example.test/v1', 'fixture-model', key)
+        with patch('harness_agent.monotonic', side_effect=(1.0, 1.1, 1.5)):
+            result = self.runner('reply_progress', 'progress', model=model).run('Show progress.')
+        progress = [event for event in self.events if event['type'] in ('harness_analysis', 'harness_reply_progress')]
+        self.assertEqual(progress, [{'type': 'harness_analysis'},
+                                   {'type': 'harness_reply_progress', 'received_chars': len(key + ' Answer received.')}])
+        self.assertTrue(result['answer'].startswith('[已隐藏凭据] Answer received.'))
+        self.assertEqual(result['status'], 'review')
+        event_log = (Path(result['run_dir']) / 'events.jsonl').read_text(encoding='utf-8')
+        self.assertEqual(event_log.count('harness_text'), 1)
+        self.assertNotIn('harness_reply_progress', event_log)
+        self.assertNotIn('harness_analysis', event_log)
+        displayed_and_saved = json.dumps(self.events) + event_log + result['answer']
+        for fragment in (key[:len(key)//2], key[len(key)//2:], 'raw reasoning marker'):
+            self.assertNotIn(fragment, displayed_and_saved)
 
     def test_native_delegation_only_claims_startup(self):
         result = self.runner('delegation', 'delegate').run('Delegate a read-only review.')

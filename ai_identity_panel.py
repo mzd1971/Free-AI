@@ -1,4 +1,4 @@
-"""Choose and name persistent AI individuals without leaving the conversation."""
+"""Choose and name persistent AI individuals from settings."""
 import tkinter as tk
 from collections import Counter
 from tkinter import ttk
@@ -20,6 +20,8 @@ class AIIdentityPanel(Popover):
         actions.pack(fill='x', pady=(self.px(9), 0))
         self.new_button = FlatButton(actions, '新建', self.new_identity, icon='plus', variant='secondary', height=34)
         self.new_button.pack(side='left')
+        self.light_button = FlatButton(actions, '光照实验', self.open_light_experiment, variant='ghost', height=34)
+        self.light_button.pack(side='left', padx=(self.px(5), 0))
         self.migration_button = FlatButton(actions, '迁移 AI', self.open_migration, icon='file',
                                            variant='ghost', height=34)
         self.migration_button.pack(side='right')
@@ -96,7 +98,8 @@ class AIIdentityPanel(Popover):
 
     def use_identity(self, agent_id):
         if self.app.select_ai(agent_id):
-            self.close(restore_focus=True)
+            self.close()
+            self.app.input.focus_set()
         else:
             self.notice.set(self.app.status.get())
 
@@ -108,6 +111,12 @@ class AIIdentityPanel(Popover):
 
         self.close()
         AIMigrationDialog(self.app)
+
+    def open_light_experiment(self):
+        from light_experiment_panel import LightExperimentDialog
+
+        self.close()
+        return LightExperimentDialog(self.app)
 
     def edit_current(self):
         profile = self.app.sessions.ai_profile(self.app.ai_id)
@@ -140,7 +149,8 @@ class AIIdentityPanel(Popover):
                 profile = self.app.sessions.create_ai(self.name.get(), description)
                 self.editing_id = profile['id']
                 if self.app.select_ai(profile['id']):
-                    self.close(restore_focus=True)
+                    self.close()
+                    self.app.input.focus_set()
                     return
                 self.notice.set(self.app.status.get())
             else:

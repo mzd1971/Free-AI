@@ -5,6 +5,8 @@ from tkinter import ttk
 
 from hf_dataset_panel import HuggingFaceDatasetPanel
 import training_extension as extension
+from training_chat_panel import TrainingChatPanel
+from training_options_panel import TrainingOptionsPanel
 from ui_controls import SwitchRow
 from ui_kit import FlatButton, Icon, RoundedFrame, ScrollArea, display_scale, label, ui_font
 from ui_preferences import TEXT_SIZES
@@ -41,8 +43,16 @@ def build_shell(app):
     app.main = app.frame(viewport)
     app.main.place(relx=.5, relheight=1, anchor='n')
     content_width, gutters = round(TRAINER_CONTENT_WIDTH * scale), round(28 * scale)
-    viewport.bind('<Configure>', lambda event: app.main.place_configure(
-        width=max(1, min(content_width, event.width - gutters))))
+    previous_width = None
+
+    def fit_viewport(event):
+        nonlocal previous_width
+        width = max(1, min(content_width, event.width - gutters))
+        if width != previous_width:
+            previous_width = width
+            app.main.place_configure(width=width)
+
+    viewport.bind('<Configure>', fit_viewport)
     footer = app.footer = app.frame(app.main)
     app.frame(footer, c['line'], height=1).pack(fill='x')
     footer_body = app.frame(footer, pady=5)
@@ -53,8 +63,6 @@ def build_shell(app):
     app._footer_source = app.status
     app.footer_status = app.wrap_label(footer_body, textvariable=app.status, size=10, color=c['muted'])
     app.footer_status.pack(side='left', fill='x', expand=True, padx=(5, 0))
-    if not app.embedded:
-        app.theme_notice_label = app.wrap_label(app.main, textvariable=app.theme_notice, size=10, color=c['muted'])
     app.page_holder = app.frame(app.main)
     app.page_holder.pack(fill='both', expand=True)
     app.page_holder.pack_propagate(False)
@@ -137,7 +145,9 @@ def _build_standalone_navigation(app):
 def resize_sidebar(app):
     brand_width = ui_font(app.sidebar, 25, bold=True).measure('Free AI')
     nav_width = max(button.winfo_reqwidth() for button in app.nav)
-    app.sidebar.configure(width=max(216, brand_width + 76, nav_width + 24))
+    width = max(216, brand_width + 76, nav_width + 24)
+    if int(app.sidebar.cget('width')) != width:
+        app.sidebar.configure(width=width)
 
 
 def _style_fields(app):
@@ -192,6 +202,7 @@ def build_training_page(app, page):
     app.button(row, '数据格式', app.data_help, icon='info', variant='ghost')
     app.wrap_label(data, textvariable=app.data_notice, size=11, color=c['muted']).pack(fill='x', pady=(3, 0))
     app.dataset_panel = HuggingFaceDatasetPanel(app, data, app.imported_dataset)
+    app.training_chat = TrainingChatPanel(app, data)
 
     app.configuration_card = config = app.card(form, '训练配置', icon='settings')
     app.configuration_summary = tk.StringVar(app.root)
@@ -203,6 +214,8 @@ def build_training_page(app, page):
                                        icon='settings', variant='ghost', font_size=11, height=32, radius=7)
     app.parameters_button.pack(anchor='w', pady=(4, 0))
     _build_parameters(app, config)
+    app.advanced_options = TrainingOptionsPanel(app, config)
+    app.advanced_options.pack(fill='x', pady=(2, 0))
 
     _build_overview(app, overview)
     app.studio_step_index = 0
@@ -330,10 +343,13 @@ def _keep_training_focus_visible(app, widget):
 
 
 def arrange_studio(app, event=None):
-    if not app.embedded:
-        app.arrange_studio_header()
     columns = app.studio_columns
     width = event.width if event is not None else columns.winfo_width()
+    if event is not None and getattr(app, '_studio_columns_width', None) == width:
+        return
+    app._studio_columns_width = width
+    if not app.embedded:
+        app.arrange_studio_header()
     scale = display_scale(columns)
     overview_width = max(round(270 * scale), ui_font(columns, 12).measure('练习数据     已检查') + round(82 * scale))
     model_controls = (app.tools_button, app.model_button, app.use_model_button)
@@ -369,16 +385,23 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
     model = app.studio_model_ready
     selected = model and app.trainer_model.get() == 'legacy-training-model'
     checked = bool(app.checked_dataset and app.dataset.get() == app.checked_dataset)
-    if tools and selected and not (app.busy or app.host_busy):
-        app.start_button.pack(side='top', fill='x', pady=(14, 0))
-    else:
-        app.start_button.pack_forget()
+    show_start = tools and selected and not (app.busy or app.host_busy)
+    if show_start != bool(app.start_button.winfo_manager()):
+        if show_start:
+            app.start_button.pack(side='top', fill='x', pady=(14, 0))
+        else:
+            app.start_button.pack_forget()
     for key, ready, text in (('tools', tools, '已就绪' if tools else '待安装'),
                              ('model', selected, '已选择' if selected else '待选择' if model else '待下载'),
                              ('data', checked, '已检查' if checked else '待检查')):
         color = c['success'] if ready else c['muted']
-        app.studio_checks[key].configure(text=text, fg=color)
-        app.studio_check_icons[key].configure(icon='check' if ready else 'clock', color=color)
+        badge = app.studio_checks[key]
+        if (badge.cget('text'), badge.cget('fg')) != (text, color):
+            badge.configure(text=text, fg=color)
+        image = app.studio_check_icons[key]
+        symbol = 'check' if ready else 'clock'
+        if (image.cget('icon'), image.cget('color')) != (symbol, color):
+            image.configure(icon=symbol, color=color)
 
     phase = app.phase.get()
     if app.busy:
@@ -408,13 +431,16 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
     else:
         state, detail, color = '待准备', '', c['muted']
         icon = 'clock'
-    app.studio_state.configure(text=state, fg=color)
-    app.studio_state_icon.configure(icon=icon, color=color)
-    app.studio_phase.configure(text=detail)
-    if detail and not app.studio_phase.winfo_manager():
-        app.studio_phase.pack(fill='x', after=app.studio_state_group)
-    elif not detail:
-        app.studio_phase.pack_forget()
+    if (app.studio_state.cget('text'), app.studio_state.cget('fg')) != (state, color):
+        app.studio_state.configure(text=state, fg=color)
+    if (app.studio_state_icon.cget('icon'), app.studio_state_icon.cget('color')) != (icon, color):
+        app.studio_state_icon.configure(icon=icon, color=color)
+    if app.studio_phase.cget('text') != detail:
+        app.studio_phase.configure(text=detail)
+        if detail and not app.studio_phase.winfo_manager():
+            app.studio_phase.pack(fill='x', after=app.studio_state_group)
+        elif not detail:
+            app.studio_phase.pack_forget()
 
 
 def set_log_visible(app, visible):

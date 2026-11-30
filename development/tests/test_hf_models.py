@@ -96,6 +96,49 @@ class HuggingFaceModelTests(unittest.TestCase):
                 hf_models.search_models(query, limit)
         self.assertEqual(len(requests), 1)
 
+    def test_relevance_matches_version_and_size_before_downloads(self):
+        models = [
+            {'id': 'other/Qwen3-4B-GGUF', 'downloads': 80000, 'pipeline_tag': 'text-to-image'},
+            {'id': 'other/Qwen3.5-4B-GGUF', 'downloads': 50000},
+            {'id': 'owner/Qwen3-4B-Instruct-GGUF', 'downloads': 200},
+            {'id': 'owner/Qwen3-4B-GGUF', 'downloads': 50, 'tags': ['gguf', 'license:apache-2.0'],
+             'lastModified': '2026-01-03T08:00:00+08:00'},
+        ]
+        with patch.object(hf_models, '_get_json', return_value=models) as request:
+            results = hf_models.search_models('通义千问3 4B')
+        self.assertEqual(request.call_args.args[1]['search'], 'Qwen3 4B')
+        self.assertNotIn('sort', request.call_args.args[1])
+        self.assertEqual([row['repo_id'] for row in results], [row['id'] for row in reversed(models)])
+        self.assertEqual(results[0]['license'], 'apache-2.0')
+        self.assertEqual(results[0]['updated'], '2026-01-03T00:00:00Z')
+
+    def test_sort_options_use_supported_api_values(self):
+        with patch.object(hf_models, '_get_json', return_value=[]) as request:
+            for order, sort in (('downloads', 'downloads'), ('recent', 'lastModified')):
+                self.assertEqual(hf_models.search_models('Qwen', 10, order=order), [])
+                params = request.call_args.args[1]
+                self.assertEqual((params['sort'], params['direction'], params['limit']), (sort, -1, 10))
+            with self.assertRaisesRegex(PackageError, '排序方式'):
+                hf_models.search_models('Qwen', order=None)
+
+    def test_exact_repo_and_url_find_only_the_selected_public_gguf_repository(self):
+        with patch.object(hf_models, '_get_json', return_value=_repo()) as request:
+            for query in (REPO, f'https://huggingface.co/{REPO}/tree/main?view=list',
+                          f'huggingface.co/{REPO}/blob/main/file.gguf'):
+                row, = hf_models.search_models(query)
+                self.assertEqual(row['repo_id'], REPO)
+                self.assertEqual(request.call_args.args[0], f'/api/models/{REPO}')
+                self.assertEqual(row['license'], 'apache-2.0')
+            request.reset_mock()
+            for url in (f'https://huggingface.co.example/{REPO}', f'https://huggingface.co/datasets/{REPO}',
+                        f'https://private@huggingface.co/{REPO}', 'https://huggingface.co/example/..'):
+                with self.assertRaisesRegex(PackageError, '模型链接'):
+                    hf_models.search_models(url)
+            request.assert_not_called()
+            for row in (_repo(tags=['license:mit']), _repo(disabled=True), _repo(private=True)):
+                request.return_value = row
+                self.assertEqual(hf_models.search_models(REPO), [])
+
     def test_files_describe_ineligible_model_artifacts(self):
         repo = _repo(_file(REMOTE_FILE), _file('mmproj-F16.gguf'), _file('q4-00001-of-00002.gguf'),
                      _file('bad.gguf', size=None, sha256='wrong'), _file('../outside.gguf'),

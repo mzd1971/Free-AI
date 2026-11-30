@@ -78,9 +78,12 @@ def _score(result, kind, expected):
         return 'missing'
     if (not isinstance(result, dict) or not isinstance(result.get('text'), str)
             or type(result.get('hit_token_limit')) is not bool or type(result.get('new_tokens')) is not int
+            or type(result.get('structured_output_valid', True)) is not bool
             or result['new_tokens'] < 0 or (result['text'].strip() and not result['new_tokens'])
             or (result['hit_token_limit'] and not result['new_tokens'])):
         return 'invalid'
+    if result.get('structured_output_valid') is False:
+        return 'schema_invalid'
     if result['hit_token_limit']:
         return 'token_limit'
     if kind == 'exact':
@@ -99,7 +102,7 @@ def _case_key(row, key):
 
 
 def _group_metrics(cases):
-    scored = {'passed', 'failed', 'token_limit'}
+    scored = {'passed', 'failed', 'token_limit', 'schema_invalid'}
     paired = [case for case in cases if case['type'] in {'exact', 'json'}
               and case['before'] in scored and case['after'] in scored]
     before_passed = sum(case['before'] == 'passed' for case in paired)
@@ -117,6 +120,7 @@ def _group_metrics(cases):
                           for case in cases),
         'before_cutoff': sum(case['before'] == 'token_limit' for case in cases),
         'after_cutoff': sum(case['after'] == 'token_limit' for case in cases),
+        'after_schema_invalid': sum(case['after'] == 'schema_invalid' for case in cases),
     }
 
 
@@ -181,6 +185,8 @@ def evaluate_comparison(comparison, *, baseline_val_loss=None, best_val_loss=Non
             reviews.append((f'{group}_incomplete', f'{label}有缺失或无效的生成结果。'))
         if result['unsupported'] or result['invalid_reference']:
             reviews.append((f'{group}_invalid_rubric', f'{label}有无法识别的评测规则或无效的参考回答。'))
+        if result['after_schema_invalid']:
+            failures.append((f'{group}_schema_invalid', f'{label}有训练后回答不符合本次 JSON 规则。'))
         if result['evaluable'] < MIN_PAIRED_CASES or result['coverage'] < MIN_COVERAGE:
             reviews.append((f'{group}_insufficient_coverage',
                             f'{label}需至少 {MIN_PAIRED_CASES} 道前后均可评分的题，且覆盖至少 {MIN_COVERAGE:.0%}。'))

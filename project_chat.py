@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import tkinter as tk
 from pathlib import Path
+from time import monotonic
 from tkinter import filedialog, messagebox, simpledialog
 from uuid import UUID
 
@@ -16,8 +17,8 @@ from project_checks import REPAIR_LIMIT_CEILING, load_project_check, load_repair
 from project_controls import ProjectControls
 from project_experience import ExperienceReview, passed_check, review_draft, reviewed_text
 from project_long_task import command_identity, finish_round, goal_summary, next_round, pause_goal, recoverable, start_goal
-from ui_kit import COLORS as C, FlatButton, label, ui_font
-from ui_motion import settle_packed
+from ui_kit import COLORS as C, FlatButton, display_scale, label, ui_font
+from ui_motion import ActivityPulse, settle_packed
 
 TITLES = {'remember_memory': '保存长期记忆', 'list_files': '查看项目', 'search_text': '搜索项目',
           'read_file': '读取文件', 'write_file': '写入文件', 'replace_text': '修改文件',
@@ -117,7 +118,10 @@ class ActivityCard:
         self.identity = self.app.session_id
         self.assistant = record['result'].get('capability_mode') == 'assistant' if record else assistant
         self.activity, self.expanded, self.request, self.steps = '', False, None, 0
+        self.change_receipt = None
+        self._started_at = self._elapsed_job = self._last_event_kind = None
         self.frame = tk.Frame(self.app.transcript, bg=C['side'], padx=12, pady=8, bd=0, highlightthickness=0)
+        self.frame.bind('<Destroy>', self._cancel_elapsed, add='+')
         self.answer_mark = f'project-answer-{self.frame}'
         self.inner = tk.Frame(self.frame, bg=C['side'])
         self.inner.pack(fill='both', expand=True)
@@ -128,6 +132,8 @@ class ActivityCard:
         self.expand_button = FlatButton(self.header, '详情', self.toggle, variant='ghost', height=26, font_size=10,
                                         icon='chevron_down', icon_side='right')
         self.expand_button.pack(side='right', padx=(8, 0))
+        self.elapsed_label = label(self.header, '', size=9, color=C['muted'], anchor='e', width=10)
+        self.analysis_pulse = None
         self.status_label.pack(side='left', fill='x', expand=True)
         self.progress = label(self.inner, '', size=10, color=C['muted'], anchor='w', justify='left')
         from reasoning_view import ReasoningPanel
@@ -193,7 +199,7 @@ class ActivityCard:
         self.review_text.tag_configure('file', font=ui_font(self.app.root, 10, bold=True))
         self.review_text.tag_configure('metadata', foreground=C['muted'])
         self.review_text.tag_configure('added', foreground=C['success'])
-        self.review_text.tag_configure('removed', foreground='#a13243' if self.app.theme == 'light' else '#ff8c9b')
+        self.review_text.tag_configure('removed', foreground=C['danger'])
         self.review_text.pack(side='left', fill='x', expand=True)
         self.undo_box = tk.Frame(self.inner, bg=C['tint'], padx=9, pady=8)
         self.undo_label = label(self.undo_box, '恢复文件工具修改前的内容？后来有改动的文件会跳过。命令产生的改动无法自动撤回。',
@@ -227,7 +233,10 @@ class ActivityCard:
             width = available if (self.expanded or self.request or self.undo_box.winfo_manager()
                                   or self.reasoning_panel.text and self.reasoning_panel.expanded) else min(available, 420)
             inner_width = width - 2 * int(self.frame.cget('padx'))
-            self.status_label.configure(wraplength=inner_width - self.expand_button.winfo_reqwidth() - 8)
+            elapsed_width = self.elapsed_label.winfo_reqwidth() + 8 if self.elapsed_label.winfo_manager() else 0
+            pulse_width = self.analysis_pulse.winfo_reqwidth() + 6 if self.analysis_pulse is not None else 0
+            self.status_label.configure(wraplength=max(1, inner_width - self.expand_button.winfo_reqwidth()
+                                                       - elapsed_width - pulse_width - 8))
             self.progress.configure(wraplength=inner_width)
             for widget in (self.command_label, self.undo_label, self.check_hint):
                 widget.configure(wraplength=inner_width - 2 * int(widget.master.cget('padx')))
@@ -238,6 +247,68 @@ class ActivityCard:
         finally:
             self._resizing = False
         self.app.chat_scroll.changed()
+
+    def start_elapsed(self):
+        self._started_at = monotonic()
+        self.elapsed_label.pack(side='right', padx=(8, 0), before=self.status_label)
+        self._show_analysis_pulse(True)
+        self._update_elapsed()
+        self._elapsed_job = self.frame.after(1000, self._tick_elapsed)
+        self.resize()
+
+    def _update_elapsed(self):
+        total = int(monotonic() - self._started_at)
+        minutes, seconds = divmod(total, 60)
+        hours, minutes = divmod(minutes, 60)
+        clock = f'{hours}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes}:{seconds:02d}'
+        self.elapsed_label.configure(text='用时 ' + clock)
+
+    def _tick_elapsed(self):
+        self._elapsed_job = None
+        self._update_elapsed()
+        if self.controller.active is not self or not self.app.busy:
+            return
+        if self.app.generation_cancel.is_set() and self.status.get() != '正在停止…':
+            self.set_live_status('正在停止…')
+            self.resize()
+        self._elapsed_job = self.frame.after(1000, self._tick_elapsed)
+
+    def _cancel_elapsed(self, _event=None):
+        if self._elapsed_job is not None:
+            self.frame.after_cancel(self._elapsed_job)
+            self._elapsed_job = None
+
+    def _show_analysis_pulse(self, active):
+        if active == (self.analysis_pulse is not None):
+            return False
+        if active:
+            self.analysis_pulse = ActivityPulse(self.header, bg=C['side'], color=C['accent'], muted=C['muted'],
+                                                scale=display_scale(self.header))
+            self.analysis_pulse.pack(side='left', padx=(0, 6), before=self.status_label)
+            self.analysis_pulse.start()
+        else:
+            pulse, self.analysis_pulse = self.analysis_pulse, None
+            pulse.stop()
+            pulse.destroy()
+        return True
+
+    def stop_analysis(self):
+        if self.reasoning_panel.text:
+            self.reasoning_panel.finish()
+        if self._show_analysis_pulse(False):
+            self.resize()
+
+    def set_live_status(self, value, *, analyzing=False):
+        if self.app.generation_cancel.is_set():
+            value = '正在停止…'
+            analyzing = False
+        elif self.request is not None:
+            return False
+        changed = self._show_analysis_pulse(analyzing)
+        if value != self.status.get():
+            self.status.set(value)
+            return True
+        return changed
 
     def toggle(self):
         self.expanded = not self.expanded
@@ -263,7 +334,12 @@ class ActivityCard:
 
     def close_review(self):
         self.review_box.pack_forget()
-        self.review_button.configure(text='查看改动')
+        self._set_review_open(False)
+
+    def _set_review_open(self, opened):
+        self.review_button.configure(text='关闭改动' if opened else '查看改动')
+        if self.change_receipt is not None:
+            self.change_receipt.set_review_open(opened)
 
     def toggle_check(self):
         if self.assistant:
@@ -291,6 +367,11 @@ class ActivityCard:
             self.resize()
             settle_packed(self.detail, top=8, finish=self.resize)
             return
+        self.open_review()
+
+    def open_review(self, path=None):
+        if self.assistant:
+            return
         if not self.result or not self.result.get('run_dir') or self.controller.active is self:
             return
         if not self.expanded:
@@ -299,7 +380,8 @@ class ActivityCard:
         try:
             if self.result.get('snapshot_dir') and (self.result.get('snapshot') or {}).get('status') in ('ready', 'partial'):
                 from project_snapshot import review_snapshot
-                review = review_snapshot(ARTIFACTS / 'project_snapshots', self.result['snapshot_dir'], self.workspace)
+                review = review_snapshot(ARTIFACTS / 'project_snapshots', self.result['snapshot_dir'],
+                                         self.workspace, paths=(path,) if path is not None else None)
             else:
                 review = review_changes(ARTIFACTS / 'project_runs', self.result['run_dir'], self.workspace)
         except (OSError, ValueError, RuntimeError):
@@ -314,17 +396,33 @@ class ActivityCard:
             self.render_review_file(file)
         self.review_text.configure(state='disabled')
         self.review_text.yview_moveto(0)
-        self.review_box.pack(fill='x', pady=(6, 0), after=self.tools)
-        self.review_button.configure(text='关闭改动')
+        anchor = self.change_receipt if self.change_receipt is not None and self.change_receipt.winfo_manager() else self.tools
+        self.review_box.pack(fill='x', pady=(6, 0), after=anchor)
+        self._set_review_open(True)
         self.resize()
         settle_packed(self.review_box, top=6, finish=self.resize)
+
+    def _refresh_change_receipt(self, snapshot):
+        if snapshot and snapshot.get('files'):
+            if self.change_receipt is None:
+                from project_change_receipt import ProjectChangeReceipt
+
+                self.change_receipt = ProjectChangeReceipt(self.inner, self.toggle_review, self.open_review, self.resize)
+            if not self.change_receipt.winfo_manager():
+                self.change_receipt.pack(fill='x', pady=(7, 0))
+            self.change_receipt.refresh(snapshot)
+            self.review_button.pack_forget()
+        elif not self.assistant:
+            if self.change_receipt is not None:
+                self.change_receipt.pack_forget()
+            self.review_button.pack(side='left', before=self.undo_button)
 
     def render_review_file(self, file):
         status = {'unchanged': '最终内容与改动前相同', 'unavailable': '缺少可验证的前后版本',
                   'truncated': '超出预览上限'}
         summary = status.get(file['status'], f'+{file["added"]}  -{file["removed"]}')
         self.review_text.insert('end', file['path'] + ' · ' + summary + '\n', 'file')
-        for index, line in enumerate(file['diff'].splitlines(keepends=True)):
+        for index, line in enumerate(file['diff'].replace('\r\n', '\n').splitlines(keepends=True)):
             if index < 2 or line.startswith('@@'):
                 tag = 'metadata'
             else:
@@ -438,7 +536,24 @@ class ActivityCard:
     def event(self, event):
         if self.controller.active is not self:
             return
+        details_before = self.result or {}
         kind, tool = event.get('type'), event.get('tool', '')
+        if kind in ('harness_analysis', 'harness_reply_progress'):
+            if kind == 'harness_analysis':
+                changed = self.set_live_status('组件正在分析任务', analyzing=True)
+            elif type(count := event.get('received_chars')) is int and count > 0:
+                changed = self.set_live_status(f'组件正在回复 · 已接收 {count:,} 字符')
+            else:
+                return
+            if changed:
+                self.resize()
+                self.app.refresh_project_summary()
+            return
+        if kind == self._last_event_kind == 'harness_text':
+            # ACP emits only a generic receipt here. The actual reply is
+            # redacted and written once by finish().
+            return
+        self._last_event_kind = kind
         title = TITLES.get(tool, event.get('message', '正在处理'))
         mode = event.get('permission_mode') or (self.result or {}).get('permission_mode')
         if tool == 'run_command' and mode == 'automatic':
@@ -454,27 +569,31 @@ class ActivityCard:
                 self.result = {**self.result, 'permission_mode': mode}
                 self.append('权限 · ' + PERMISSION_LABELS[mode])
             self.result = apply_task_state(self.result, event.get('task_state'))
-            self.status.set('智能助手正在处理' if self.assistant else STATES['running'])
+            self.set_live_status('智能助手正在处理' if self.assistant else STATES['running'])
             self.show_progress()
         elif kind == 'model_start':
-            self.status.set('正在分析任务 · 第 ' + str(event.get('round', 1)) + ' 轮')
+            self.set_live_status('正在分析任务 · 第 ' + str(event.get('round', 1)) + ' 轮', analyzing=True)
         elif kind == 'reasoning':
             text = event.get('text')
             if isinstance(text, str) and text:
+                if text.strip():
+                    self._show_analysis_pulse(False)
                 self.result = {**(self.result or {}), 'reasoning': text[:24000]}
                 self.reasoning_panel.set_text(text)
-                self.reasoning_panel.pack(fill='x', pady=(6, 0), after=self.header)
-                self.status.set('模型正在思考…')
+                if not self.reasoning_panel.winfo_manager():
+                    self.reasoning_panel.pack(fill='x', pady=(6, 0), after=self.header)
+                if self.app.generation_cancel.is_set():
+                    self.reasoning_panel.finish()
         elif kind == 'model_end':
             self.reasoning_panel.finish()
-            self.status.set('正在整理结果…')
+            self.set_live_status('正在整理结果…')
         elif kind == 'progress':
             task_state = event.get('task_state')
             if isinstance(task_state, dict):
                 self.result = apply_task_state(self.result, task_state)
                 self.show_progress()
                 if task_state.get('phase') == 'checking':
-                    self.status.set(STATES['checking'])
+                    self.set_live_status(STATES['checking'])
         elif kind in ('context_usage', 'model_usage'):
             if isinstance(event.get('usage'), dict):
                 self.result = {**self.result, kind: event['usage']}
@@ -493,6 +612,14 @@ class ActivityCard:
                 receipts.append(receipt)
             self.result = {**self.result, 'native_delegations': receipts}
             self.show_progress()
+        elif kind == 'tool':
+            if tool == 'run_command' and mode == 'standard':
+                purpose = (event.get('request') or {}).get('purpose')
+                self.set_live_status('等待确认验证命令' if purpose == 'check' else '等待确认命令')
+            elif tool == 'harness_tool':
+                self.set_live_status('当前操作 · ' + ' '.join(title.split())[:80])
+            else:
+                self.set_live_status('正在' + title)
         elif kind == 'tool_result':
             self.steps += 1
             result = event.get('result', {})
@@ -501,7 +628,7 @@ class ActivityCard:
                 outcome = COMMAND_STATES.get(result.get('status'), outcome)
                 if result.get('status') == 'exited' and 'returncode' in result:
                     outcome = '退出码 ' + str(result['returncode'])
-            self.status.set(f'执行中 · 已记录 {self.steps} 步')
+            self.set_live_status(f'执行中 · 已记录 {self.steps} 步')
             activity = f'{title} · {outcome}'
             recent = (self.result or {}).get('tool_activity', [])
             self.result = {**(self.result or {}), 'tool_activity': [*recent[-3:], activity]}
@@ -529,19 +656,23 @@ class ActivityCard:
             steps = event.get('steps', [])
             if all(isinstance(step, str) for step in steps):
                 self.append('计划：\n' + '\n'.join(steps))
-            self.status.set('已整理执行计划')
+            self.set_live_status('已整理执行计划')
         elif kind == 'harness_text':
             self.append(event.get('message', ''))
-            self.status.set('组件正在回复')
+            self.set_live_status('组件正在回复')
         elif kind in ('instructions', 'context', 'resume'):
-            self.status.set(title)
+            self.set_live_status(title)
             files = event.get('files', [])
             self.append(title + ('\n' + '\n'.join(files) if files else ''))
         elif kind != 'finish':
-            self.status.set(title + '…')
+            self.set_live_status(title + '…')
         if kind in ('start', 'progress', 'tool_result', 'plan', 'instructions', 'context', 'resume', 'harness_text',
                     'reasoning', 'context_usage', 'model_usage', 'team_review', 'harness_delegation'):
             self.controller.save_card(self)
+        details_after = self.result or {}
+        if any(details_after.get(key) is not details_before.get(key)
+               for key in ('web_sources', 'team_reviews', 'native_delegations')):
+            self.app.invalidate_session_details()
         self.resize()
         self.controller.refresh_summary()
         self.app.chat_scroll.changed(content=True)
@@ -551,6 +682,7 @@ class ActivityCard:
             request['ready'].set()
             return
         self.request = request
+        self._show_analysis_pulse(False)
         details = request['details']
         self.approve_button.configure(text='允许此操作' if details.get('engine') == 'harness' else '执行这条命令')
         self.command_label.configure(text=('需要你确认组件操作\n程序：' if details.get('engine') == 'harness'
@@ -568,6 +700,7 @@ class ActivityCard:
                         else '等待确认验证命令' if details.get('purpose') == 'check' else '等待确认命令')
         self.app.select_page(0)
         self.resize()
+        self.app.refresh_project_summary()
         self.app.chat_scroll.changed(content=True)
 
     def decide(self, allowed):
@@ -584,6 +717,7 @@ class ActivityCard:
                 self.status.set(STATES['checking'])
             else:
                 self.status.set('命令已批准，等待执行' if allowed else '已跳过命令')
+            self.app.refresh_project_summary()
         self.resize()
 
     def _show_tool_activity(self):
@@ -596,6 +730,11 @@ class ActivityCard:
                 self.reasoning_panel.pack(fill='x', pady=(6, 0), after=self.header)
 
     def finish(self, result):
+        self._show_analysis_pulse(False)
+        if self._started_at is not None:
+            self._cancel_elapsed()
+            self._update_elapsed()
+            self._started_at = None
         self.decide(False)
         if (recent := (self.result or {}).get('tool_activity')) and not result.get('tool_activity'):
             result = {**result, 'tool_activity': recent}
@@ -611,7 +750,9 @@ class ActivityCard:
         supported = bool(result.get('snapshot_dir') and snapshot.get('status') in ('ready', 'partial'))
         count = 0 if self.assistant else (
             snapshot.get('count', 0) if supported else len({row['path'] for row in result.get('changes', [])}))
-        self.status.set(self.status_text(result.get('status')) + (f' · 修改 {count} 个文件' if count else ''))
+        receipt = snapshot if not self.assistant and supported and count and result.get('run_dir') else None
+        self._refresh_change_receipt(receipt)
+        self.status.set(self.status_text(result.get('status')) + (f' · 修改 {count} 个文件' if count and not receipt else ''))
         self.show_progress()
         if '[已撤回文件修改]' in self.activity:
             self.status.set('已执行文件撤回 · 展开过程查看结果')
@@ -669,10 +810,11 @@ class ActivityCard:
                     counts.append(f'{source_label} {count} 条')
             lines.append('联网来源 · ' + ' · '.join(counts))
         snapshot = result.get('snapshot') or {}
-        if snapshot.get('status') in ('ready', 'partial'):
-            lines.append('已保存本轮项目文件快照' if snapshot.get('status') == 'ready' else '项目文件快照仅覆盖部分内容，详情可查看范围')
-        elif result.get('snapshot_dir'):
-            lines.append('结束快照未确认；内置文件工具仍可使用原有修改记录')
+        if self.change_receipt is None or not self.change_receipt.winfo_manager():
+            if snapshot.get('status') in ('ready', 'partial'):
+                lines.append('已保存本轮项目文件快照' if snapshot.get('status') == 'ready' else '项目文件快照仅覆盖部分内容，详情可查看范围')
+            elif result.get('snapshot_dir'):
+                lines.append('结束快照未确认，内置文件工具的修改记录仍可查看')
         check = acceptance_summary(result)
         if check:
             lines.append(check)
@@ -807,38 +949,14 @@ class ProjectConversation:
         self.menu_assistant_enabled = tk.BooleanVar(value=True)
         self.use_memory = tk.BooleanVar(value=False)
         self.team_review_enabled = tk.BooleanVar(value=False)
-        self.bar = tk.Frame(app.context_bar, bg=C['bg'])
-        self.bar.pack(fill='x')
-        self.folder_button = FlatButton(self.bar, '选择项目', self.choose_workspace,
+        self.folder_button = FlatButton(app.context_bar, '选择项目', app.show_workspace_picker,
                                         variant='ghost', height=32, max_width=200, font_size=11, icon='folder')
-        self.chat_button = FlatButton(self.bar, '聊天', lambda: self.set_mode(False),
-                                      variant='selected', height=32, font_size=11)
-        self.project_button = FlatButton(self.bar, '做项目', lambda: self.set_mode(True),
-                                         variant='ghost', height=32, font_size=11)
+        self.folder_button.pack(anchor='w')
         self.permissions_button = FlatButton(app.composer_tools, '助手工具', self.show_permissions,
                                              variant='ghost', height=30, font_size=10,
                                              icon='chevron_down', icon_side='right')
         self.controls = ProjectControls(self)
         app.transcript.bind('<Configure>', lambda event: self.resize_cards(), add='+')
-        self.bar.bind('<Configure>', lambda event: self.layout_bar())
-
-    def layout_bar(self):
-        show_folder = self.enabled.get() or bool(self.workspace.get())
-        choices = (self.chat_button, self.project_button)
-        visible = (*choices, self.folder_button) if show_folder else choices
-        compact = show_folder and self.bar.winfo_width() < sum(button.winfo_reqwidth() for button in visible) + 20
-        layout = (show_folder, compact)
-        if getattr(self, '_bar_layout', None) == layout:
-            return
-        self._bar_layout = layout
-        for button in (*choices, self.folder_button):
-            button.grid_forget()
-        self.chat_button.grid(row=0, column=0, sticky='w')
-        self.project_button.grid(row=0, column=1, sticky='w', padx=(4, 0))
-        if compact:
-            self.folder_button.grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
-        elif show_folder:
-            self.folder_button.grid(row=0, column=2, sticky='w', padx=(8, 0))
 
     def resize_cards(self):
         for card in self.cards:
@@ -859,8 +977,6 @@ class ProjectConversation:
 
     def refresh(self):
         enabled = self.enabled.get()
-        self.chat_button.configure(variant='ghost' if enabled else 'selected')
-        self.project_button.configure(variant='selected' if enabled else 'ghost')
         workspace = self.workspace.get()
         name = Path(workspace).name or workspace
         self.folder_button.configure(text=name or '选择项目')
@@ -890,7 +1006,8 @@ class ProjectConversation:
         self.app.placeholder.configure(text='描述要完成的项目任务…' if enabled else '想聊点什么？')
         self.app._sync_send_button()
         self.menu_assistant_enabled.set(self.assistant_enabled.get())
-        self.layout_bar()
+        if bool(self.app.context_bar.winfo_manager()) != (enabled or bool(workspace)):
+            self.app.layout_chat()
         self.sync_busy()
         self.app.layout_composer_tools()
         self.app.update_chat_header()
@@ -1019,13 +1136,21 @@ class ProjectConversation:
         if self.app.busy:
             return
         folder = filedialog.askdirectory(parent=self.app.root, title='选择这段对话要处理的项目')
-        if not folder:
+        if folder:
+            return self.select_workspace(folder)
+
+    def select_workspace(self, folder):
+        if self.app.busy or not folder:
             return
-        folder = str(Path(folder).absolute())
         try:
-            if is_assistant_workspace(folder):
+            path = Path(folder).absolute()
+            if is_assistant_workspace(path):
                 self.app.status.set('智能助手的记录目录不能作为项目。')
                 return
+            if not path.is_dir():
+                self.app.status.set('找不到这个项目目录，请选择其他文件夹。')
+                return
+            folder = str(path)
         except (OSError, ValueError, RuntimeError) as error:
             self.app.status.set(str(error))
             return
@@ -1035,13 +1160,20 @@ class ProjectConversation:
             return
         mode = 'readonly' if self.permission_mode.get() == 'readonly' else 'standard'
         allow_write = self.allow_write.get() and mode != 'readonly'
-        self.save_settings(enabled=True, workspace=folder, permission_mode=mode, allow_write=allow_write)
+        try:
+            self.save_settings(enabled=True, workspace=folder, permission_mode=mode, allow_write=allow_write)
+        except (sqlite3.Error, OSError, ValueError):
+            logging.exception('Project folder could not be saved')
+            self.app.status.set('未能保存所选项目目录。')
+            return
         self.workspace.set(folder)
         self.team_review_enabled.set(False)
         self.apply_permission(mode, allow_write)
         self.enabled.set(True)
         self.app.tool_mode.set(False)
         self.refresh()
+        if self.app.session_id:
+            self.app.refresh_recent()
         self.app.select_page(0)
         self.app.input.focus_set()
 
@@ -1126,7 +1258,7 @@ class ProjectConversation:
 
     def sync_busy(self):
         state = 'disabled' if self.app.busy else 'normal'
-        for button in (self.chat_button, self.project_button, self.folder_button, self.permissions_button):
+        for button in (self.folder_button, self.permissions_button):
             button.configure(state=state)
         self.controls.sync_state()
         for card in self.cards:
@@ -1212,6 +1344,7 @@ class ProjectConversation:
         permission = self.permission_mode.get()
         self.invalidate_checks(card.workspace)
         card.status.set('正在运行你指定的检查')
+        self.app.refresh_project_summary()
 
         def work():
             return run_verification(card.workspace, command, cancel_event=app.generation_cancel,
@@ -1248,6 +1381,7 @@ class ProjectConversation:
             else:
                 app.status.set(summary)
             self.sync_busy()
+            self.app.refresh_project_summary()
         app.submit('正在检查项目', work, done, cancellable=True)
         self.sync_busy()
 
@@ -1306,7 +1440,7 @@ class ProjectConversation:
             self.set_mode(True)
         self.send(resume_from=card.result['run_dir'], recovery_confirmed=recovery_confirmed)
 
-    def send(self, *, resume_from=None, recovery_confirmed=False, repair_attempt=0, assistant=False):
+    def send(self, *, resume_from=None, recovery_confirmed=False, repair_attempt=0, assistant=False, followup=None):
         app = self.app
         if app.busy:
             return
@@ -1326,7 +1460,11 @@ class ProjectConversation:
                                or previous_goal['round'] != repair_attempt):
             app.status.set('这条长任务已没有可自动执行的轮次。')
             return
-        draft = '' if repair_attempt else app.input.get('1.0', 'end').strip()
+        draft = ''
+        if followup is not None:
+            draft = followup[1].strip()
+        elif not repair_attempt:
+            draft = app.input.get('1.0', 'end').strip()
         continue_task = ASSISTANT_CONTINUE_TASK if assistant else CONTINUE_TASK
         task = (f"自动续修 {repair_attempt}/{previous_goal['max_rounds'] - 1}：固定检查未通过。请根据实际失败输出修复原任务，程序会重新检查。"
                 if repair_attempt else draft or (continue_task if resume_from else ''))
@@ -1360,7 +1498,7 @@ class ProjectConversation:
                 app.status.set(str(error))
                 return
             if not repair_attempt and (app.image_path or app.skill_file):
-                app.status.set('做项目暂时只处理文字文件。请先在 + 菜单移除图片或 CSV 附件，草稿会保留。')
+                app.status.set('freeagents 暂时只处理文字项目任务。请先在 + 菜单移除图片或 CSV 附件，草稿会保留。')
                 return
             from harness_settings import load_preferences as load_execution_preferences
             execution = load_execution_preferences(app.sessions)
@@ -1476,15 +1614,18 @@ class ProjectConversation:
             if identity is None:
                 identity = app.sessions.create(agent_id=ai_id)
             self.save_settings(session_id=identity)
-            if not repair_attempt and hasattr(app, 'draft_session_id'):
+            if followup is not None:
+                app.sessions.append(identity, 'user', task, followup_id=followup[0])
+            elif not repair_attempt and hasattr(app, 'draft_session_id'):
                 app.sessions.append(identity, 'user', task, draft_from=app.draft_session_id,
                                     draft_agent_id=app.draft_ai_id)
             else:
                 app.sessions.append(identity, 'user', task)
-            app.sessions.set('client_ai_session:' + ai_id, identity)
+            if followup is None:
+                app.sessions.set('client_ai_session:' + ai_id, identity)
         except (OSError, sqlite3.Error, ValueError):
             logging.exception('Task submission could not be saved')
-            app.status.set('未能保存会话，草稿会保留。')
+            app.status.set('未能保存会话，草稿会保留。' if followup is None else '未能发送排队消息。')
             return
         app.session_id = identity
         app.set_context_usage(identity, None)
@@ -1493,12 +1634,15 @@ class ProjectConversation:
         app.history.append({'role': 'user', 'content': task})
         turn_start = app.transcript.index('end-1c')
         app.append_heading('自动续修' if repair_attempt else '你', 'user', prompt=task)
-        app.chat_scroll.jump_to_latest()
+        if followup is None:
+            app.chat_scroll.jump_to_latest()
         app.write(app.transcript, task + '\n\n', True)
         app.append_heading(ai_profile['name'], 'assistant')
         app.pending_chat, app.streamed = None, ''
         app.last_episode, app.last_tool_result = None, None
-        if not repair_attempt:
+        if followup is not None:
+            app._followup_submitted(followup[0])
+        elif not repair_attempt:
             if hasattr(app, 'clear_submitted_draft'):
                 app.clear_submitted_draft()
             else:
@@ -1538,6 +1682,7 @@ class ProjectConversation:
         if run_team:
             self.team_review_enabled.set(False)
         self.active = card
+        card.start_elapsed()
         self.refresh_summary()
         app.refresh_recent()
         assistant_index = card.assistant_index
@@ -1747,6 +1892,7 @@ class ProjectConversation:
                     self.save_card(card)
                     app.record_memory_activity(memory_notice)
             app.status.set(notice)
+            app.invalidate_session_details()
             app.refresh_model_state()
             self.sync_busy()
             self.refresh_summary()
@@ -1759,6 +1905,7 @@ class ProjectConversation:
                 card.result['goal'] = pause_goal(result['goal'], '未能开始下一轮，可从最新任务卡恢复。')
                 self.save_card(card)
                 self.refresh_goal_cards(goal['id'])
+            return saved and result.get('status') == 'completed'
         app.submit('智能助手正在处理' if assistant else '项目助手正在处理', work, done, cancellable=True)
         self.sync_busy()
         return True
@@ -1819,4 +1966,5 @@ class ProjectConversation:
             card.append(notice)
         card.show_progress()
         card.resize()
+        app._sync_send_button()
         self.refresh_summary()

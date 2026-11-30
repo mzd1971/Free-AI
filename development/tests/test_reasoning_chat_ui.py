@@ -130,6 +130,25 @@ class NativeReasoningChat(unittest.TestCase):
         app.load_conversation(identity)
         self.assertIn('回答\n停止前的正文。\n\n[已停止', app.transcript.get('1.0', 'end-1c'))
 
+        root.deiconify()
+        root.geometry('1220x810')
+        root.update()
+        archived_wrapper, _ = app._reasoning_views[0]
+        with patch.object(archived_wrapper, 'update_idletasks', wraps=archived_wrapper.update_idletasks) as relayout:
+            fresh = app._mount_reasoning_view()
+            fresh.append('新说明。\n' * 16)
+            root.update()
+            wrapper = fresh.master
+            collapsed_height = wrapper.winfo_reqheight()
+            fresh.toggle()
+            root.update()
+            relayout.assert_not_called()
+        self.assertGreater(wrapper.winfo_reqheight(), collapsed_height)
+        root.geometry('1080x810')
+        root.update()
+        self.assertEqual(wrapper.winfo_reqwidth(), max(180, app.transcript.winfo_width() - 28))
+        self.assertEqual(archived_wrapper.winfo_reqwidth(), wrapper.winfo_reqwidth())
+
         legacy = app.sessions.create()
         app.sessions.append(legacy, 'assistant', '旧版回答。\U0001f680\n\n' + notice)
         app.sessions.append(legacy, 'assistant', '模型引用。\n\n' + notice, memory_notice='')

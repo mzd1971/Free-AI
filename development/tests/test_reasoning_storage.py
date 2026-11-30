@@ -5,6 +5,7 @@ import tempfile
 import tkinter as tk
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app_state import PROJECT_RECORD_LIMIT, REASONING_LIMIT, Sessions
 from reasoning_view import ReasoningPanel
@@ -153,6 +154,31 @@ class ReasoningPanelTests(unittest.TestCase):
         self.panel.destroy()
         self.assertNotIn(idle_update, self.root.tk.call('after', 'info'))
         self.root.update_idletasks()
+
+    def test_live_pulse_starts_once_and_stops_when_the_explanation_finishes(self):
+        panel = ReasoningPanel(self.root, compact=True)
+        panel.set_text('旧说明。')
+        panel.finish()
+        self.assertIsNone(panel._pulse)
+        panel.append('正在核对。')
+        self.root.update_idletasks()
+        pulse = panel._pulse
+        self.assertEqual(pulse.winfo_manager(), 'pack')
+        self.assertEqual(panel._header.cget('text'), '模型正在分析')
+        panel.set_activity('review', '核对结果', 'refresh')
+        self.assertEqual(panel.pack_slaves()[:2], [panel._activity, panel._header_row])
+        with patch.object(pulse, 'start', wraps=pulse.start) as start, patch.object(
+                pulse, 'stop', wraps=pulse.stop) as stop:
+            panel.append('继续检查。')
+            self.root.update_idletasks()
+            panel.toggle()
+            self.assertIs(panel._pulse, pulse)
+            start.assert_not_called()
+            panel.finish()
+            stop.assert_called_once_with()
+            self.assertIsNone(panel._pulse)
+            self.assertFalse(pulse.winfo_exists())
+            self.assertEqual(panel._header.cget('text'), '模型说明')
 
 
 if __name__ == '__main__':

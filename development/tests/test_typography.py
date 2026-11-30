@@ -104,10 +104,10 @@ class TypographyTests(unittest.TestCase):
                         button = FlatButton(root, '反馈并存为待确认建议', width=100, height=28)
                         button.pack()
                         style = ttk.Style(root)
-                        self.assertEqual(style.lookup('TCombobox', 'foreground', ('readonly',)), colors['text'])
-                        self.assertEqual(style.lookup('TCombobox', 'fieldbackground', ('readonly',)), colors['input'])
-                        self.assertEqual(style.lookup('TCombobox', 'selectforeground', ('readonly',)), colors['selection_fg'])
-                        self.assertEqual(style.lookup('TCombobox', 'selectbackground', ('readonly',)), colors['selection_bg'])
+                        for option, role in (('foreground', 'text'), ('fieldbackground', 'input'),
+                                             ('selectforeground', 'selection_fg'), ('selectbackground', 'selection_bg')):
+                            value = style.lookup('TCombobox', option, ('readonly',))
+                            self.assertEqual(root.winfo_rgb(value), root.winfo_rgb(colors[role]))
 
                         for size, expected in (('normal', '标准'), ('extra_large', '特大')):
                             set_text_size(root, size)

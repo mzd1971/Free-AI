@@ -8,6 +8,7 @@ import webbrowser
 from agent_web import SEARCH_PROVIDER
 from harness_settings import load_preferences
 from plugin_index import INDEX_KEY, MAX_INDEXES, discover_index, index_url, index_urls
+from ui_controls import SwitchRow
 from ui_kit import COLORS as C, FlatButton, RoundedFrame, ScrollArea, label
 
 
@@ -22,24 +23,21 @@ class NetworkPanel(tk.Frame):
         super().__init__(parent, bg=C['bg'])
         self.app = app
         self.current = tk.StringVar(self)
+        self.allowed = tk.BooleanVar(self)
         card = RoundedFrame(self, padding=(18, 14), radius=14)
         card.pack(fill='x', pady=8)
         _line(card.body, '当前对话的联网工具', size=15, bold=True).pack(fill='x')
         _line(card.body, textvariable=self.current, color=C['muted']).pack(fill='x', pady=8)
         _line(card.body, f'内置搜索由 {SEARCH_PROVIDER} 提供。读取网页时直接连接所选站点。'
                         '任务详情保留来源和网址。', color=C['muted']).pack(fill='x')
-        _line(card.body, 'Harness 的外部工具由已启用的 MCP 连接器管理。', color=C['muted']).pack(fill='x', pady=5)
-        actions = tk.Frame(card.body, bg=C['surface'])
-        actions.pack(fill='x', pady=(6, 0))
-        self.toggle = FlatButton(actions, '', self.change, width=138, variant='primary', height=34)
-        self.toggle.pack(side='left')
-        FlatButton(actions, '管理连接器', lambda: app.show_plugins('connectors'),
-                   variant='ghost', height=34).pack(side='left', padx=7)
+        self.toggle = SwitchRow(card.body, '允许当前对话搜索和读取公开网页', self.allowed, self.change,
+                                font_size=11)
+        self.toggle.pack(fill='x', pady=(6, 0))
         self.refresh()
 
     def change(self):
         project = self.app.project
-        project.menu_allow_web.set(not project.allow_web.get())
+        project.menu_allow_web.set(self.allowed.get())
         project.save_web_permission()
         self.refresh()
 
@@ -48,10 +46,13 @@ class NetworkPanel(tk.Frame):
         status = '已开启' if project.allow_web.get() else '已关闭'
         preferences = load_preferences(self.app.sessions)
         dsh = project.enabled.get() and preferences['engine'] == 'harness'
-        self.current.set('当前项目使用 Harness，可在连接器中管理外部工具。' if dsh
-                         else f'本轮内置联网权限 · {status}')
-        self.toggle.configure(text='关闭内置联网' if project.allow_web.get() else '开启内置联网',
-                              state='disabled' if dsh or self.app.busy else 'normal')
+        self.current.set('当前项目使用 Harness，可在 MCP 标签页管理外部工具。' if dsh
+                         else f'当前对话的内置联网权限 · {status}')
+        if self.allowed.get() != project.allow_web.get():
+            self.allowed.set(project.allow_web.get())
+        state = 'disabled' if dsh or self.app.busy else 'normal'
+        if self.toggle.cget('state') != state:
+            self.toggle.configure(state=state)
 
     sync_busy = refresh
 
@@ -86,7 +87,8 @@ class PluginIndexesPanel(tk.Frame):
         self.remove = FlatButton(source_row, '移除', self.remove_index, height=30, variant='ghost')
         self.remove.pack(side='left')
         _line(controls.body, textvariable=self.notice, color=C['muted']).pack(fill='x')
-        ttk.Entry(self, textvariable=self.query).pack(fill='x', pady=(4, 4))
+        _line(self, '筛选已读取的目录条目', size=10, color=C['muted']).pack(fill='x', pady=(4, 0))
+        ttk.Entry(self, textvariable=self.query).pack(fill='x', pady=(3, 4))
         self.area = ScrollArea(self, scrollbar=True)
         self.area.pack(fill='both', expand=True)
         self.query.trace_add('write', lambda *_args: self.render())

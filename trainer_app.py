@@ -4,7 +4,9 @@ import logging
 import os
 from pathlib import Path
 import queue
+import sqlite3
 import threading
+from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, ttk
 from uuid import uuid4
@@ -17,8 +19,10 @@ from epistemology import KnowledgeStore
 from epistemology_ui import EpistemologyPanel
 import training_desktop as bridge
 import training_extension as extension
+from system_theme import SystemThemeWatcher
+from training_options import DEFAULT_OPTIONS, normalize_training_options, save_active_training_options
 from ui_kit import (
-    COLORS, CLIENT_LIGHT_COLORS, FlatButton, Icon, RoundedFrame, ScrollArea, background, label,
+    COLORS, CLIENT_LIGHT_COLORS, FlatButton, Icon, RoundedFrame, ScrollArea, apply_theme, background, label,
     set_text_size, setup_theme, text_scale, ui_font,
 )
 from ui_preferences import TEXT_SIZES, load_text_size, save_text_size
@@ -27,7 +31,10 @@ from ui_preferences import TEXT_SIZES, load_text_size, save_text_size
 DATA_NAMES = {'sft_train.jsonl': '练习题', 'sft_validation.jsonl': '挑选成果用的新题',
               'sft_test.jsonl': '最后检查用的新题', 'sft_general_test.jsonl': '基础能力检查题'}
 TRAINER_CONTENT_WIDTH = 1200
-TRAINER_THEMES = {'跟随客户端': 'client', '白蓝': 'light', '经典深色': 'dark', '边缘行者 · 霓虹': 'cyberpunk'}
+TRAINER_THEMES = {'跟随客户端': 'client', '跟随系统': 'system', '白蓝': 'light', '经典深色': 'dark',
+                  '边缘行者 · 霓虹': 'cyberpunk'}
+_TRAINER_THEME_NAMES = {key: name for name, key in TRAINER_THEMES.items()}
+_STUDIO_LIGHT_COLORS = {**CLIENT_LIGHT_COLORS, 'bg': '#f5f7fa', 'side': '#f9fafb'}
 
 
 class ControlRow(tk.Frame):
@@ -35,22 +42,28 @@ class ControlRow(tk.Frame):
     def __init__(self, parent):
         super().__init__(parent, bg=background(parent))
         self.hidden = set()
+        self._positions = {}
         self.bind('<Configure>', self.reflow)
 
     def reflow(self, event=None):
         x = y = line_height = 0
         width = self.winfo_width()
+        positions = {}
         for widget in self.winfo_children():
             if widget in self.hidden:
-                widget.place_forget()
+                if widget in self._positions:
+                    widget.place_forget()
                 continue
             requested = min(widget.winfo_reqwidth(), width)
             if x and x + requested > width:
                 x, y, line_height = 0, y + line_height + 5, 0
-            widget.place(x=x, y=y, width=requested)
+            position = positions[widget] = (x, y, requested)
+            if self._positions.get(widget) != position or not widget.winfo_manager():
+                widget.place(x=x, y=y, width=requested)
             x += requested + 8
             line_height = max(line_height, widget.winfo_reqheight())
         height = y + line_height + 5
+        self._positions = positions
         if int(self.cget('height')) != height:
             self.configure(height=height)
 
@@ -98,7 +111,46 @@ def load_result(directory):
         raise ValueError('训练前后对比记录格式不正确。原始文件仍然保留。')
     from training_evaluation import evaluate_run
     return {'path': directory, 'summary': summary, 'comparisons': comparisons,
-            'acceptance': evaluate_run(directory)}
+            'acceptance': evaluate_run(directory), 'generation': training_run_options(directory)}
+
+
+def training_run_options(directory):
+    path = Path(directory) / 'run_config.json'
+    try:
+        if path.stat().st_size > 128 * 1024:
+            return {}
+        config = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(config, dict) or 'advanced_options' not in config:
+            return {}
+        count = config.get('system_prompt_tokens')
+        limit = config.get('generation_max_tokens')
+        return {'advanced_options': normalize_training_options(config['advanced_options']),
+                'system_prompt_tokens': count if type(count) is int and count >= 0 else None,
+                'generation_max_tokens': limit if type(limit) is int and 1 <= limit <= 2048 else None}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def generation_settings_text(record):
+    if not record:
+        return ''
+    options = record['advanced_options']
+    def optional(key):
+        value = options[key]
+        return '关闭' if value is None else f'{value:g}'
+    sampling = f"温度 {options['temperature']:g}" if options['temperature'] else '确定模式'
+    ceiling = record.get('generation_max_tokens') or options['max_new_tokens'] or 192
+    settings = f'验收生成 · {sampling} · 上限 {ceiling} Token\n'
+    if options['temperature']:
+        settings += f"Top K {options['top_k']} · Top P {optional('top_p')} · 最小 P {optional('min_p')} · "
+    settings += f"重复惩罚 {optional('repetition_penalty')}"
+    if type(record.get('system_prompt_tokens')) is int:
+        settings += f"\n系统提示词 · {record['system_prompt_tokens']} Token"
+    if options['response_schema'] is not None:
+        settings += ' · JSON 结构化输出'
+    if options['notes']:
+        settings += '\n\n实验笔记\n' + options['notes']
+    return '\n\n' + settings
 
 
 def acceptance_label(report):
@@ -131,7 +183,8 @@ def result_text(result):
             '这是回答偏差的数值，越低越好；它不等于正确率。\n'
             f"保留第 {summary.get('best_epoch', '未记录')} 轮成果 · 调整 {summary.get('updates', '未记录')} 次 · "
             f"训练用时 {number('training_seconds', 1)} 秒\n"
-            f"另有 {len(result['comparisons'])} 道未参与训练的题目，可逐题查看前后回答。")
+            f"另有 {len(result['comparisons'])} 道未参与训练的题目，可逐题查看前后回答。"
+            + generation_settings_text(result.get('generation')))
 
 
 class TrainingKnowledgePanel(EpistemologyPanel):
@@ -232,9 +285,10 @@ class TrainerApp:
         self.parent = parent if parent is not None else root
         self.client = client
         self.embedded = client is not None
+        self._theme_watcher = None
         if self.embedded:
             self.settings = client.sessions
-            self.theme = client.theme
+            self.theme = getattr(root, '_free_ai_theme', client.theme)
             self.manager = client.manager
             self.knowledge = client.knowledge
         else:
@@ -245,7 +299,7 @@ class TrainerApp:
         self._disposed = False
         self._root_bindings = []
         self._variable_traces = []
-        self._layout_after_id = self.poll_id = None
+        self._layout_after_id = self._log_follow_id = self.poll_id = None
         self._controls_locked = None
         self.control_rows = []
         self.busy = self.cancellable = False
@@ -308,15 +362,13 @@ class TrainerApp:
         theme_choice = self.settings.get('trainer_theme', 'client')
         if theme_choice not in TRAINER_THEMES.values():
             theme_choice = 'client'
-        self.theme = self.settings.get('client_theme', 'light') if theme_choice == 'client' else theme_choice
-        if self.theme not in ('cyberpunk', 'dark', 'light'):
-            self.theme = 'light'
+        self._theme_preference = theme_choice
+        self.theme = self._resolve_standalone_theme(theme_choice)
         preference = load_text_size()
-        studio_palette = {**CLIENT_LIGHT_COLORS, 'bg': '#f5f7fa', 'side': '#f9fafb'}
         setup_theme(root, 'Free AI · 训练工作台', size=(1440, 920), min_size=(760, 560),
-                    text_size=preference, theme=self.theme, palette=studio_palette if self.theme == 'light' else None)
-        self.theme_choice = tk.StringVar(root, value=next(name for name, value in TRAINER_THEMES.items() if value == theme_choice))
-        self.theme_notice = tk.StringVar(root)
+                    text_size=preference, theme=self.theme,
+                    palette=_STUDIO_LIGHT_COLORS if self.theme == 'light' else None)
+        self.theme_choice = tk.StringVar(root, value=_TRAINER_THEME_NAMES[theme_choice])
         self.text_size = tk.StringVar(root, value=next(name for name, value in TEXT_SIZES.items() if value == preference))
 
     def frame(self, parent, color=None, **kwargs):
@@ -331,6 +383,7 @@ class TrainerApp:
         for page in self.pages:
             page.bind_wheel(page.body)
         self.bind_root('<<FreeAITextSizeChanged>>', self._queue_reflow)
+        self.bind_root('<<FreeAIThemeChanged>>', self._theme_changed)
 
     def bind_root(self, event, callback):
         self._root_bindings.append((event, self.root.bind(event, callback, add='+')))
@@ -357,24 +410,48 @@ class TrainerApp:
             logging.exception('Unable to save desktop text size')
 
     def change_theme(self, event=None):
+        if self.embedded:
+            return
         choice = TRAINER_THEMES.get(self.theme_choice.get())
         if choice is None:
+            self.theme_choice.set(_TRAINER_THEME_NAMES[self._theme_preference])
             return
         try:
-            self.settings.set('trainer_theme', choice)
-        except Exception:
+            if choice != self._theme_preference:
+                self.settings.set('trainer_theme', choice)
+        except (OSError, sqlite3.Error):
             logging.exception('Unable to save trainer theme')
-            self.status.set('主题偏好未能保存。')
+            self.theme_choice.set(_TRAINER_THEME_NAMES[self._theme_preference])
+            self.status.set('无法保存主题设置，请重试。')
             return
-        self.theme_notice.set('已保存主题，下次打开训练端时生效。')
-        self.theme_notice_label.pack(fill='x', pady=(0, 8), before=self.page_holder)
+        self._theme_preference = choice
+        self._apply_standalone_theme(self._resolve_standalone_theme(choice))
+
+    def _resolve_standalone_theme(self, choice):
+        if choice == 'client':
+            choice = self.settings.get('client_theme', 'light')
+        if choice == 'system':
+            if self._theme_watcher is None:
+                self._theme_watcher = SystemThemeWatcher(self.root, self._apply_standalone_theme)
+            return self._theme_watcher.start()
+        if self._theme_watcher is not None:
+            self._theme_watcher.stop()
+        return choice if choice in ('light', 'dark', 'cyberpunk') else 'light'
+
+    def _apply_standalone_theme(self, theme):
+        if theme != self.theme:
+            self.theme = theme
+            apply_theme(self.root, theme, palette=_STUDIO_LIGHT_COLORS if theme == 'light' else None)
+
+    def _theme_changed(self, event):
+        from trainer_studio import _style_fields
+
+        self.theme = self.root._free_ai_theme
+        _style_fields(self)
 
     def _queue_reflow(self, event=None):
-        if self._disposed:
-            return
-        if self._layout_after_id is not None:
-            self.root.after_cancel(self._layout_after_id)
-        self._layout_after_id = self.root.after_idle(self.reflow)
+        if not self._disposed and self._layout_after_id is None:
+            self._layout_after_id = self.root.after_idle(self.reflow)
 
     def reflow(self):
         self._layout_after_id = None
@@ -400,7 +477,13 @@ class TrainerApp:
     @staticmethod
     def wrap_label(parent, text='', **kwargs):
         widget = label(parent, text, wraplength=480, anchor='w', justify='left', **kwargs)
-        widget.bind('<Configure>', lambda event: widget.configure(wraplength=max(1, event.width - 4)))
+
+        def wrap(event):
+            width = max(1, event.width - 4)
+            if width != int(widget.cget('wraplength')):
+                widget.configure(wraplength=width)
+
+        widget.bind('<Configure>', wrap)
         return widget
 
     def card(self, parent, title, *, icon):
@@ -454,18 +537,28 @@ class TrainerApp:
         return widget
 
     @staticmethod
-    def write(widget, value, append=False):
+    def write(widget, value, append=False, *, follow=True):
         widget.configure(state='normal')
         if not append:
             widget.delete('1.0', 'end')
         widget.insert('end', str(value))
-        widget.see('end')
+        if follow:
+            widget.see('end')
         widget.configure(state='disabled')
 
     def write_log(self, value, append=False):
-        self.write(self.log, value, append)
+        follow = bool(self.log_wrapper.winfo_manager()) and (
+            not append or self._log_follow_id is not None or self.log.yview()[1] >= .9999)
+        self.write(self.log, value, append, follow=False)
+        if follow and self._log_follow_id is None:
+            self._log_follow_id = self.root.after_idle(self._follow_log)
         if not self.log_card.winfo_manager():
             self.log_card.pack(fill='x', pady=(0, 10))
+
+    def _follow_log(self):
+        self._log_follow_id = None
+        if self.log_wrapper.winfo_manager():
+            self.log.see('end')
 
     def _training_page(self, page):
         from trainer_studio import build_training_page
@@ -701,17 +794,23 @@ class TrainerApp:
             '单题过长会在训练前检查时提示，请保留关键内容。')
 
     def refresh_setup(self):
-        tools_ready = extension.training_python() is not None
+        interpreter = extension.training_python()
+        advanced = getattr(self, 'advanced_options', None)
+        needs_json = advanced is not None and advanced.structured_enabled()
+        needs_addon = bool(interpreter and needs_json and not extension.structured_output_ready(interpreter))
+        tools_ready = interpreter is not None and not needs_addon
         model_ready = self.model_ready()
         selected = self.trainer_model.get() == 'legacy-training-model'
         notice = ' · '.join(part for needed, part in ((not model_ready, '模型约 1.5 GB'),
-                                                    (not tools_ready, '训练工具需下载数 GB')) if needed)
+                                                    (interpreter is None, '训练工具需下载数 GB'),
+                                                    (needs_addon, '结构化输出需要 JSON 组件')) if needed)
         self.preparation_notice.set(notice)
         if notice:
             self.setup_notice.pack(fill='x', pady=(3, 10), before=self.setup_actions)
         else:
             self.setup_notice.pack_forget()
         working = self.busy or self.host_busy
+        self.tools_button.configure(text='安装 JSON 组件' if needs_addon else '准备训练工具')
         self.model_button.configure(state='disabled' if working else 'normal')
         self.use_model_button.configure(state='disabled' if working else 'normal')
         self.setup_actions.hide_controls(*(button for hide, button in (
@@ -736,9 +835,11 @@ class TrainerApp:
         return (ROOT / 'models/Qwen3-0.6B/model.safetensors').is_file() or self.manager.ready('legacy-training-model')
 
     def prepare_tools(self):
+        advanced = getattr(self, 'advanced_options', None)
+        additional = {'structured_output': True} if advanced is not None and advanced.structured_enabled() else {}
         def emit(text):
             self.events.put(('update', lambda value: self.write_log(value + '\n', True), text))
-        self.submit('正在准备训练工具', lambda: extension.install_training(emit, self.cancel_event),
+        self.submit('正在准备训练工具', lambda: extension.install_training(emit, self.cancel_event, **additional),
                     lambda _: self.refresh_setup(), cancellable=True)
 
     def prepare_model(self):
@@ -783,13 +884,32 @@ class TrainerApp:
             self.select_page(0)
             self.status.set('请先准备训练工具和独立的入门模型。')
             return
+        panel = getattr(self, 'advanced_options', None)
+        try:
+            advanced = panel.snapshot() if panel is not None else DEFAULT_OPTIONS.copy()
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        if advanced['response_schema'] is not None and not extension.structured_output_ready(interpreter):
+            self.refresh_setup()
+            self.status.set('请先点击「安装 JSON 组件」，再开始结构化验收。')
+            return
         if not self.embedded:
             from compute_guard import busy_reason
             occupied = busy_reason()
             if occupied:
                 self.status.set(occupied + ' 请先在客户端设置中释放模型。')
                 return
+        if panel is not None:
+            try:
+                save_active_training_options(self.settings, advanced)
+            except (sqlite3.Error, OSError, ValueError):
+                logging.exception('Unable to save training options')
+                self.status.set('高级配置未能保存，当前输入会保留。')
+                return
+            panel.mark_saved(advanced)
         stop_path = ARTIFACTS / ('stop-' + uuid4().hex + '.flag')
+        options_path = stop_path.with_suffix('.options.json') if advanced != DEFAULT_OPTIONS else None
         settings = (self.dataset.get(), self.epochs.get(), self.learning_rate.get(),
                     self.adapter.get().strip(), self.agent_target.get(), stop_path)
         self.stop_path = stop_path
@@ -801,7 +921,11 @@ class TrainerApp:
         self.write_log('开始检查教学数据并准备训练。原始模型与以前的成果都会保留。\n')
         def work():
             try:
-                command = bridge.training_command(*settings)
+                if options_path is None:
+                    command = bridge.training_command(*settings)
+                else:
+                    options_path.write_text(json.dumps(advanced, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+                    command = bridge.training_command(*settings, options_path=options_path)
                 command[0] = str(interpreter)
                 if self.cancel_event.is_set():
                     return {'cancelled': True}
@@ -820,6 +944,8 @@ class TrainerApp:
                 raise
             finally:
                 stop_path.unlink(missing_ok=True)
+                if options_path is not None:
+                    options_path.unlink(missing_ok=True)
         def done(result):
             self.training_details['result'] = result
             if result.get('cancelled'):
@@ -853,6 +979,8 @@ class TrainerApp:
         kind = event.get('event')
         if kind == 'loaded':
             text = f"模型已加载 · {event.get('gpu', '')}"
+            if type(event.get('system_prompt_tokens')) is int:
+                text += f" · 系统提示词 {event['system_prompt_tokens']} Token"
         elif kind == 'train':
             text = f"第 {event['epoch']} 轮 · 已调整 {event['update']} 次 · 练习题偏差 {event['mean_loss']:.4f}"
         elif kind == 'epoch_end':
@@ -986,14 +1114,18 @@ class TrainerApp:
         row = self.run_rows[selected[0]]
         self.finetune_details = row.get('summary', {})
         if not row['completed']:
+            generation = training_run_options(row['path'])
+            self.finetune_details = {**self.finetune_details, **generation}
             self.result = None
             self._refresh_publish_button()
-            self.record_summary.set('这次训练未完成全部检查，不能据此判断是否进步。可打开文件夹查看保留的记录。')
+            self.record_summary.set('这次训练未完成全部检查，不能据此判断是否进步。可打开文件夹查看保留的记录。'
+                                    + generation_settings_text(generation))
             self.answer_comparison_card.pack_forget()
             return
         try:
             self.result = load_result(row['path'])
-            self.finetune_details = {**self.result['summary'], 'acceptance': self.result['acceptance']}
+            self.finetune_details = {**self.result['summary'], **self.result['generation'],
+                                     'acceptance': self.result['acceptance']}
             self.record_summary.set(result_text(self.result))
             values = [f"{index + 1}. {item.get('prompt', '')[:90]}" for index, item in enumerate(self.result['comparisons'])]
             self.question_picker.configure(values=values)
@@ -1063,11 +1195,14 @@ class TrainerApp:
             text = value.get('text', '未记录') if isinstance(value, dict) else str(value)
             if isinstance(value, dict) and value.get('hit_token_limit'):
                 text += '\n\n[本次回答达到长度上限，可能尚未说完。]'
+            if isinstance(value, dict) and value.get('structured_output_valid') is False:
+                text += '\n\n[本次回答未通过 JSON 结构检查。]'
             self.write(widget, text)
         group = '基础能力检查' if row.get('group') == 'general' else '新题检查'
         case = next((case for case in self.result.get('acceptance', {}).get('cases', [])
                      if case['id'] == row.get('id')), {})
         statuses = {'passed': '通过', 'failed': '未通过', 'token_limit': '输出被截断',
+                    'schema_invalid': '输出不符合 JSON 规则',
                     'missing': '缺少结果', 'invalid': '结果无效', 'unscored': '人工查看'}
         score = ' · '.join(f"{title}：{statuses.get(case.get(key), '未评分')}"
                            for key, title in (('before', '训练前'), ('after', '训练后')))
@@ -1110,6 +1245,8 @@ class TrainerApp:
             self._controls_locked = locked
             for button in self.buttons:
                 button.configure(state='disabled' if locked else 'normal')
+            if hasattr(self, 'advanced_options'):
+                self.advanced_options.sync_busy(locked)
             self._refresh_publish_button()
             self.refresh_setup()
         stop_enabled = (self.cancellable and not self.cancel_event.is_set()) if self.busy else self._can_stop_host_task()
@@ -1123,6 +1260,7 @@ class TrainerApp:
             self.footer_status.configure(textvariable=status)
             self._sync_footer()
         self.dataset_panel.sync_busy()
+        self.training_chat.sync_busy()
 
         if hasattr(self, 'memory_algorithm'):
             self.memory_algorithm.sync_busy()
@@ -1188,13 +1326,16 @@ class TrainerApp:
 
     def poll(self):
         self.poll_id = None
+        deadline = monotonic() + 0.008
         try:
-            while True:
+            for _ in range(64):
                 kind, callback, value = self.events.get_nowait()
                 if kind == 'update':
                     callback(value)
-                    continue
-                self._finish_task(kind, callback, value)
+                else:
+                    self._finish_task(kind, callback, value)
+                if self._disposed or monotonic() >= deadline:
+                    break
         except queue.Empty:
             pass
         except Exception as exc:
@@ -1202,7 +1343,8 @@ class TrainerApp:
             logging.exception('Trainer callback failed')
         finally:
             if not self._disposed:
-                self.poll_id = self.root.after(80, self.poll)
+                delay = 8 if not self.events.empty() else 80
+                self.poll_id = self.root.after(delay, self.poll)
 
     def callback_error(self, kind, value, traceback):
         logging.error('Trainer UI error', exc_info=(kind, value, traceback))
@@ -1225,14 +1367,16 @@ class TrainerApp:
         if self._disposed:
             return
         self._disposed = True
+        if self._theme_watcher is not None:
+            self._theme_watcher.stop()
         automation = getattr(self, 'memory_automation', None)
         if automation is not None:
             automation.dispose()
         self.memory_algorithm.dispose()
-        for after_id in (self.poll_id, self._layout_after_id):
+        for after_id in (self.poll_id, self._layout_after_id, self._log_follow_id):
             if after_id is not None:
                 self.root.after_cancel(after_id)
-        self.poll_id = self._layout_after_id = None
+        self.poll_id = self._layout_after_id = self._log_follow_id = None
         for event, callback_id in self._root_bindings:
             self.root.unbind(event, callback_id)
         self._root_bindings.clear()

@@ -1,13 +1,18 @@
 """Graphical action and selection popovers for the conversation composer."""
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
+import queue
+import re
+import threading
 import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
 from app_skills import skill_catalog
-from app_state import CONTEXTS
+from app_state import CONTEXTS, CONVERSATION_QUERY_LIMIT
+from keyboard_shortcuts import is_ime_event
 from model_catalog import chat_models, model_name
 from ui_kit import COLORS as C, FlatButton, Icon, RoundedFrame, label, ui_font
 from ui_popover import Popover
@@ -51,7 +56,8 @@ class ActionRow(RoundedFrame):
         title.pack(fill='x')
         description = label(words, option.description, size=9, color=muted, anchor='w', justify='left',
                             wraplength=px(250))
-        description.pack(fill='x', pady=(px(2), 0))
+        if option.description:
+            description.pack(fill='x', pady=(px(2), 0))
         words.bind('<Configure>', lambda event: self._wrap(event, title, description, px(84)))
 
         state = tk.Frame(self.body)
@@ -120,6 +126,8 @@ class ActionRow(RoundedFrame):
         self.draw()
 
     def _invoke_event(self, event):
+        if event.type == tk.EventType.KeyPress and is_ime_event(event):
+            return None
         if event.type != tk.EventType.ButtonRelease or self._contains_pointer(event):
             self.invoke()
         return 'break'
@@ -170,10 +178,12 @@ class ContextUsagePopover(Popover):
 
 class ActionPopover(Popover):
     def __init__(self, owner, title, sections, *, subtitle='', icon='grid', search='', width=480,
-                 empty_message='没有匹配的选项', footer_actions=()):
-        super().__init__(owner, title, subtitle=subtitle, icon=icon, width=width)
+                 empty_message='没有匹配的选项', footer_actions=(), compact=False, confirm_first=False):
+        super().__init__(owner, title, subtitle=subtitle, icon=icon, width=width, compact=compact)
+        self.compact = compact
         self.sections = sections
         self.empty_message = empty_message
+        self.confirm_first = confirm_first
         self.query = self.search_entry = None
         if search:
             self._build_search(search)
@@ -221,6 +231,7 @@ class ActionPopover(Popover):
         self.search_entry.pack(side='left', fill='x', expand=True, ipady=self.px(5))
         self.search_entry.bind('<Down>', self._focus_first_option)
         self.search_entry.bind('<Return>', self._invoke_first_option)
+        self.search_entry.bind('<KP_Enter>', self._invoke_first_option)
         FlatButton(search_bar, '', self._clear_query, icon='close', variant='ghost',
                    width=28, height=28, font_size=9).pack(side='right', padx=self.px(3))
 
@@ -229,13 +240,17 @@ class ActionPopover(Popover):
         self.search_entry.focus_set()
 
     def _focus_first_option(self, event):
+        if is_ime_event(event):
+            return None
         row = next((row for row in self.rows.values() if row.option.enabled), None)
         if row is not None:
             row.focus_set()
         return 'break'
 
     def _invoke_first_option(self, event):
-        if self.query.get().strip():
+        if is_ime_event(event):
+            return None
+        if self.confirm_first or self.query.get().strip():
             row = next((row for row in self.rows.values() if row.option.enabled), None)
             if row is not None:
                 row.invoke()
@@ -260,12 +275,26 @@ class ActionPopover(Popover):
                 label(self.results, heading, size=9, color=C['muted'], bold=True).pack(
                     anchor='w', padx=self.px(2), pady=(self.px(8) if self.rows else 0, self.px(4)))
             for option in matches:
-                row = ActionRow(self.results, option, self._run, self.px)
+                row = ActionRow(self.results, option, self._run, self.px, compact=self.compact)
                 row.pack(fill='x', pady=(0, self.px(4)))
                 row.bind('<FocusIn>', self._reveal_row, add='+')
                 self.rows[option.key] = row
         if not self.rows:
             label(self.results, self.empty_message, size=10, color=C['muted']).pack(pady=self.px(18))
+        if self.search_entry is not None:
+            enabled = [row for row in self.rows.values() if row.option.enabled]
+            for index, row in enumerate(enabled):
+                previous = enabled[index - 1] if index else self.search_entry
+                following = enabled[min(index + 1, len(enabled) - 1)]
+                row.bind('<Up>', lambda event, target=previous: self._focus_search_target(event, target))
+                row.bind('<Down>', lambda event, target=following: self._focus_search_target(event, target))
+
+    @staticmethod
+    def _focus_search_target(event, target):
+        if is_ime_event(event):
+            return None
+        target.focus_set()
+        return 'break'
 
     @staticmethod
     def _matches(option, terms):
@@ -294,6 +323,140 @@ class ActionPopover(Popover):
             self.close(restore_focus=True)
             return command()
 
+
+class _AsyncSearchPopover(ActionPopover):
+    def __init__(self, owner, title, *, lookup, build_results, pending, unavailable,
+                 empty_message, initial_sections=None, **kwargs):
+        self._lookup, self._build_results = lookup, build_results
+        self._initial_sections = initial_sections
+        self._pending_message, self._unavailable_message = pending, unavailable
+        self._missing_message = empty_message
+        self._search_job = self._result_job = self._search_cancel = None
+        super().__init__(owner, title, initial_sections or (), empty_message=empty_message, **kwargs)
+
+    def open(self, anchor):
+        super().open(anchor)
+        if self.opened:
+            self._filter()
+
+    def close(self, restore_focus=False, *, fade=False):
+        self._cancel_search()
+        return super().close(restore_focus, fade=fade)
+
+    def dismiss(self, event=None):
+        if event is not None and is_ime_event(event):
+            return None
+        return super().dismiss(event)
+
+    def _cancel_search(self):
+        for name in ('_search_job', '_result_job'):
+            job = getattr(self, name)
+            if job is not None:
+                self.after_cancel(job)
+                setattr(self, name, None)
+        if self._search_cancel is not None:
+            self._search_cancel.set()
+            self._search_cancel = None
+
+    def _filter(self, *_):
+        if not self.opened:
+            return
+        self._cancel_search()
+        query = self.query.get().strip()
+        if not query and self._initial_sections is not None:
+            self.sections, self.empty_message = self._initial_sections, self._missing_message
+            super()._filter()
+            return
+        if self.sections or self.empty_message != self._pending_message:
+            self.sections, self.empty_message = (), self._pending_message
+            super()._filter()
+        self._search_job = self.after(120, self._search, query)
+
+    def _search(self, query):
+        self._search_job = None
+        result = queue.Queue(maxsize=1)
+        cancelled = self._search_cancel = threading.Event()
+        lookup = self._lookup
+
+        def scan():
+            try:
+                items = lookup(query, cancelled)
+            except Exception:
+                logging.exception('Could not finish the local search')
+                items = None
+            result.put(items)
+
+        threading.Thread(target=scan, daemon=True).start()
+        self._result_job = self.after(24, self._receive, result, query)
+
+    def _receive(self, result, query):
+        self._result_job = None
+        try:
+            items = result.get_nowait()
+        except queue.Empty:
+            self._result_job = self.after(24, self._receive, result, query)
+            return
+        self._search_cancel = None
+        self.empty_message = self._unavailable_message if items is None else self._missing_message
+        self.sections = self._build_results(items, query) if items is not None else ()
+        super()._filter()
+
+    @staticmethod
+    def _matches(option, terms):
+        return True
+
+
+class ProjectFilePopover(_AsyncSearchPopover):
+    def __init__(self, owner, workspace, choose):
+        def lookup(query, cancelled):
+            from project_file_picker import find_project_files
+
+            return find_project_files(workspace, query, limit=18, cancel_event=cancelled)
+
+        def options(paths, _query):
+            return (('', [ActionOption(path, Path(path).name, path if '/' in path else '', 'file',
+                                       lambda chosen=path: choose(chosen)) for path in paths]),)
+
+        super().__init__(owner, '引用项目文件', lookup=lookup, build_results=options, icon='file',
+                         search='文件名或路径', subtitle='插入路径。发送后，助手按当前项目权限读取文件。',
+                         pending='正在找文件…', unavailable='无法读取这个项目文件夹',
+                         empty_message='没有找到匹配的项目文件', confirm_first=True)
+
+
+class ConversationSearchPopover(_AsyncSearchPopover):
+    def __init__(self, app):
+        agent, sessions = app.ai_id, app.sessions
+
+        def lookup(query, cancelled):
+            return sessions.search_conversations(agent, query, cancel_event=cancelled)
+
+        def option(identity, title, workspace, *, message_index=None, excerpt='', role='', query='', archived=False):
+            def choose():
+                if app.ai_id == agent:
+                    return app.choose_session(identity, message_index=message_index, message_query=query)
+
+            description = workspace
+            if excerpt:
+                who = '你' if role == 'user' else 'AI'
+                excerpt = re.sub(r'\*\*(.+?)\*\*|`([^`]+)`', lambda match: match[1] or match[2], excerpt)
+                description = '\n'.join(filter(None, (workspace, f'{who} · {excerpt}')))
+            icon = 'archive' if archived else 'folder' if workspace else 'file'
+            return ActionOption(identity, title, description, icon, choose, status='已归档' if archived else '',
+                                enabled=not app.busy, selected=identity == app.session_id)
+
+        recent = [option(identity, title, workspace) for identity, title, workspace, _ in app._sidebar_rows[:10]]
+
+        def options(rows, query):
+            return (('', [option(row['session_id'], row['title'], row['workspace'],
+                                 message_index=row['message_index'], excerpt=row['excerpt'], role=row['role'],
+                                 query=query, archived=row['archived']) for row in rows]),)
+
+        super().__init__(app.root, '查找对话', lookup=lookup, build_results=options,
+                         initial_sections=(('最近对话', recent),), width=520, compact=True, icon='search',
+                         search='标题、项目或内容', pending='正在查找…', unavailable='暂时无法读取本机对话',
+                         empty_message='没有找到匹配的对话', confirm_first=True)
+        self.search_entry.configure(validate='key', validatecommand=(self.register(
+            lambda value: len(value) <= CONVERSATION_QUERY_LIMIT), '%P'))
 
 def model_options(app):
     app.manager.refresh_trained_models()
@@ -330,17 +493,16 @@ def skill_options(app):
 def attachment_options(app):
     idle = not app.busy
     add = (
-        ActionOption('text', '添加文字资料', '将 TXT、Markdown 等文字资料加入草稿。', 'file',
-                     app.attach_text, enabled=idle),
-        ActionOption('office', '添加 Office 文件', '读取 Word、Excel、PowerPoint 文件中的文字或表格。',
-                     'file', app.attach_office, enabled=idle),
-        ActionOption('image', '添加图片', '选择 PNG、JPG 等图片，再输入想问的问题。', 'image',
-                     app.attach_image, status='可选扩展', enabled=idle),
+        ActionOption('file', '添加文件', '预览图片、PDF、Office、表格和文字资料。', 'file',
+                     app.choose_attachment, enabled=idle),
         ActionOption('csv', '选择 CSV 文件做统计', '在本机查看空白项、数值范围等统计结果。', 'grid',
                      app.choose_skill_file, status='无需模型', enabled=idle),
         ActionOption('assistant-csv', '让助手分析 CSV', '选择表格并输入分析要求，由助手解读统计结果。', 'sparkle',
                      lambda: app.choose_skill_file(assistant=True), enabled=idle),
     )
+    if app.project.enabled.get() and app.project.workspace.get().strip():
+        add = (ActionOption('project-file', '引用项目文件', '按文件名或路径查找。也可以在输入框键入 @。',
+                            'folder', app.open_project_files), *add)
     media = (
         ActionOption('audio', '录音转成文字', '选择 WAV 文件，将识别出的文字加入草稿。', 'microphone',
                      app.attach_audio, status='可选扩展', enabled=idle),
@@ -352,7 +514,62 @@ def attachment_options(app):
     remove = [ActionOption('remove-' + key, '仅移除' + title, name, 'trash',
                            lambda key=key: app._remove_draft_attachment(key), enabled=idle)
               for key, title, name in files] if len(files) > 1 else []
-    return (('添加到草稿', add), ('音频与图片', media), ('已选文件', remove))
+    preview = (ActionOption('sidebar-files', '在侧栏预览文件', '查看本机文件和照片。', 'file',
+                            lambda: app.add_sidebar_files()),)
+    return (('添加到草稿', add), ('侧栏', preview), ('音频与图片', media), ('已选文件', remove))
+
+
+def workspace_mode_options(app):
+    project_mode = app.project.enabled.get()
+    return (('', (
+        ActionOption('chat', 'Free AI', '聊天、写作和查资料', 'sparkle', lambda: app.project.set_mode(False),
+                     selected=not project_mode),
+        ActionOption('project', 'freeagents', '打开项目、修改文件和运行测试', 'code', app.open_project_assistant,
+                     selected=project_mode),
+    )),)
+
+
+def project_workspace_options(app, folders):
+    current = app.project.workspace.get()
+    return (('', [ActionOption(folder, Path(folder).name or folder, folder, 'folder',
+                              lambda path=folder: app.project.select_workspace(path),
+                              selected=folder == current)
+                  for folder in folders]),)
+
+
+def quick_action_options(app, draft_marker):
+    def option(key, title, description, icon, command):
+        return ActionOption(key, title, description, icon, lambda: app.run_quick_action(command, draft_marker))
+
+    chat, project = [], []
+    if app.busy:
+        if app.cancellable:
+            chat.append(option('stop', '停止当前任务', '保留正在编辑的下一条消息。', 'stop', app.stop_generation))
+    else:
+        chat.extend((
+            option('new', '新对话', '单独开始一段对话，保存当前草稿。', 'plus', app.new_conversation),
+            option('search', '查找对话', '按标题或项目文件夹搜索已有对话。', 'search',
+                   lambda: app.search_sessions(anchor=app.input)),
+            option('model', '选择模型', '选择本机模型或配置 API。', 'grid', app.model_menu),
+        ))
+        if not app.project.enabled.get():
+            chat.append(option('skill', '选择技能', '选择写作、翻译或本机工具。', 'sparkle', app.skill_menu))
+        project.extend((
+            option('project', '选择项目', '从最近项目或本机文件夹中选择。', 'folder', app.show_workspace_picker),
+            option('permissions', '工具权限', '查看当前对话允许的操作。', 'shield', app.project.show_permissions),
+        ))
+        if app.project.enabled.get() and app.project.workspace.get().strip():
+            project.insert(1, option('files', '引用项目文件', '搜索文件名并插入到草稿。', 'file',
+                                     app.open_project_files))
+    if app.project.enabled.get():
+        project.append(option('overview', '项目概览', '查看当前任务的进度、检查结果和改动。', 'panel',
+                              app.toggle_project_details))
+    app_actions = (
+        option('memory', '长期记忆', '查看当前 AI 的记忆和共同经历。', 'memory', app.open_memory),
+        option('plugins', '工具与插件', '管理工具、训练工作台和可选扩展。', 'grid', app.show_plugins),
+        option('settings', '打开设置', '调整外观、快捷键和应用偏好。', 'settings', lambda: app.select_page(2)),
+    )
+    return (('对话', chat), ('项目与工具', project), ('应用', app_actions))
 
 
 def answer_options(app):
@@ -361,7 +578,9 @@ def answer_options(app):
     from paths import ARTIFACTS
 
     idle = not app.busy
-    selection = [ActionOption('context', '对话长度', '选择对话与资料可以使用的上下文长度。', 'book',
+    selection = [ActionOption('quick-actions', '快捷操作', '搜索模型、项目文件、对话和应用操作。', 'search',
+                              app.open_quick_actions, status=app.shortcut_keys.get('quick_actions', '')),
+                 ActionOption('context', '对话长度', '选择对话与资料可以使用的上下文长度。', 'book',
                               lambda: app.context_menu(app.more_button), status=app.context.get().split(' · ')[0],
                               enabled=idle)]
     if app._session_context_usage.get(app.session_id) is not None:

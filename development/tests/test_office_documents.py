@@ -73,7 +73,7 @@ class OfficeDocumentsTests(unittest.TestCase):
 
 
 def native_ui():
-    from conversation_popovers import answer_options, attachment_options
+    from conversation_popovers import answer_options
     from paths import ARTIFACTS
     from test_ai_identity_ui import NativeAIIdentityScenario
     from office_documents import read_office
@@ -92,9 +92,32 @@ def native_ui():
             assert output.is_file(), app.status.get()
             assert expected in read_office(output)['text']
             app.input.delete('1.0', 'end')
-            with patch('office_panel.filedialog.askopenfilename', return_value=str(output)):
-                next(row for _, group in attachment_options(app) for row in group if row.key == 'office').command()
-            scenario.wait_for(lambda: not app.busy)
+            with patch('client_app.filedialog.askopenfilename', return_value=str(output)):
+                panel = app.attachment_menu().rows['file'].invoke()
+            scenario.wait_for(lambda: panel.insert_button is not None)
+            assert scenario.draft() == ''
+            panel.insert_button.invoke()
             assert expected in scenario.draft(), app.status.get()
+
+        from PIL import Image
+
+        app.root.geometry('700x600+0+0')
+        scenario.update()
+        photo = ARTIFACTS / '图像.webp'
+        Image.new('RGB', (820, 520), '#4068c0').save(photo)
+        before = scenario.draft()
+        with patch('client_app.filedialog.askopenfilename', return_value=str(photo)):
+            panel = app.attachment_menu().rows['file'].invoke()
+        scenario.wait_for(lambda: panel.insert_button is not None)
+        assert panel._photo and panel._photo.width() <= panel.winfo_width()
+        assert scenario.draft() == before and app.image_path is None
+        panel.insert_button.invoke()
+        assert app.image_path == str(photo)
+        assert scenario.draft() == before
+        panel = app.preview_attachments_button.invoke()
+        scenario.wait_for(lambda: panel._photo is not None)
+        assert panel.insert_button is None
+        app.new_conversation()
+        assert not panel.opened
     finally:
         scenario.doCleanups()

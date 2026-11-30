@@ -86,7 +86,7 @@ class NativeMemoryScenario(unittest.TestCase):
             self.assertIn('本轮未启用自动记忆', panel.chat_notice({}, '请记住我的偏好'))
             self.assertEqual(panel.chat_notice({'memory_attempted': True}, '解释一下递归'), '')
             self.assertIn('本次未能读取长期记忆', panel.chat_notice({'memory_warning': '本次未能读取长期记忆。'}, '继续'))
-            self.assertEqual(len(app.pages), 5)
+            self.assertEqual(len(app.pages), 4)
             self.assertEqual(panel.snapshot('api'), {'read': False, 'write': False})
             self.assertEqual(panel.snapshot('local'), {'read': True, 'write': True})
             self.assertEqual(app.memory_button.cget('text'), '长期记忆')

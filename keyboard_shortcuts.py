@@ -9,9 +9,10 @@ from typing import NamedTuple
 SETTINGS_KEY = 'client_shortcuts'
 DEFAULT_SEND_KEY = 'Enter'
 SEND_KEYS = (DEFAULT_SEND_KEY, 'Ctrl+Enter')
-SHIFT, CONTROL = 0x1, 0x4
-# Leave Caps Lock and Num Lock out of the modifier check.
-KEY_MODIFIER_MASK = 0x200ED
+SHIFT, CONTROL, ALT = 0x1, 0x4, 0x20000
+_MOD1, _MOD2, _MOD3 = 0x8, 0x10, 0x20
+# Leave Caps Lock and the platform-dependent Num Lock bit out of shortcut matching.
+KEY_MODIFIER_MASK = 0x300ED
 
 
 def focus_input(app):
@@ -41,25 +42,28 @@ class Shortcut(NamedTuple):
 SHORTCUTS = (
     Shortcut('new_chat', 'Ctrl+N', '开始新对话', lambda app: app.new_conversation()),
     Shortcut('focus_chat', 'Ctrl+L', '把光标移到聊天输入框', focus_input),
+    Shortcut('quick_actions', 'Ctrl+Shift+P', '在聊天中打开快捷操作', lambda app: app.open_quick_actions()),
+    Shortcut('find_chat', 'Ctrl+Shift+F', '查找对话和聊天内容', lambda app: app.search_sessions()),
     Shortcut('settings', 'Ctrl+,', '打开设置', lambda app: app.select_page(2)),
     Shortcut('sidebar', 'Ctrl+B', '展开或收起侧栏', lambda app: app.toggle_sidebar()),
+    Shortcut('activity_view', 'Ctrl+Alt+U', '打开或收起活动视图', lambda app: app.toggle_activity_view()),
     Shortcut('memory', 'Ctrl+Shift+M', '打开或收起长期记忆', lambda app: app.open_memory()),
     Shortcut('workspace', 'Ctrl+Shift+O', '选择这段对话要处理的项目文件夹',
-             lambda app: app.project.choose_workspace()),
+             lambda app: app.show_workspace_picker()),
     Shortcut('copy_answer', 'Ctrl+Shift+C', '复制当前对话里最后一条回答', lambda app: app.copy_answer()),
     Shortcut('stop', 'Esc', '在聊天或训练页停止正在运行且可取消的任务', stop_task),
     Shortcut('shortcuts', 'F1', '查看快捷键', show_shortcuts),
 )
 
 DEFAULT_SHORTCUTS = {shortcut.name: shortcut.keys for shortcut in SHORTCUTS}
-SHORTCUT_FORMAT = '可用 Esc、F1 至 F9、Ctrl+B/L/N/逗号/数字、Ctrl+Shift+字母，例如 Ctrl+Shift+J。'
+SHORTCUT_FORMAT = '可用 Esc、F1 至 F9、Ctrl+B/L/N/逗号/数字、Ctrl+Alt+U、Ctrl+Shift+字母，例如 Ctrl+Shift+J。'
 RESERVED_KEYS = {
     'Ctrl+A', 'Ctrl+C', 'Ctrl+D', 'Ctrl+E', 'Ctrl+F', 'Ctrl+H', 'Ctrl+I', 'Ctrl+K',
     'Ctrl+O', 'Ctrl+P', 'Ctrl+T', 'Ctrl+V', 'Ctrl+W', 'Ctrl+X', 'Ctrl+Y', 'Ctrl+Z',
     'Ctrl+Shift+A', 'Ctrl+Shift+V', 'Ctrl+Shift+X', 'Ctrl+Shift+Y', 'Ctrl+Shift+Z',
 }
 SUPPORTED_KEYS = {
-    'Esc', 'Ctrl+B', 'Ctrl+L', 'Ctrl+N', 'Ctrl+,',
+    'Esc', 'Ctrl+B', 'Ctrl+L', 'Ctrl+N', 'Ctrl+,', 'Ctrl+Alt+U',
     *(f'F{number}' for number in range(1, 10)),
     *(f'Ctrl+{number}' for number in range(10)),
     *(f'Ctrl+Shift+{key}' for key in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'),
@@ -92,6 +96,17 @@ def load_shortcut_preferences(sessions):
     if send_key not in SEND_KEYS:
         send_key = DEFAULT_SEND_KEY
     keys = saved.get('keys')
+    if isinstance(keys, dict):
+        keys = keys.copy()
+        # Existing custom bindings take precedence when new actions receive defaults.
+        used = {''.join(value.split()).casefold() for name, value in keys.items()
+                if name in DEFAULT_SHORTCUTS and isinstance(value, str)}
+        for name, alternative in (('quick_actions', 'Ctrl+Shift+K'), ('find_chat', 'Ctrl+Shift+G'),
+                                  ('activity_view', 'Ctrl+Shift+U')):
+            if name not in keys and DEFAULT_SHORTCUTS[name].casefold() in used:
+                keys[name] = next(key for key in (alternative, *sorted(SUPPORTED_KEYS))
+                                  if key.casefold() not in used and key not in DEFAULT_SHORTCUTS.values())
+                used.add(keys[name].casefold())
     try:
         return send_key, validate_shortcut_keys(keys if isinstance(keys, dict) else {})
     except ValueError:
@@ -113,7 +128,26 @@ def shortcut_hint(send_key):
 
 
 def key_modifiers(event):
-    return event.state & KEY_MODIFIER_MASK
+    state = event.state
+    modifiers = state & KEY_MODIFIER_MASK
+    if sys.platform == 'win32':
+        # Native Tk uses ALT_MASK. Synthetic Tk events may use its mapped Mod2 bit.
+        modifiers &= ~(_MOD1 | _MOD3)  # Num Lock and Scroll Lock on Windows.
+        if state & _MOD2:
+            modifiers |= ALT
+    elif sys.platform == 'darwin':
+        if state & _MOD2:
+            modifiers |= ALT  # Option is Mod2 on Aqua.
+    elif state & _MOD1:
+        modifiers = (modifiers & ~_MOD1) | ALT  # Typical X11 Alt mapping.
+    return modifiers
+
+
+def _windows_right_alt_down():
+    from ctypes import windll
+
+    # Windows can report AltGr as Control + Alt while entering a character.
+    return bool(windll.user32.GetKeyState(0xA5) & 0x8000)  # VK_RMENU, high bit means down.
 
 
 @lru_cache(maxsize=1)
@@ -198,6 +232,8 @@ def _event_keys(event):
         return 'Ctrl+' + (',' if key == 'comma' else key.upper())
     if modifiers == CONTROL | SHIFT:
         return 'Ctrl+Shift+' + key.upper()
+    if modifiers == CONTROL | ALT:
+        return 'Ctrl+Alt+' + key.upper()
     return None
 
 
@@ -212,6 +248,8 @@ def install_shortcuts(app):
             if key != app.shortcut_keys[shortcut.name]:
                 continue
             if key == 'Esc' and isinstance(event.widget, ttk.Combobox):
+                return None
+            if key.startswith('Ctrl+Alt+') and sys.platform == 'win32' and _windows_right_alt_down():
                 return None
             if shortcut_available(event, root) and shortcut.action(app) is not False:
                 return 'break'

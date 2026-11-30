@@ -38,7 +38,7 @@ def self_test(trainer=False):
                 app = Application(window)
                 settle()
                 startup_connection.assert_not_called()
-            assert len(app.pages) == (3 if trainer else 5)
+            assert len(app.pages) == (3 if trainer else 4)
             assert paths.ARTIFACTS == Path(scratch)
             assert paths.MODELS_ROOT == Path(scratch) / 'models'
             assert app.manager.root == paths.MODELS_ROOT
@@ -116,7 +116,7 @@ def self_test(trainer=False):
                 answer = app.sessions.messages(first)[-1]['content']
                 assert '已经生成的文字' in answer and '已停止' in answer
                 report.update(fresh_install_without_models=True, conversation_roundtrip=True,
-                              cancelled_answer_persisted=True, five_integrated_pages=True,
+                              cancelled_answer_persisted=True,
                               starts_without_selected_model=True, explicit_model_choice_required=True)
                 app.disable_model()
                 app.new_conversation()
@@ -164,12 +164,12 @@ def self_test(trainer=False):
                               embedded_starter_data_inspected=True)
                 with patch('socket.create_connection', side_effect=AssertionError('Unexpected plugin network')) as connection:
                     app.show_plugins('connectors')
-                    assert app.current_page == 4
+                    assert app.current_page == 2 and app.settings_panel.category == 'plugins'
                     assert app.plugins_panel.active_tab == 'connectors'
                     app.return_to_chat()
                     assert app.input.get('1.0', 'end-1c') == '训练页切换保留的草稿'
                     connection.assert_not_called()
-                report['plugin_navigation_preserves_draft'] = True
+                report.update(integrated_plugin_settings=True, plugin_navigation_preserves_draft=True)
             for index in range(len(app.pages)):
                 app.select_page(index)
                 window.update()

@@ -1,13 +1,14 @@
 """Search public Hugging Face GGUF repos and register selected model files."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
 import re
 import time
 import urllib.error
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from capability_manager import PackageError, _atomic_json, _relative
@@ -23,6 +24,10 @@ _SHA256 = re.compile(r'[0-9a-f]{64}')
 _IDENTITY = re.compile(r'hf-[0-9a-f]{40}')
 _TEXT_TASKS = {'text-generation', 'text2text-generation', 'image-text-to-text'}
 _NO_LICENSE = '请查看仓库的许可说明'
+_SEARCH_FIELDS = ('downloads', 'likes', 'private', 'gated', 'disabled', 'pipeline_tag', 'tags', 'lastModified')
+_SEARCH_SORTS = {'relevance': '', 'downloads': 'downloads', 'recent': 'lastModified'}
+_SEARCH_WORDS = re.compile(r'[a-z0-9]+(?:\.[a-z0-9]+)*')
+_MODEL_ALIASES = {'通义千问': 'Qwen', '千问': 'Qwen', '深度求索': 'DeepSeek'}
 
 
 class _HubRedirect(HTTPRedirectHandler):
@@ -79,30 +84,110 @@ def _positive_int(value, maximum):
     return value if type(value) is int and 0 < value <= maximum else None
 
 
-def search_models(query, limit=20):
-    """Return a bounded list of GGUF repositories matching the search term."""
+def _search_query(query):
     if not isinstance(query, str) or len(query) > 200:
         raise PackageError('请输入不超过 200 字的模型名称。')
+    query = query.strip()
+    if query.casefold().startswith('huggingface.co/'):
+        query = 'https://' + query
+    if '://' in query:
+        try:
+            url = urlsplit(query)
+            parts = unquote(url.path).strip('/').split('/')
+        except ValueError as exc:
+            raise PackageError('请输入有效的 Hugging Face 模型链接。') from exc
+        repo = '/'.join(parts[:2])
+        if (url.scheme != 'https' or url.netloc.casefold() != 'huggingface.co' or len(parts) < 2
+                or parts[0].casefold() in ('api', 'collections', 'datasets', 'spaces', 'organizations', 'buckets')
+                or not _repo_is_valid(repo)
+                or (len(parts) > 2 and parts[2] not in ('tree', 'blob', 'resolve', 'commits', 'discussions'))):
+            raise PackageError('请输入有效的 Hugging Face 模型链接。')
+        return '', repo
+    if '/' in query and _repo_is_valid(query):
+        return '', query
+    for source, name in _MODEL_ALIASES.items():
+        if query.startswith(source):
+            suffix = query[len(source):].strip()
+            separator = '' if name == 'Qwen' and suffix and suffix[0] in '0123456789' else ' '
+            return (name + separator + suffix).rstrip(), ''
+    return query, ''
+
+
+def _license_id(tags):
+    return next((_tag(tag[8:]) for tag in tags if isinstance(tag, str)
+                 and tag.startswith('license:') and _tag(tag[8:])), '')
+
+
+def _updated_at(value):
+    if isinstance(value, str) and len(value) <= 35:
+        try:
+            timestamp = datetime.fromisoformat(value)
+            if timestamp.tzinfo is not None:
+                return timestamp.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+        except (ValueError, OverflowError):
+            pass
+    return ''
+
+
+def _search_result(row):
+    if not isinstance(row, dict) or row.get('private') or row.get('disabled'):
+        return None
+    repo = row.get('id') or row.get('modelId')
+    if not _repo_is_valid(repo):
+        return None
+    result = {'repo_id': repo, 'url': f'{_HUB}/{quote(repo, safe="/")}',
+              'downloads': _positive_int(row.get('downloads'), 10**12) or 0,
+              'likes': _positive_int(row.get('likes'), 10**12) or 0,
+              'pipeline_tag': _tag(row.get('pipeline_tag')), 'gated': bool(row.get('gated'))}
+    tags = row.get('tags')
+    if isinstance(tags, list) and (license_id := _license_id(tags)):
+        result['license'] = license_id
+    if updated := _updated_at(row.get('lastModified')):
+        result['updated'] = updated
+    return result
+
+
+def _rank_result(result, query_words):
+    title = result['repo_id'].rsplit('/', 1)[-1]
+    words = tuple(word for word in _SEARCH_WORDS.findall(title.casefold()) if word != 'gguf')
+    pipeline = result['pipeline_tag']
+    supported = pipeline in _TEXT_TASKS
+    return (bool(pipeline and not supported), words != query_words,
+            words[:len(query_words)] != query_words, -sum(word in words for word in query_words),
+            not supported, result['gated'], -result['downloads'])
+
+
+def search_models(query, limit=20, *, order='relevance'):
+    """Return public GGUF search results or the explicitly requested model repository."""
     if type(limit) is not int or not 1 <= limit <= 50:
         raise PackageError('一次可搜索 1 至 50 个模型。')
-    data = _get_json('/api/models', {
-        'search': query.strip(), 'filter': 'gguf', 'limit': limit, 'sort': 'downloads', 'direction': -1,
-        'expand': ['downloads', 'likes', 'private', 'gated', 'disabled', 'pipeline_tag'],
-    })
+    if not isinstance(order, str) or order not in _SEARCH_SORTS:
+        raise PackageError('模型搜索的排序方式无效。')
+    query, repo = _search_query(query)
+    if repo:
+        row = _get_json(f'/api/models/{quote(repo, safe="/")}', {'expand': _SEARCH_FIELDS})
+        result = _search_result(row)
+        tags = row.get('tags') if isinstance(row, dict) else None
+        return [result] if result is not None and isinstance(tags, list) and 'gguf' in tags else []
+    params = {'search': query, 'filter': 'gguf', 'limit': limit, 'expand': _SEARCH_FIELDS}
+    if sort := _SEARCH_SORTS[order]:
+        params.update(sort=sort, direction=-1)
+    data = _get_json('/api/models', params)
     if not isinstance(data, list):
         raise PackageError('Hugging Face 返回了无法识别的搜索结果。')
     results, seen = [], set()
     for row in data[:limit]:
-        if not isinstance(row, dict) or row.get('private') or row.get('disabled'):
+        result = _search_result(row)
+        if result is None:
             continue
-        repo = row.get('id') or row.get('modelId')
-        if not _repo_is_valid(repo) or repo.casefold() in seen:
-            continue
-        seen.add(repo.casefold())
-        results.append({'repo_id': repo, 'url': f'{_HUB}/{quote(repo, safe="/")}',
-                        'downloads': _positive_int(row.get('downloads'), 10**12) or 0,
-                        'likes': _positive_int(row.get('likes'), 10**12) or 0,
-                        'pipeline_tag': _tag(row.get('pipeline_tag')), 'gated': bool(row.get('gated'))})
+        key = result['repo_id'].casefold()
+        if key not in seen:
+            seen.add(key)
+            results.append(result)
+    if order == 'relevance':
+        words = tuple(word for word in _SEARCH_WORDS.findall(query.casefold()) if word != 'gguf')
+        if words:
+            results.sort(key=lambda result: _rank_result(result, words))
     return results
 
 
@@ -138,8 +223,7 @@ def model_files(repo_id):
     if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
         raise PackageError('无法取得这个 Hugging Face 仓库的固定版本。')
     tags = data.get('tags') if isinstance(data.get('tags'), list) else []
-    license_id = next((_tag(tag[8:]) for tag in tags
-                       if isinstance(tag, str) and tag.startswith('license:') and _tag(tag[8:])), '')
+    license_id = _license_id(tags)
     gguf = data.get('gguf') if isinstance(data.get('gguf'), dict) else {}
     context_length = _positive_int(gguf.get('context_length'), 2**31 - 1)
     pipeline = _tag(data.get('pipeline_tag'))

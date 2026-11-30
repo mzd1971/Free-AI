@@ -27,13 +27,30 @@ def exercise(test):
     root.withdraw()
     test.addCleanup(root.destroy)
     errors = []
-    root.report_callback_exception = lambda cls, error, tb: errors.append(error)
     app = ClientApp(root)
+    root.report_callback_exception = lambda cls, error, tb: errors.append(error)
     test.addCleanup(lambda: root.after_cancel(app.poll_id))
     app.backend, app.selected_model = 'local', 'text-default'
     app.open_project_assistant()
     with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
         app.project.choose_workspace()
+    root.geometry('1100x760+9000+9000')
+    root.deiconify()
+    root.update()
+    if app.project_summary.winfo_viewable():
+        app.toggle_project_details()
+        root.update()
+    with patch('ui_popover._monitor_work_area', return_value=(0, 0, 16000, 16000)):
+        actions = app.open_quick_actions()
+        root.update()
+        actions.query.set('概览')
+        test.assertEqual(list(actions.rows), ['overview'])
+        actions.rows['overview'].invoke()
+        root.update()
+    test.assertTrue(app.project_summary.winfo_viewable())
+
+    def summary():
+        return '\n'.join(detail.cget('text') for section, detail in app._summary_fields if section.winfo_manager())
 
     def settle():
         until = time.monotonic() + 15
@@ -64,8 +81,37 @@ def exercise(test):
         first = app.project.cards[-1]
         identity = app.session_id
         test.assertEqual(first.result['snapshot']['count'], 3, first.result)
-        first.toggle()
-        first.review_button.invoke()
+        counts = dict(zip(first.result['snapshot']['files'], first.result['snapshot']['line_counts']))
+        test.assertEqual(counts, {'new.txt': [1, 0], 'old.txt': [0, 1], 'value.py': [1, 1]})
+        test.assertFalse(first.expanded)
+        test.assertTrue(first.change_receipt.winfo_manager())
+        test.assertIn('new.txt', summary())
+        test.assertIn('old.txt', summary())
+        test.assertIn('value.py', summary())
+        children = tuple(app.summary_content.winfo_children())
+        with patch.object(app, 'layout_chat') as layout:
+            app.refresh_project_summary()
+            layout.assert_not_called()
+        test.assertEqual(tuple(app.summary_content.winfo_children()), children)
+        with patch.object(app.chat_scroll, 'scroll', wraps=app.chat_scroll.scroll) as jump:
+            app._summary_jump_button.invoke()
+            jump.assert_called_once_with(str(first.frame))
+        app.select_page(2)
+        root.update()
+        first.status.set('测试期间的隐藏任务状态')
+        app.refresh_project_summary()
+        test.assertNotIn('测试期间的隐藏任务状态', summary())
+        app.return_to_chat()
+        root.update()
+        test.assertIn('测试期间的隐藏任务状态', summary())
+        first.change_receipt.file_buttons['value.py'].invoke()
+        file_diff = first.review_text.get('1.0', 'end-1c')
+        test.assertIn('-value = 0\n+value = 1\n', file_diff)
+        test.assertNotIn('old.txt', file_diff)
+        test.assertNotIn('new.txt', file_diff)
+        test.assertEqual(source.read_text(), 'value = 1\n')
+        first.close_review()
+        first.change_receipt.review_button.invoke()
         diff = first.review_text.get('1.0', 'end-1c')
         test.assertIn('old.txt', diff)
         test.assertIn('new.txt', diff)
@@ -83,6 +129,7 @@ def exercise(test):
         test.assertEqual(first.result['acceptance']['status'], 'failed', first.result)
         test.assertEqual(first.result['status'], 'unfinished')
         test.assertTrue(first.can_resume())
+        test.assertIn('手动检查 · 未通过', summary())
         test.assertIn('AssertionError', first.activity)
         test.assertIn('AssertionError', app.history[-1]['content'])
         test.assertIn('回答\n' + app.history[-1]['content'], app.transcript.get('1.0', 'end'))
@@ -93,12 +140,28 @@ def exercise(test):
             ('replace_text', {'path': 'value.py', 'old': 'value = 1', 'new': 'value = 2'}),
             ('run_command', {'argv': command, 'purpose': 'check'}),
         ])
-        first.resume_button.invoke()
+        follow_up = '按上次检查的报错修复 value.py，随后重新运行检查。'
+        draft(follow_up)
+        root.update()
+        test.assertTrue(app.draft_action_button.winfo_manager())
+        test.assertEqual(app.draft_action_button.cget('text'), '带上补充继续')
+        app.draft_action_button.invoke()
+        test.assertEqual(app.input.get('1.0', 'end-1c'), '')
+        next_draft = '通过验收后再解释这次修改。'
+        draft(next_draft)
+        app._sync_send_button()
+        test.assertEqual(app.draft_action_button.cget('text'), '排队发送')
+        app.draft_action_button.invoke()
         settle()
         second = app.project.cards[-1]
         test.assertIn('AssertionError', json.dumps(model.return_value.requests))
+        test.assertIn(follow_up, json.dumps(model.return_value.requests, ensure_ascii=False))
+        test.assertEqual(app.sessions.messages(identity)[-2]['content'], follow_up)
         test.assertEqual(source.read_text(), 'value = 2\n')
         test.assertEqual(second.result['status'], 'review')
+        test.assertIsNone(app._armed_followups)
+        test.assertEqual(app.input.get('1.0', 'end-1c'), '')
+        test.assertEqual([text for _, text in app.sessions.followups(identity)], [next_draft])
         test.assertTrue(second.result['acceptance']['stale'])
         second.check_command.set(json.dumps(command))
         app.project.verify(second)
@@ -106,6 +169,7 @@ def exercise(test):
         test.assertEqual(second.result['acceptance']['status'], 'passed', second.result['acceptance'])
         test.assertIn('ACCEPTED', second.activity)
         test.assertIn('这条检查已通过', second.progress.cget('text'))
+        test.assertIn('手动检查 · 已通过', summary())
 
         # A crash after the archives were saved but before the final card update.
         interrupted = {**second.result, 'status': 'running'}
@@ -115,13 +179,19 @@ def exercise(test):
         app.new_conversation()
         app.load_conversation(identity)
         first, second = app.project.cards
+        root.update()
         test.assertTrue(Path(second.result['snapshot_dir']).is_dir())
         test.assertEqual(second.result['acceptance']['status'], 'passed')
         test.assertTrue(second.result['acceptance']['stale'])
+        test.assertIn('手动检查 · 需重新运行', summary())
         test.assertEqual(second.result['snapshot']['count'], 1)
+        test.assertEqual(dict(zip(first.result['snapshot']['files'], first.result['snapshot']['line_counts'])), counts)
+        test.assertTrue(first.change_receipt.winfo_manager())
         # The card's snapshot controls are shared by the optional Harness engine.
         second.result['engine'] = 'harness'
         second.finish(second.result)
+        second.change_receipt.file_buttons['value.py'].invoke()
+        test.assertIn('-value = 1\n+value = 2\n', second.review_text.get('1.0', 'end-1c'))
         test.assertEqual(second.undo_button.cget('state'), 'normal')
         second.confirm_undo()
         app.project.undo(second)

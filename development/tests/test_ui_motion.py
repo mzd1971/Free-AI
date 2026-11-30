@@ -18,6 +18,7 @@ def run_native():
     from client_app import ClientApp
     from media_panel import show_media
     from ui_controls import SwitchRow
+    from ui_motion import ActivityPulse
     from ui_popover import Popover
 
     root = tk.Tk()
@@ -121,6 +122,22 @@ def run_native():
             assert not variable.get()
             panel.close()
 
+            pulse = ActivityPulse(app.input_frame, bg='white', color='blue', muted='gray')
+            pulse.pack(side='right')
+            pulse.start()
+            root.update()
+            size = pulse.winfo_width(), pulse.winfo_height()
+            wait_for(lambda: pulse.itemcget(pulse._dots[1], 'image') == str(pulse._on))
+            assert size == (pulse.winfo_width(), pulse.winfo_height())
+            pulse.pack_forget()
+            root.update()
+            assert pulse._pulse_job is None
+            pulse.pack(side='right')
+            wait_for(lambda: pulse._pulse_job is not None)
+            pulse.stop()
+            assert pulse._pulse_job is None
+            pulse.destroy()
+
         with patch('ui_motion.motion_enabled', return_value=False), patch('ui_popover.motion_enabled', return_value=False):
             app.select_page(2)
             assert position(app.pages[2], 'y') == 0
@@ -131,6 +148,12 @@ def run_native():
             assert float(panel.attributes('-alpha')) == 1.0
             panel.dismiss()
             assert not panel.winfo_viewable()
+            pulse = ActivityPulse(app.input_frame, bg='white', color='blue', muted='gray')
+            pulse.pack(side='right')
+            pulse.start()
+            root.update()
+            assert pulse.winfo_viewable() and pulse._pulse_job is None
+            pulse.destroy()
 
         with patch('ui_motion.motion_enabled', return_value=True):
             app.select_page(2)

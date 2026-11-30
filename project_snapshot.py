@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from io import BytesIO
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -308,12 +309,42 @@ def _notice(before, after):
     return '\n'.join(lines)
 
 
-def _summary(before, after):
+def _snapshot_lines(left, right, blobs):
+    original = _decode(blobs[left['sha256']]).splitlines(keepends=True) if left else None
+    revised = _decode(blobs[right['sha256']]).splitlines(keepends=True) if right else []
+    return original, revised
+
+
+def _line_counts(changes, blobs):
+    counts = []
+    input_left, lines_left = MAX_INPUT, MAX_TOTAL_LINES
+    for path, (left, right) in islice(changes.items(), PREVIEW_FILES):
+        size = (left['size'] if left else 0) + (right['size'] if right else 0)
+        if size > input_left or lines_left <= 0:
+            counts.append(None)
+            continue
+        input_left -= size
+        original, revised = _snapshot_lines(left, right, blobs)
+        line_count = len(original or ()) + len(revised)
+        if line_count > MAX_FILE_LINES or line_count > lines_left:
+            counts.append(None)
+            continue
+        lines_left -= line_count
+        # The diff iterator counts every changed line even when no preview text is retained.
+        _, added, removed, _ = _text_diff(path, original, revised, 0)
+        counts.append([added, removed])
+    return counts
+
+
+def _summary(before, after, *, blobs=None):
     if after is None:
         return {'status': 'pending', 'files': [], 'count': 0, 'notice': _NO_AFTER}
-    paths = list(_changes(before, after))
+    changes = _changes(before, after)
     status = 'partial' if before['skipped'] or after['skipped'] else 'ready'
-    return {'status': status, 'files': paths, 'count': len(paths), 'notice': _notice(before, after)}
+    result = {'status': status, 'files': list(changes), 'count': len(changes), 'notice': _notice(before, after)}
+    if blobs is not None:
+        result['line_counts'] = _line_counts(changes, blobs)
+    return result
 
 
 def start_snapshot(snapshots_root, workspace, cancel_event=None):
@@ -341,7 +372,7 @@ def start_snapshot(snapshots_root, workspace, cancel_event=None):
 
 
 def finish_snapshot(snapshots_root, snapshot_dir, workspace):
-    """Capture the end state once and return the verified list of changed paths."""
+    """Capture the end state once and report verified paths with bounded line counts."""
     with _FINISH_LOCK, _opened(snapshots_root, snapshot_dir, workspace) as (root, run, workspace):
         before = _load_archive(run, workspace, 'before', root)
         if before is None:
@@ -352,7 +383,8 @@ def finish_snapshot(snapshots_root, snapshot_dir, workspace):
             _capture(root, run, workspace, 'after', previous=blobs, before_hash=fingerprint,
                      expected_identity=body['workspace_identity'])
             after = _load_archive(run, workspace, 'after', root, previous=blobs, before_hash=fingerprint)
-        return _summary(body, after[0])
+        end, new_blobs, _ = after
+        return _summary(body, end, blobs={**blobs, **new_blobs})
 
 
 def describe_snapshot(snapshots_root, snapshot_dir, workspace):
@@ -372,16 +404,17 @@ def changed_versions(snapshots_root, snapshot_dir, workspace):
                 if current is not None}
 
 
-def review_snapshot(snapshots_root, snapshot_dir, workspace, budget=24000):
+def review_snapshot(snapshots_root, snapshot_dir, workspace, budget=24000, *, paths=None):
     """Produce bounded net text diffs, including files changed by commands."""
     remaining = _limit(budget, 0, MAX_BUDGET, '差异预览容量')
     with _opened(snapshots_root, snapshot_dir, workspace) as (root, run, workspace):
         before, old_blobs, after = _versions(root, run, workspace)
         if after is None:
+            _selected_changes({}, paths)
             return {'files': [], 'truncated': False, 'notice': _NO_AFTER}
         end, new_blobs, _ = after
         blobs = {**old_blobs, **new_blobs}
-        changes = _changes(before, end)
+        changes = _selected_changes(_changes(before, end), paths)
         files = []
         truncated = len(changes) > PREVIEW_FILES
         input_left, lines_left = MAX_INPUT, MAX_TOTAL_LINES
@@ -393,8 +426,7 @@ def review_snapshot(snapshots_root, snapshot_dir, workspace, budget=24000):
                 truncated = True
                 continue
             input_left -= size
-            original = _decode(blobs[left['sha256']]).splitlines(keepends=True) if left else None
-            revised = _decode(blobs[right['sha256']]).splitlines(keepends=True) if right else []
+            original, revised = _snapshot_lines(left, right, blobs)
             line_count = len(original or ()) + len(revised)
             lines_left -= line_count
             if line_count > MAX_FILE_LINES or lines_left < 0:

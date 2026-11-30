@@ -6,6 +6,7 @@ from safetensors.torch import load_file
 from qwen_chat import load_latest
 from finetune import answer, dump
 from paths import relocated_path
+from training_options import normalize_training_options
 
 
 def main(agent=False):
@@ -16,12 +17,13 @@ def main(agent=False):
     assert b_weights and all(torch.count_nonzero(value).item() > 0 for value in b_weights)
     comparisons = json.loads((run / "comparison.json").read_text(encoding="utf-8"))
     expected = next(row for row in comparisons if row["id"] == "general_003")
-    actual = answer(model, tokenizer, expected["prompt"])
+    config = json.loads((run / "run_config.json").read_text(encoding="utf-8"))
+    options = normalize_training_options(config.get('advanced_options', {}))
+    actual = answer(model, tokenizer, expected["prompt"], options=options)
     assert actual["text"] == expected["after"]["text"], (actual, expected["after"])
     result = {"finite_adapter_tensors": len(tensors), "nonzero_lora_B_matrices": len(b_weights),
               "reloaded_generation_matches": True, "example_id": expected["id"],
               "adapter_bytes": (run / "adapter" / "adapter_model.safetensors").stat().st_size}
-    config = json.loads((run / "run_config.json").read_text(encoding="utf-8"))
     if config.get("initial_adapter"):
         from pathlib import Path
         initial = load_file(str(relocated_path(config["initial_adapter"]) / "adapter_model.safetensors"))

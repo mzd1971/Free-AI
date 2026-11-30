@@ -107,6 +107,18 @@ def native_ui():
             scenario.wait_for(lambda: not app.busy)
         assert output.is_file(), app.status.get()
         assert 'office-delivery-1' in app.transcript.mark_names()
+        assert app._session_detail_groups()['deliverables'][0]['title'] == '成果.docx'
+        app.details_button.invoke()
+        scenario.update()
+        button, = app._detail_sections.item_buttons['deliverables']
+        assert button.winfo_viewable()
+        with patch('ui_popover._monitor_work_area', return_value=(0, 0, 16000, 16000)):
+            panel = button.invoke()
+            scenario.update()
+        assert panel.opened
+        assert any(child.cget('text') == '成果.docx' for child in panel.body.winfo_children()[0].winfo_children()
+                   if hasattr(child, 'cget') and child.winfo_class() == 'Label')
+        panel.close()
         app.new_conversation()
         menu = next(option for _, options in answer_options(app) for option in options if option.key == 'deliverables')
         menu.command()
@@ -118,11 +130,12 @@ def native_ui():
         scenario.update()
         assert app.session_id == identity
         assert 'office-delivery-1' in app.transcript.mark_names()
+        assert app._session_detail_groups()['deliverables'][0]['title'] == '成果.docx'
         assert '成果.docx' == recent_deliverables(app.sessions, app.ai_id)[0]['name']
 
         workspace = ARTIFACTS / 'project'
         workspace.mkdir()
-        app.project.project_button.invoke()
+        app.open_project_assistant()
         with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
             app.project.folder_button.invoke()
         app.project.set_permission_mode('automatic')

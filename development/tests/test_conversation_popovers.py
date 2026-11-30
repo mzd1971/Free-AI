@@ -55,6 +55,80 @@ class NativeConversationPopovers(unittest.TestCase):
         self.assertEqual(self.app.session_id, self.identity)
         self.assertEqual(self.app.input.get('1.0', 'end-1c'), text)
 
+    def press(self, widget, sequence):
+        widget.focus_force()
+        self.settle()
+        widget.event_generate(sequence)
+        self.settle()
+
+    def test_quick_actions_search_and_keyboard_preserve_existing_draft(self):
+        app = self.app
+        with (patch.object(app, 'send_chat') as send,
+              patch.object(app.manager, 'ready', return_value=False)):
+            self.press(app.input, '<Control-Shift-P>')
+            palette = self.root._free_ai_popover
+            self.assertTrue(palette.opened)
+            self.assertEqual(palette.title_label.cget('text'), '快捷操作')
+            self.assertIn('model', palette.rows)
+            self.assertNotIn('files', palette.rows)
+            self.assert_draft()
+            palette.search_entry.insert('end', 'model')
+            self.settle()
+            self.assertEqual(list(palette.rows), ['model'])
+
+            with patch('conversation_popovers.is_ime_event', return_value=True):
+                self.press(palette.search_entry, '<Return>')
+            self.assertTrue(palette.opened)
+            self.press(palette.search_entry, '<Down>')
+            choice = palette.rows['model']
+            self.assertIs(self.root.focus_get(), choice)
+            self.press(choice, '<Return>')
+
+            picker = self.root._free_ai_popover
+            self.assertFalse(palette.winfo_exists())
+            self.assertTrue(picker.opened)
+            self.assertEqual(picker.title_label.cget('text'), '选择本机模型')
+            self.assertEqual(app.current_page, 0)
+            self.assert_draft()
+            send.assert_not_called()
+
+    def test_typed_slash_keeps_literal_on_escape_and_preserves_attachment_on_selection(self):
+        app = self.app
+        attachment = str(app.sessions.path.parent / 'fixture.png')
+        app.image_path = attachment
+        app._refresh_draft_attachments()
+        app.input.mark_set('insert', 'end-1c')
+        with patch.object(app, 'send_chat') as send:
+            self.press(app.input, '<slash>')
+            self.assert_draft('保留这段草稿/')
+            self.assertIsNone(getattr(self.root, '_free_ai_popover', None))
+
+            app.input.delete('1.0', 'end')
+            self.press(app.input, '<slash>')
+            palette = self.root._free_ai_popover
+            self.assertTrue(palette.opened)
+            self.press(palette.search_entry, '<Escape>')
+            self.assertFalse(palette.opened)
+            self.assert_draft('/')
+            self.assertEqual(app.image_path, attachment)
+
+            app.input.delete('1.0', 'end')
+            app.toggle_sidebar()
+            self.settle()
+            self.assertFalse(app.sidebar.winfo_manager())
+            self.press(app.input, '<slash>')
+            palette = self.root._free_ai_popover
+            palette.query.set('search')
+            self.settle()
+            self.assertEqual(list(palette.rows), ['search'])
+            self.press(palette.search_entry, '<Return>')
+            search = self.root._free_ai_popover
+            self.assertTrue(search.opened)
+            self.assertEqual(search.title_label.cget('text'), '查找对话')
+            self.assert_draft('')
+            self.assertEqual(app.image_path, attachment)
+            send.assert_not_called()
+
     def test_model_picker_lists_only_downloaded_and_forwards_search_terms(self):
         app = self.app
         with (patch.object(app.manager, 'ready', side_effect=lambda identity, **_: identity == 'text-default'),
@@ -85,17 +159,24 @@ class NativeConversationPopovers(unittest.TestCase):
             self.settle()
             self.assertEqual(panel.rows, {})
             self.assertTrue(panel.footer_buttons['online-search'].winfo_viewable())
-            repo = {'repo_id': 'fixture/DeepSeek-GGUF', 'downloads': 1234}
+            repo = {'repo_id': 'fixture/DeepSeek-GGUF', 'downloads': 1234,
+                    'url': 'https://huggingface.co/fixture/DeepSeek-GGUF'}
+            browser = app.hf_model_panel
             with (patch('hf_model_panel.hf_models.search_models', return_value=[repo]) as search,
-                  patch.object(app, 'submit', side_effect=lambda _, work, done: done(work()))):
+                  patch.object(browser, '_start_read_worker', side_effect=lambda work: work())):
                 panel.footer_buttons['online-search'].invoke()
+                if browser._read_poll is not None:
+                    browser.after_cancel(browser._read_poll)
+                    browser._read_poll = None
+                browser._poll_reads()
                 self.settle()
                 search.assert_called_once_with('DeepSeek')
             self.assertFalse(panel.opened)
             self.assertEqual(app.current_page, 1)
             self.assertEqual(app.cap_section, 'hf-models')
-            self.assertEqual(app.hf_model_panel.repository_tree.item(repo['repo_id'], 'values'),
-                             (repo['repo_id'], '1,234'))
+            result = browser.result_buttons[repo['repo_id']]
+            self.assertEqual(result.cget('text'), 'DeepSeek-GGUF')
+            self.assertTrue(result.bind('<MouseWheel>'))
             self.assertEqual(app.selected_model, 'text-default')
             install.assert_not_called()
         self.assert_draft()

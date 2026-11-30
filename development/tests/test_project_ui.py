@@ -42,6 +42,7 @@ class NativeProjectScenario(unittest.TestCase):
 
         from client_app import ClientApp
         from paths import ARTIFACTS
+        from ui_popover import Popover
 
         scratch = Path(os.environ['AI_TRAINING_DATA'])
         self.assertEqual(ARTIFACTS, scratch)
@@ -87,16 +88,40 @@ class NativeProjectScenario(unittest.TestCase):
             app.input.delete('1.0', 'end')
             app.input.insert('1.0', value)
 
+        open_popover = Popover.open
+
+        def choose_mode(app, current, target):
+            width, height = root.minsize()
+            root.geometry(f'{width}x{height}+9000+9000')
+            root.deiconify()
+            try:
+                root.update()
+                button = app.sidebar.mode_button
+                with patch.object(Popover, 'open', open_popover), patch(
+                        'ui_popover._monitor_work_area', return_value=(0, 0, 16000, 16000)):
+                    panel = button.invoke()
+                    root.update_idletasks()
+                self.assertTrue(panel.opened)
+                self.assertGreaterEqual(panel.winfo_rooty(), button.winfo_rooty() + button.winfo_height())
+                self.assertEqual({key: row.option.title for key, row in panel.rows.items()},
+                                 {'chat': 'Free AI', 'project': 'freeagents'})
+                self.assertEqual([key for key, row in panel.rows.items() if row.option.selected], [current])
+                panel.rows[target].invoke()
+                self.assertFalse(panel.opened)
+                self.assertEqual(button.cget('text'), 'freeagents' if target == 'project' else 'Free AI')
+            finally:
+                root.withdraw()
+
         with patch('ui_popover.Popover.open', side_effect=AssertionError('project mode opened another window')):
             app = ClientApp(root)
             app.selected_model = 'text-default'
             app.backend = 'local'
             self.assertFalse(app.project.enabled.get())
-            self.assertIs(app.project.bar.master, app.context_bar)
+            self.assertIs(app.project.folder_button.master, app.context_bar)
             self.assertIs(app.project.permissions_button.master, app.composer_tools)
-            self.assertEqual(app.project.chat_button.cget('text'), '聊天')
-            self.assertEqual(app.project.project_button.cget('text'), '做项目')
-            self.assertFalse(app.project.folder_button.winfo_manager())
+            self.assertEqual(app.sidebar.mode_button.cget('text'), 'Free AI')
+            self.assertFalse(app.context_bar.winfo_manager())
+            self.assertFalse(app.project.folder_button.winfo_viewable())
             self.assertTrue(app.project.permissions_button.winfo_manager())
             self.assertFalse(app.project.workspace.get())
             draft(app, '这是原来的聊天问题')
@@ -113,7 +138,9 @@ class NativeProjectScenario(unittest.TestCase):
 
             first_task = '把 value 改为 2 并运行检查'
             draft(app, first_task)
-            app.project.project_button.invoke()
+            choose_mode(app, 'chat', 'project')
+            self.assertTrue(app.sessions.project_settings(identity)['enabled'])
+            self.assertTrue(app.context_bar.winfo_manager())
             self.assertTrue(app.project.folder_button.winfo_manager())
             with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
                 app.project.folder_button.invoke()
@@ -149,8 +176,10 @@ class NativeProjectScenario(unittest.TestCase):
                     'local_project_model.LocalProjectModel', return_value=model) as local:
                 app.send_chat()
                 self.assertTrue(app.busy)
+                self.assertEqual(app.sidebar.mode_button.cget('state'), 'disabled')
                 settle(app, approve=True)
                 local.assert_called_once_with(model_id='text-default')
+            self.assertEqual(app.sidebar.mode_button.cget('state'), 'normal')
             card = app.project.cards[-1]
             self.assertEqual(card.result['status'], 'completed', card.result)
             self.assertEqual(source.read_text(), 'value = 2\n')
@@ -254,6 +283,16 @@ class NativeProjectScenario(unittest.TestCase):
                 app.send_chat()
                 waiting = settle(app, wait_for_approval=True)
                 self.assertEqual(waiting.request['details']['permission_mode'], 'standard')
+                self.assertEqual(waiting.status.get(), '等待确认命令')
+                self.assertIsNotNone(waiting._elapsed_job)
+                with patch('project_chat.monotonic', return_value=waiting._started_at + 65):
+                    waiting._update_elapsed()
+                self.assertEqual(waiting.elapsed_label.cget('text'), '用时 1:05')
+                receipt = {'type': 'harness_text', 'message': '正在接收组件回复。'}
+                waiting.event(receipt)
+                waiting.event(receipt)
+                self.assertEqual(waiting.activity.count(receipt['message']), 1)
+                self.assertEqual(waiting.status.get(), '等待确认命令')
                 self.assertFalse(app.project.set_permission_mode('automatic'))
                 self.assertEqual(app.project.permission_mode.get(), 'standard')
                 app.stop_generation()
@@ -262,6 +301,8 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertIsNone(app.project.active)
             self.assertIsNone(waiting.request)
             self.assertEqual(waiting.result['status'], 'stopped')
+            self.assertEqual(waiting.status.get(), '已停止')
+            self.assertIsNone(waiting._elapsed_job)
             runs = app.sessions.project_runs(identity)
             self.assertEqual(runs[-1]['result']['status'], 'stopped')
             self.assertEqual(runs[-1]['assistant_index'], 7)
@@ -460,16 +501,17 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertEqual(app.project.permissions_button.cget('text'), '只看项目')
             self.assertEqual(controls.switches['write'].cget('state'), 'disabled')
             self.assertIn('文件修改和命令执行关闭', app.chat_hint.get())
-            app.project.chat_button.invoke()
+            choose_mode(app, 'project', 'chat')
+            self.assertFalse(app.sessions.project_settings(legacy_id)['enabled'])
             self.assertTrue(app.project.permissions_button.winfo_manager())
             self.assertTrue(app.project.folder_button.winfo_manager())
             with patch('project_chat.filedialog.askdirectory', return_value=str(alternate)):
-                app.project.folder_button.invoke()
+                app.project.choose_workspace()
             self.assertTrue(app.project.enabled.get())
             self.assertEqual(app.project.permission_mode.get(), 'readonly')
             self.assertFalse(app.project.allow_write.get())
             with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
-                app.project.folder_button.invoke()
+                app.project.choose_workspace()
             readonly_model = FixtureModel([
                 ('read_file', {'path': 'value.py'}),
                 ('write_file', {'path': 'must-not-write.py', 'content': 'value = 0\n'}),
@@ -494,8 +536,10 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertIn('可访问项目目录之外的文件和网络', app.chat_hint.get())
             app.new_conversation()
             self.assertEqual(app.project.permission_mode.get(), 'standard')
+            self.assertEqual(app.sidebar.mode_button.cget('text'), 'Free AI')
             app.load_conversation(legacy_id)
             self.assertEqual(app.project.permission_mode.get(), 'automatic')
+            self.assertEqual(app.sidebar.mode_button.cget('text'), 'freeagents')
             with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
                 app.project.choose_workspace()
             self.assertEqual(app.project.permission_mode.get(), 'automatic')

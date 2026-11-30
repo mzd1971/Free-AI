@@ -1,13 +1,14 @@
 """Vector button icons retain their layout, commands, and theme colors."""
 import tkinter as tk
+from tkinter import ttk
 import unittest
 from unittest.mock import patch
 
 from ui_kit import (
-    CLIENT_LIGHT_COLORS, COLORS, FlatButton, RoundedFrame,
+    CLIENT_LIGHT_COLORS, COLORS, DARK_COLORS, FlatButton, RoundedFrame, apply_theme,
     display_scale, set_text_size, setup_theme, text_scale, ui_font,
 )
-from ui_vectors import _symbols, icon_image
+from ui_vectors import _symbols, disc_image, icon_image
 
 
 class ClientVisualComponentTests(unittest.TestCase):
@@ -21,6 +22,40 @@ class ClientVisualComponentTests(unittest.TestCase):
                     palette=CLIENT_LIGHT_COLORS if theme == 'light' else None)
         root.geometry('640x360+9000+9000')
         return root
+
+    def test_live_theme_keeps_surface_roles_text_tags_and_vector_icons(self):
+        root = self.create_root()
+        panel = RoundedFrame(root, bg=COLORS['surface'], border=COLORS['line'])
+        panel.pack(fill='x')
+        text = tk.Text(panel.body, bg=COLORS['input'], fg=COLORS['text'], height=2)
+        text.pack()
+        text.insert('1.0', '草稿')
+        text.tag_add('note', '1.0', '1.2')
+        text.tag_configure('note', foreground=COLORS['muted'])
+        canvas = tk.Canvas(panel.body, bg=COLORS['surface'], height=24)
+        canvas.pack()
+        image = canvas.create_image(12, 12, image=icon_image(canvas, 'file', 18, COLORS['accent']))
+        previous = canvas.itemcget(image, 'image')
+        picker = ttk.Combobox(panel.body, values=('浅色', '深色'), state='readonly')
+        picker.pack()
+        picker.current(0)
+        popup = root.tk.call('ttk::combobox::PopdownWindow', picker)
+        options = f'{popup}.f.l'
+        self.assertEqual(root.winfo_rgb(panel.color), root.winfo_rgb(text.cget('bg')))
+        root.update()
+
+        apply_theme(root, 'dark')
+        root.update()
+        self.assertEqual(panel.color, COLORS['surface'])
+        self.assertEqual(root.winfo_rgb(panel.body.cget('bg')), root.winfo_rgb(DARK_COLORS['surface']))
+        self.assertEqual(root.winfo_rgb(text.cget('bg')), root.winfo_rgb(DARK_COLORS['input']))
+        self.assertEqual(text.tag_cget('note', 'foreground'), COLORS['muted'])
+        self.assertEqual(root.tk.call(options, 'cget', '-background'), COLORS['input'])
+        self.assertEqual(picker.get(), '浅色')
+        self.assertEqual(text.get('1.0', 'end-1c'), '草稿')
+        self.assertNotEqual(canvas.itemcget(image, 'image'), previous)
+        apply_theme(root, 'light', palette=CLIENT_LIGHT_COLORS)
+        self.assertEqual(canvas.itemcget(image, 'image'), previous)
 
     def test_each_icon_draws_inside_an_icon_only_button(self):
         root = self.create_root()
@@ -77,8 +112,16 @@ class ClientVisualComponentTests(unittest.TestCase):
                 root.update()
                 with patch.object(button, 'focus_get', return_value=button):
                     button.draw()
-                focus = button.find_all()[-1]
-                self.assertEqual(button.itemcget(focus, 'outline'), COLORS['primary_fg'])
+                if theme == 'cyberpunk':
+                    focus = button.find_all()[-1]
+                    self.assertEqual(button.itemcget(focus, 'outline'), COLORS['primary_fg'])
+                else:
+                    disc, = button.find_withtag('button-disc')
+                    self.assertEqual(button.type(disc), 'image')
+                    focus, = button.find_withtag('button-focus')
+                    expected = disc_image(button, button.winfo_width(), button.winfo_height(), 'none',
+                                          inset=2.5, stroke=COLORS['primary_fg'])
+                    self.assertEqual(button.itemcget(focus, 'image'), str(expected))
                 self.assertEqual(button.invoke(), 'sent')
                 button.config({'state': 'disabled', 'icon': 'stop'})
                 self.assertEqual(button.cget('state'), 'disabled')
@@ -88,6 +131,47 @@ class ClientVisualComponentTests(unittest.TestCase):
                 expected = icon_image(button, 'stop', button._icon_size(), COLORS['disabled_fg'])
                 self.assertEqual(button.itemcget(icon, 'image'), str(expected))
                 self.assertIsNone(button.invoke())
+
+    def test_vector_selector_arrows_keep_native_pointer_actions(self):
+        root = self.create_root(dpi=2.0, layout_scale=1.5)
+        picker = ttk.Combobox(root, values=('标准', '较大'))
+        spin = ttk.Spinbox(root, from_=1, to=5, style='Studio.TSpinbox')
+        moves = []
+        scrollbar = ttk.Scrollbar(root, orient='horizontal', command=lambda *args: moves.append(args))
+        picker.pack()
+        spin.pack()
+        scrollbar.pack(fill='x')
+        scrollbar.set(.2, .6)
+        spin.set('3')
+        root.update()
+
+        x, y = picker.winfo_width() - 6, picker.winfo_height() // 2
+        element = picker.identify(x, y)
+        self.assertTrue(element.startswith('FreeAI.') and element.endswith('.downarrow'))
+        picker.event_generate('<Button-1>', x=x, y=y)
+        root.update()
+        popup = root.tk.call('ttk::combobox::PopdownWindow', picker)
+        self.assertTrue(root.tk.getboolean(root.tk.call('winfo', 'ismapped', popup)))
+        root.tk.call('ttk::combobox::Unpost', picker)
+
+        x = spin.winfo_width() - 6
+        for name, expected in (('uparrow', '4'), ('downarrow', '3')):
+            y = next(y for y in range(spin.winfo_height()) if spin.identify(x, y).endswith('.' + name))
+            self.assertTrue(spin.identify(x, y).startswith('FreeAI.'))
+            spin.event_generate('<Button-1>', x=x, y=y)
+            spin.event_generate('<ButtonRelease-1>', x=x, y=y)
+            self.assertEqual(spin.get(), expected)
+        spin.state(('disabled',))
+        spin.event_generate('<Button-1>', x=x, y=y)
+        spin.event_generate('<ButtonRelease-1>', x=x, y=y)
+        self.assertEqual(spin.get(), '3')
+
+        x, y = scrollbar.winfo_width() - 6, scrollbar.winfo_height() // 2
+        element = scrollbar.identify(x, y)
+        self.assertTrue(element.startswith('FreeAI.') and element.endswith('.rightarrow'))
+        scrollbar.event_generate('<Button-1>', x=x, y=y)
+        scrollbar.event_generate('<ButtonRelease-1>', x=x, y=y)
+        self.assertEqual(moves, [('scroll', '1', 'units')])
 
     def test_layout_scale_keeps_pixel_dimensions_and_font_points_independent(self):
         for layout_scale in (None, 1.5):

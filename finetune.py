@@ -19,10 +19,12 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
 from paths import ROOT, RUNS_ROOT, DATA_ROOT, base_model_path
 from compute_guard import ComputeLease
-from training_evaluation import ACCEPTANCE_FILE, evaluate_comparison
+from training_evaluation import ACCEPTANCE_FILE, _reject_constant, _unique_keys, evaluate_comparison
+from training_options import DEFAULT_OPTIONS, DEFAULT_SYSTEM_PROMPT, normalize_training_options
 
 MODEL = "Qwen/Qwen3-0.6B"
-SYSTEM = "你是一个中文助手。请准确、简洁地回答；不确定时说明不确定，不要编造已执行的操作。"
+SYSTEM = DEFAULT_SYSTEM_PROMPT  # Kept for the legacy chat module.
+DEFAULT_GENERATION_LIMIT = 192
 CHECKPOINT_FILES = ("adapter/adapter_config.json", "adapter/adapter_model.safetensors")
 
 
@@ -77,10 +79,14 @@ def read_rows(name, data_dir=None):
     return [json.loads(line) for line in ((Path(data_dir) if data_dir else DATA_ROOT) / name).read_text(encoding="utf-8-sig").splitlines() if line.strip()]
 
 
-def encode_row(tokenizer, row, limit=512):
-    prefix = tokenizer.apply_chat_template([
-        {"role": "system", "content": SYSTEM}, {"role": "user", "content": row["prompt"]}
-    ], tokenize=False, add_generation_prompt=True, enable_thinking=False)
+def _messages(system_prompt, prompt):
+    messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
+    return messages + [{"role": "user", "content": prompt}]
+
+
+def encode_row(tokenizer, row, limit=512, *, system_prompt=SYSTEM):
+    prefix = tokenizer.apply_chat_template(_messages(system_prompt, row["prompt"]),
+        tokenize=False, add_generation_prompt=True, enable_thinking=False)
     prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
     # 使用与推理相同的非思考前缀。只对回答及结束符计算损失。
     answer_ids = tokenizer.encode(row["response"] + "<|im_end|>", add_special_tokens=False)
@@ -107,24 +113,94 @@ def validation_loss(model, batches, check_stop=None):
     return numerator / denominator
 
 
+def _enforcer_schema(schema):
+    # LM Format Enforcer treats omitted properties as an open dictionary.
+    if schema['type'] == 'object' and ('properties' in schema or schema.get('additionalProperties') is False):
+        return {**schema, 'properties': {key: _enforcer_schema(value) for key, value in schema.get('properties', {}).items()}}
+    if schema['type'] == 'array':
+        return {**schema, 'items': _enforcer_schema(schema['items'])}
+    return schema
+
+
+class StructuredGeneration:
+    def __init__(self, schema):
+        schema = normalize_training_options({'response_schema': schema})['response_schema']
+        try:
+            from jsonschema import Draft202012Validator, SchemaError
+            from lmformatenforcer import JsonSchemaParser
+            from lmformatenforcer.integrations.transformers import (
+                build_token_enforcer_tokenizer_data, build_transformers_prefix_allowed_tokens_fn,
+            )
+        except ImportError as error:
+            raise RuntimeError('缺少结构化输出工具，请回训练工作台点击“准备训练工具”。') from error
+        try:
+            Draft202012Validator.check_schema(schema)
+        except SchemaError as error:
+            raise ValueError(f'无法使用这个 JSON Schema：{error.message}') from None
+        self.schema = _enforcer_schema(schema)
+        self.validator = Draft202012Validator(schema)
+        self.parser = JsonSchemaParser
+        self.build_data = build_token_enforcer_tokenizer_data
+        self.build_constraint = build_transformers_prefix_allowed_tokens_fn
+        self.tokenizer_data = None
+
+    def constraint(self, tokenizer):
+        if self.tokenizer_data is None:
+            self.tokenizer_data = self.build_data(tokenizer)
+        return self.build_constraint(self.tokenizer_data, self.parser(self.schema))
+
+    def valid(self, text):
+        def finite_float(value):
+            number = float(value)
+            return number if math.isfinite(number) else _reject_constant(value)
+
+        try:
+            value = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_reject_constant,
+                               parse_float=finite_float)
+            return self.validator.is_valid(value)
+        except (ValueError, RecursionError):
+            return False
+
+
 @torch.inference_mode()
-def answer(model, tokenizer, prompt, max_tokens=192):
+def answer(model, tokenizer, prompt, max_tokens=DEFAULT_GENERATION_LIMIT, *, options=None, structure=None,
+           check_stop=None):
+    options = DEFAULT_OPTIONS if options is None else options
+    max_tokens = options['max_new_tokens'] or max_tokens
+    if structure is None and options['response_schema'] is not None:
+        structure = StructuredGeneration(options['response_schema'])
     model.eval()
     model.config.use_cache = True
-    inputs = tokenizer.apply_chat_template([
-        {"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}
-    ], tokenize=True, add_generation_prompt=True, enable_thinking=False, return_tensors="pt").to("cuda")
+    inputs = tokenizer.apply_chat_template(_messages(options['system_prompt'], prompt), tokenize=True,
+        add_generation_prompt=True, enable_thinking=False, return_tensors="pt").to("cuda")
     torch.manual_seed(42)
     torch.cuda.manual_seed_all(42)
-    # 官方非思考模式推荐采样；前后比较固定种子、参数和输出预算。
-    generation = GenerationConfig(do_sample=True, temperature=0.7, top_p=0.8, top_k=20,
-                                  max_new_tokens=max_tokens, pad_token_id=tokenizer.pad_token_id,
-                                  eos_token_id=tokenizer.eos_token_id)
-    output = model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs), generation_config=generation)
+    # Compare both checkpoints with the same seed, decoding rules and output budget.
+    settings = {'do_sample': options['temperature'] > 0, 'max_new_tokens': max_tokens,
+                'pad_token_id': tokenizer.pad_token_id, 'eos_token_id': tokenizer.eos_token_id}
+    if settings['do_sample']:
+        settings.update(temperature=options['temperature'], top_k=options['top_k'],
+                        top_p=1.0 if options['top_p'] is None else options['top_p'], min_p=options['min_p'])
+    if options['repetition_penalty'] is not None:
+        settings['repetition_penalty'] = options['repetition_penalty']
+    constraints = {'prefix_allowed_tokens_fn': structure.constraint(tokenizer)} if structure else {}
+    if check_stop is not None:
+        from transformers import StoppingCriteriaList
+
+        def stop_between_tokens(input_ids, scores, **kwargs):
+            check_stop()
+            return False
+
+        constraints['stopping_criteria'] = StoppingCriteriaList([stop_between_tokens])
+    output = model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                            generation_config=GenerationConfig(**settings), use_model_defaults=False, **constraints)
     new_ids = output[0, inputs.shape[1]:]
     ended = len(new_ids) > 0 and int(new_ids[-1].item()) == tokenizer.eos_token_id
-    return {"text": tokenizer.decode(new_ids, skip_special_tokens=True).strip(),
-            "new_tokens": len(new_ids), "hit_token_limit": len(new_ids) >= max_tokens and not ended}
+    result = {"text": tokenizer.decode(new_ids, skip_special_tokens=True).strip(),
+              "new_tokens": len(new_ids), "hit_token_limit": len(new_ids) >= max_tokens and not ended}
+    if structure:
+        result['structured_output_valid'] = structure.valid(result['text'])
+    return result
 
 
 def _recall_training_context(target):
@@ -157,9 +233,12 @@ def _remember_training_outcome(target, outcome, recalled):
                          ensure_ascii=False), flush=True)
 
 
-def run(epochs=3, data_dir=None, initial_adapter=None, output_prefix="qwen-lora", learning_rate=0.0001, stop_file=None):
+def run(epochs=3, data_dir=None, initial_adapter=None, output_prefix="qwen-lora", learning_rate=0.0001,
+        stop_file=None, *, advanced_options=None):
     if not 1 <= epochs <= 10 or not math.isfinite(learning_rate) or not 0 < learning_rate <= 0.01:
         raise ValueError("轮数必须为1–10，学习率必须大于0且不超过0.01。")
+    options = normalize_training_options({} if advanced_options is None else advanced_options)
+    structure = StructuredGeneration(options['response_schema']) if options['response_schema'] is not None else None
     if not torch.cuda.is_available():
         raise RuntimeError("本次正式微调需要 CUDA GPU。")
     torch.set_num_threads(4)
@@ -180,7 +259,8 @@ def run(epochs=3, data_dir=None, initial_adapter=None, output_prefix="qwen-lora"
         check_stop()
         if track_memory:
             recalled = _recall_training_context(target)
-        summary = _run_training(target, epochs, data_dir, initial_adapter, learning_rate, start, check_stop)
+        summary = _run_training(target, epochs, data_dir, initial_adapter, learning_rate, start, check_stop,
+                                options, structure)
     except (TrainingStopped, KeyboardInterrupt):
         if track_memory:
             _remember_training_outcome(target, 'cancelled', recalled)
@@ -203,7 +283,7 @@ def run(epochs=3, data_dir=None, initial_adapter=None, output_prefix="qwen-lora"
     return target
 
 
-def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, start, check_stop):
+def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, start, check_stop, options, structure):
     files = ["sft_train.jsonl", "sft_validation.jsonl", "sft_test.jsonl", "sft_general_test.jsonl"]
     groups = [read_rows(name, data_dir) for name in files]
     if not groups[0] or not groups[1]:
@@ -216,18 +296,20 @@ def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, star
     snapshot = str(base_model_path())
     revision, base_hashes = verified_base(snapshot, check_stop)
     tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True, use_fast=True)
+    system_prompt = options['system_prompt']
+    train_batches = [encode_row(tokenizer, row, system_prompt=system_prompt) for row in groups[0]]
+    val_batches = [encode_row(tokenizer, row, system_prompt=system_prompt) for row in groups[1]]
     base = AutoModelForCausalLM.from_pretrained(snapshot, torch_dtype=torch.bfloat16,
         device_map={"": "cuda"}, attn_implementation="sdpa", local_files_only=True, use_safetensors=True)
     torch.cuda.reset_peak_memory_stats()
     model = (PeftModel.from_pretrained(base, initial_adapter, is_trainable=True) if initial_adapter else
         get_peft_model(base, LoraConfig(r=8, lora_alpha=16, lora_dropout=0.05,
         target_modules=["q_proj", "v_proj"], bias="none", task_type="CAUSAL_LM")))
-    train_batches = [encode_row(tokenizer, row) for row in groups[0]]
-    val_batches = [encode_row(tokenizer, row) for row in groups[1]]
     test_rows = [dict(row, group=label) for rows, label in [(groups[2], "domain"), (groups[3], "general")] for row in rows]
     config = {"base_model": MODEL, "revision": revision, "base_snapshot": snapshot,
         "base_model_sha256": base_hashes["model.safetensors"], "base_assets_sha256": base_hashes,
-        "system_prompt": SYSTEM, "epochs": epochs, "learning_rate": learning_rate,
+        "system_prompt": system_prompt, "system_prompt_tokens": len(tokenizer.encode(system_prompt, add_special_tokens=False)),
+        "advanced_options": options, "epochs": epochs, "learning_rate": learning_rate,
         "initial_adapter": str(initial_adapter) if initial_adapter else None,
         "baseline": "initial_adapter" if initial_adapter else "base_model",
         "gradient_accumulation": 4, "max_sequence_length": 512, "seed": 42,
@@ -238,10 +320,12 @@ def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, star
         "data_hashes": {name: hashlib.sha256((target / name).read_bytes()).hexdigest() for name in files},
         "data_provenance": "User-selected local dataset; see saved data snapshots and source manifest.",
         "gpu": torch.cuda.get_device_name(0), "torch": str(torch.__version__),
-        "precision": "bfloat16 base, float32 trainable adapter", "generation_max_tokens": 192}
+        "precision": "bfloat16 base, float32 trainable adapter",
+        "generation_max_tokens": options['max_new_tokens'] or DEFAULT_GENERATION_LIMIT}
     dump(target / "run_config.json", config)
     publication_inputs = {"run_config.json": file_sha256(target / "run_config.json")}
-    print(json.dumps({"event": "loaded", "run": str(target), **config}, ensure_ascii=False), flush=True)
+    public_config = {key: value for key, value in config.items() if key not in ('system_prompt', 'advanced_options')}
+    print(json.dumps({"event": "loaded", "run": str(target), **public_config}, ensure_ascii=False), flush=True)
     metrics = []
     comparisons = []
     dump(target / "comparison.json", comparisons)
@@ -249,7 +333,8 @@ def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, star
         baseline_val = validation_loss(model, val_batches, check_stop)
         for row in test_rows:
             check_stop()
-            result = dict(row, before=answer(model, tokenizer, row["prompt"]))
+            result = dict(row, before=answer(model, tokenizer, row["prompt"], options=options, structure=structure,
+                                             check_stop=check_stop))
             comparisons.append(result)
             dump(target / "comparison.json", comparisons)
             print(json.dumps({"event": "baseline", "id": row["id"]}), flush=True)
@@ -306,7 +391,8 @@ def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, star
         model.eval()
         for row in comparisons:
             check_stop()
-            row["after"] = answer(model, tokenizer, row["prompt"])
+            row["after"] = answer(model, tokenizer, row["prompt"], options=options, structure=structure,
+                                  check_stop=check_stop)
             check_stop()
             dump(target / "comparison.json", comparisons)
             print(json.dumps({"event": "evaluation", "id": row["id"]}), flush=True)
@@ -335,14 +421,26 @@ if __name__ == "__main__":
     parser.add_argument("--agent", action="store_true", help="输出独立的Agent适配器，保留普通聊天模型")
     parser.add_argument("--learning-rate", type=float, default=0.0001)
     parser.add_argument("--stop-file", type=Path)
+    parser.add_argument("--advanced-options", type=Path)
     parser.add_argument("--output-prefix", choices=["desktop-smoke"], help="隔离桌面集成测试产物，不替换日常模型")
     args = parser.parse_args()
     if not 1 <= args.epochs <= 10:
         parser.error("epochs 必须为 1–10")
+    options = None
+    if args.advanced_options is not None:
+        try:
+            with args.advanced_options.open('rb') as stream:
+                data = stream.read(128 * 1024 + 1)
+            if len(data) > 128 * 1024:
+                raise ValueError('配置文件超过 128 KB。')
+            options = normalize_training_options(json.loads(data.decode('utf-8-sig'), object_pairs_hook=_unique_keys,
+                                                               parse_constant=_reject_constant))
+        except (OSError, ValueError, RecursionError) as error:
+            parser.error(f'无法读取训练高级配置：{error}')
     # The worker, rather than its launcher UI, owns the lease. Keep the file
     # handle alive until this process exits (including error/forced stop), so
     # CUDA teardown cannot race a new client's model load. Tool installation
     # never enters this main block and does not reserve compute resources.
     _training_compute_lease = ComputeLease('training').acquire()
     run(args.epochs, args.data_dir, args.initial_adapter, args.output_prefix or ("qwen-agent-lora" if args.agent else "qwen-lora"),
-        args.learning_rate, args.stop_file)
+        args.learning_rate, args.stop_file, advanced_options=options)

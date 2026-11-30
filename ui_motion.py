@@ -4,6 +4,8 @@ import sys
 import tkinter as tk
 from time import monotonic
 
+from ui_vectors import disc_image
+
 
 SPI_GETCLIENTAREAANIMATION = 0x1042
 
@@ -17,6 +19,64 @@ def motion_enabled():
     enabled = BOOL()
     success = WinDLL('user32').SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, byref(enabled), 0)
     return not success or bool(enabled.value)
+
+
+class ActivityPulse(tk.Canvas):
+    """A stable-size indicator that animates only while visible and active."""
+
+    _INTERVAL = 220
+
+    def __init__(self, parent, *, bg, color, muted, scale=1.0):
+        width, height = max(18, round(23 * scale)), max(10, round(13 * scale))
+        super().__init__(parent, bg=bg, width=width, height=height, bd=0,
+                         highlightthickness=0, takefocus=False)
+        self._active = False
+        self._pulse_job = None
+        self._step = 0
+        self._size = max(4, round(4 * scale))
+        self._color, self._muted = color, muted
+        self._on = disc_image(self, self._size, self._size, self._color)
+        self._off = disc_image(self, self._size, self._size, self._muted)
+        self._dots = tuple(self.create_image(round(x), round(height / 2), image=self._on if index == 0 else self._off)
+                           for index, x in enumerate((width / 6, width / 2, 5 * width / 6)))
+        self.bind('<Map>', self._resume)
+        self.bind('<Unmap>', self._pause)
+        self.bind('<Destroy>', self._pause)
+
+    def refresh_theme(self, replacements):
+        self._color = replacements.get(self._color, self._color)
+        self._muted = replacements.get(self._muted, self._muted)
+        self._on = disc_image(self, self._size, self._size, self._color)
+        self._off = disc_image(self, self._size, self._size, self._muted)
+        for index, dot in enumerate(self._dots):
+            self.itemconfigure(dot, image=self._on if index == self._step else self._off)
+
+    def start(self):
+        if not self._active:
+            self._active = True
+            self._resume()
+
+    def stop(self):
+        self._active = False
+        self._pause()
+
+    def _resume(self, _event=None):
+        if self._active and self._pulse_job is None and self.winfo_viewable() and motion_enabled():
+            self._pulse_job = self.after(self._INTERVAL, self._advance)
+
+    def _pause(self, _event=None):
+        if self._pulse_job is not None:
+            self.after_cancel(self._pulse_job)
+            self._pulse_job = None
+
+    def _advance(self):
+        self._pulse_job = None
+        if not self._active or not self.winfo_viewable():
+            return
+        self.itemconfigure(self._dots[self._step], image=self._off)
+        self._step = (self._step + 1) % len(self._dots)
+        self.itemconfigure(self._dots[self._step], image=self._on)
+        self._pulse_job = self.after(self._INTERVAL, self._advance)
 
 
 def stop_motion(widget):

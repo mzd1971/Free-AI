@@ -431,16 +431,22 @@ class LocalRuntime:
 
     @staticmethod
     def _image_content(image_path):
+        from attachment_preview import CONVERTED_IMAGES, vision_png
+
         path = Path(image_path)
+        suffix = path.suffix.lower()
         mime = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-                '.bmp': 'image/bmp'}.get(path.suffix.lower())
-        if mime is None:
-            raise ValueError('请选择 PNG、JPG 或 BMP 图片。')
+                '.bmp': 'image/bmp'}.get(suffix)
+        if mime is None and suffix not in CONVERTED_IMAGES:
+            raise ValueError('请选择 PNG、JPG、BMP、GIF、WebP、TIFF、ICO 或 AVIF 图片。')
         if not path.is_file():
             raise ValueError('选择的图片不存在，请重新选择。')
         if path.stat().st_size > MAX_IMAGE_BYTES:
             raise ValueError('图片超过 15 MB，请缩小图片后再试。')
-        raw = path.read_bytes()
+        if mime is None:
+            raw, mime = vision_png(path), 'image/png'
+        else:
+            raw = path.read_bytes()
         if len(raw) > MAX_IMAGE_BYTES:
             raise ValueError('图片超过 15 MB，请缩小图片后再试。')
         return {'type': 'image_url', 'image_url': {'url': 'data:' + mime + ';base64,' + base64.b64encode(raw).decode('ascii')}}

@@ -79,7 +79,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
         with patch.object(controls, 'open') as open_controls:
             project.permissions_button.invoke()
             open_controls.assert_called_once_with(project.permissions_button)
-        self.assertEqual(project.chat_button.cget('text'), '聊天')
+        self.assertEqual(app.sidebar.mode_button.cget('text'), 'Free AI')
         self.assertTrue(project.assistant_enabled.get())
         self.assertFalse(project.allow_web.get())
         self.assertFalse(controls.mode_buttons['automatic'].option.enabled)

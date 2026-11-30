@@ -4,33 +4,36 @@ import sqlite3
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from accent_colors import ACCENT_CHOICES
 from api_panel import APISettingsPanel
 from coding_tools import load_preferences, save_preferences
-from keyboard_shortcuts import DEFAULT_SEND_KEY, DEFAULT_SHORTCUTS, SEND_KEYS, SHORTCUT_FORMAT, SHORTCUTS
+from keyboard_shortcuts import DEFAULT_SEND_KEY, DEFAULT_SHORTCUTS, SEND_KEYS, SHORTCUT_FORMAT, SHORTCUTS, is_ime_event
 from paths import ARTIFACTS, ROOT
 from project_chat import PERMISSION_LABELS
+from skill_library_panel import SkillLibrary
 from ui_kit import CLIENT_SKINS, COLORS as C, FlatButton, Icon, RoundedFrame, ScrollArea, label, ui_font
+from ui_motion import settle_page, show_page
 from ui_preferences import TEXT_SIZES
 
 
-CATEGORIES = {
-    'general': '常规与权限',
-    'coding': '编程工具',
-    'models': '模型与 API',
-    'appearance': '外观',
-    'shortcuts': '快捷键',
-    'storage': '文件位置',
-    'about': '关于',
+CATEGORY_GROUPS = {
+    '应用': {'general': '常规与权限', 'appearance': '外观', 'shortcuts': '快捷键'},
+    '模型与工具': {'models': '模型与 API', 'coding': '编程工具', 'skills': '技能'},
+    '本机': {'storage': '文件位置', 'about': '关于'},
+    '集成': {'plugins': '工具与插件'},
 }
+CATEGORIES = {key: title for group in CATEGORY_GROUPS.values() for key, title in group.items()}
 
 CATEGORY_ICONS = {
     'general': 'shield',
     'coding': 'code',
     'models': 'memory',
+    'skills': 'sparkle',
     'appearance': 'sparkle',
     'shortcuts': 'keyboard',
     'storage': 'folder',
     'about': 'info',
+    'plugins': 'grid',
 }
 
 PERMISSION_ICONS = {'standard': 'shield', 'readonly': 'eye', 'automatic': 'terminal'}
@@ -51,44 +54,33 @@ class SettingsPanel(tk.Frame):
         self.app = app
         self.category = 'general'
         self.sections = {category: [] for category in CATEGORIES}
+        self._visible_sections = []
+        self._content_page = None
         self.pack(fill='both', expand=True, padx=24, pady=(18, 8))
 
-        navigation = self.navigation = tk.Frame(self, bg=C['bg'], width=176)
-        navigation.pack(side='left', fill='y', padx=(0, 24))
-        navigation.pack_propagate(False)
-        label(navigation, '搜索设置', size=10, color=C['muted']).pack(anchor='w', padx=12, pady=(12, 4))
-        self.query = tk.StringVar(self)
-        search = ttk.Entry(navigation, textvariable=self.query, width=13, font=ui_font(self.app.root, 10))
-        search.pack(fill='x', padx=10, pady=(0, 12))
-        search.bind('<Escape>', lambda event: self.query.set(''))
-        self.category_buttons = {}
-        for key, title in CATEGORIES.items():
-            button = FlatButton(navigation, title, lambda key=key: self.select_category(key),
-                                icon=CATEGORY_ICONS[key], variant='ghost', anchor='w',
-                                height=38, font_size=11, radius=10)
-            button.pack(fill='x', padx=8, pady=3)
-            self.category_buttons[key] = button
+        self.build_navigation()
 
-        area = app.settings_area = ScrollArea(self, bg=C['bg'], max_width=1100)
-        area.pack(side='left', fill='both', expand=True)
-        scrollbar = ttk.Scrollbar(area, command=area.canvas.yview, orient='vertical')
-        area.canvas.pack_forget()
-        scrollbar.pack(side='right', fill='y')
-        area.canvas.pack(side='left', fill='both', expand=True)
-        area.canvas.configure(yscrollcommand=scrollbar.set)
+        self.content = tk.Frame(self, bg=C['bg'])
+        self.content.pack(side='left', fill='both', expand=True)
+        area = app.settings_area = ScrollArea(self.content, bg=C['bg'], max_width=1100, scrollbar=True)
         self.body = area.body
         self.heading = label(self.body, size=21, bold=True)
         self.heading.pack(anchor='w', pady=(0, 14))
         self.empty_message = label(self.body, '没有匹配的设置。', size=11, color=C['muted'])
 
-        self.build_permissions()
         self.build_memory()
+        self.build_permissions()
         self.build_coding_tools()
         self.build_models()
+        self.skills_library = SkillLibrary(app, self.body, area)
+        self.register_section('skills', self.skills_library, '')
         self.build_appearance()
         self.build_shortcuts()
         self.build_storage()
         self.build_about()
+        plugin_result = self.card('plugins', '工具与插件', '管理本机能力、MCP 连接器和插件目录。',
+                                  '集成 扩展 联网权限 自定义索引')
+        self.actions(plugin_result, [('打开工具与插件', 'grid', lambda: self.select_category('plugins'))])
         area.bind_wheel(self.body)
 
         self._query_trace = self.query.trace_add('write', self.render)
@@ -97,6 +89,90 @@ class SettingsPanel(tk.Frame):
         self.bind('<Destroy>', self._remove_traces)
         self.sync_busy()
         self.render()
+
+    def build_navigation(self):
+        px = self.app.px
+        navigation = self.navigation = tk.Frame(self, bg=C['side'], width=px(216))
+        navigation.pack(side='left', fill='y', padx=(0, px(24)))
+        navigation.pack_propagate(False)
+
+        search = RoundedFrame(navigation, bg=C['input'], radius=12, padding=(6, 3), border=C['line'])
+        search.pack(fill='x', padx=px(10), pady=(px(10), px(6)))
+        search_icon = Icon(search.body, 'search', size=17, color=C['muted'])
+        search_icon.pack(side='left', padx=(px(4), px(6)))
+        self.query = tk.StringVar(self)
+        self.search_entry = tk.Entry(search.body, textvariable=self.query, width=1, font=ui_font(self, 11),
+                                     bg=C['input'], fg=C['text'], insertbackground=C['text'], bd=0,
+                                     selectbackground=C['selection_bg'], selectforeground=C['selection_fg'],
+                                     highlightthickness=0, relief='flat')
+        self.search_entry.pack(side='left', fill='both', expand=True, ipady=px(5))
+        self.search_placeholder = label(search.body, '搜索设置', size=11, color=C['muted'])
+        for target in (search_icon, self.search_placeholder):
+            target.bind('<Button-1>', lambda event: self.search_entry.focus_set())
+        self.clear_search_button = FlatButton(search.body, '', self.clear_search, icon='close', variant='ghost',
+                                              width=28, height=28, radius=8, font_size=9)
+        self.search_entry.bind('<FocusIn>', lambda event: self.focus_search_field(search, True))
+        self.search_entry.bind('<FocusOut>', lambda event: self.focus_search_field(search, False))
+        self.search_entry.bind('<Escape>', self.clear_search)
+        self.search_entry.bind('<Down>', self.focus_first_category)
+
+        area = self.navigation_area = ScrollArea(navigation, scrollbar=True)
+        area.pack(fill='both', expand=True, pady=(0, px(7)))
+        area.body.columnconfigure(0, weight=1)
+        self.navigation_groups = {}
+        self.category_buttons = {}
+        for row, (name, categories) in enumerate(CATEGORY_GROUPS.items()):
+            group = self.navigation_groups[name] = tk.Frame(area.body, bg=C['side'])
+            group.grid(row=row, column=0, sticky='ew', padx=(px(9), px(3)), pady=(px(9), px(2)))
+            group.columnconfigure(0, weight=1)
+            label(group, name, size=10, bold=True, color=C['muted']).grid(
+                row=0, column=0, sticky='w', padx=px(10), pady=(0, px(4)))
+            for index, (key, title) in enumerate(categories.items(), 1):
+                button = FlatButton(group, title, lambda key=key: self.select_category(key),
+                                    icon=CATEGORY_ICONS[key], variant='ghost', anchor='w',
+                                    height=35, font_size=11, radius=9)
+                button.grid(row=index, column=0, sticky='ew', pady=(0, px(2)))
+                button.bind('<FocusIn>', self.reveal_category, add='+')
+                self.category_buttons[key] = button
+        area.bind_wheel(area.body)
+
+    def clear_search(self, event=None):
+        if event is not None and is_ime_event(event):
+            return None
+        self.search_entry.focus_set()
+        self.query.set('')
+        return 'break'
+
+    def focus_search_field(self, field, focused):
+        field.border = C['focus'] if focused else C['line']
+        field.draw()
+        self.update_search_placeholder(focused)
+
+    def update_search_placeholder(self, focused):
+        if focused or self.query.get():
+            self.search_placeholder.place_forget()
+        else:
+            self.search_placeholder.place(in_=self.search_entry, relx=0, rely=0.5, anchor='w')
+
+    def focus_first_category(self, event):
+        if is_ime_event(event):
+            return None
+        for button in self.category_buttons.values():
+            if button.winfo_manager():
+                button.focus_set()
+                break
+        return 'break'
+
+    def reveal_category(self, event):
+        button = event.widget
+        area = self.navigation_area
+        top = button.winfo_y() + button.master.winfo_y()
+        bottom = top + button.winfo_height()
+        start = area.canvas.canvasy(0)
+        height = area.canvas.winfo_height()
+        if top < start or bottom > start + height:
+            target = top if top < start else bottom - height
+            area.canvas.yview_moveto(target / max(1, area.body.winfo_reqheight()))
 
     def _remove_traces(self, event):
         if event.widget is self:
@@ -111,38 +187,93 @@ class SettingsPanel(tk.Frame):
             self.query.set('')
         else:
             self.render()
-        if changed:
+        if changed and self._content_page is self.app.settings_area:
             self.app.settings_area.settle()
 
     def toggle_navigation(self):
         if self.navigation.winfo_manager():
             self.navigation.pack_forget()
         else:
-            self.navigation.pack(side='left', fill='y', padx=(0, 24), before=self.app.settings_area)
-        self.app.settings_area.settle(dx=10 if self.navigation.winfo_manager() else -10, dy=0)
+            self.navigation.pack(side='left', fill='y', padx=(0, self.app.px(24)), before=self.content)
+        dx = 10 if self.navigation.winfo_manager() else -10
+        if self._content_page is self.app.settings_area:
+            self.app.settings_area.settle(dx=dx, dy=0)
+        else:
+            settle_page(self._content_page, dx=self.app.px(dx), dy=0)
+
+    def _show_content(self, plugins):
+        app = self.app
+        if plugins and app.plugins_panel is None:
+            from plugin_center import PluginCenter
+
+            app.plugins_panel = PluginCenter(app, self.content)
+        target = app.plugins_panel if plugins else app.settings_area
+        if target is not self._content_page:
+            show_page(target, self._content_page, dy=app.px(8))
+            self._content_page = target
+            if plugins:
+                target.refresh()
+
+    def on_show(self):
+        self.sync_busy()
+        if self._content_page is self.app.plugins_panel:
+            self.app.plugins_panel.refresh()
 
     def render(self, *_):
-        terms = self.query.get().casefold().strip().split()
-        self.heading.configure(text='搜索结果' if terms else CATEGORIES[self.category])
-        for key, button in self.category_buttons.items():
-            button.configure(variant='selected' if key == self.category and not terms else 'ghost')
+        query = self.query.get()
+        terms = query.casefold().split()
+        self.update_search_placeholder(self.focus_get() is self.search_entry)
+        if query and not self.clear_search_button.winfo_manager():
+            self.clear_search_button.pack(side='right', before=self.search_entry)
+        elif not query:
+            self.clear_search_button.pack_forget()
 
-        self.empty_message.pack_forget()
-        for sections in self.sections.values():
-            for widget, _ in sections:
-                widget.pack_forget()
-
-        visible = []
+        skill_matches = None
         if terms:
-            visible = [widget for sections in self.sections.values() for widget, keywords in sections
-                       if all(term in keywords for term in terms)]
+            matches = {key: [widget for widget, keywords in sections if all(term in keywords for term in terms)]
+                       for key, sections in self.sections.items()}
+            skill_matches = self.skills_library.match(query)
+            matches['skills'] = [self.skills_library] if skill_matches else []
+            categories = {key for key, widgets in matches.items() if widgets}
+            visible = [widget for widgets in matches.values() for widget in widgets]
         else:
+            categories = CATEGORIES.keys()
             visible = [widget for widget, _ in self.sections[self.category]]
+
+        self.heading.configure(text='搜索结果' if terms else CATEGORIES[self.category])
+        for name, keys in CATEGORY_GROUPS.items():
+            group = self.navigation_groups[name]
+            self.set_group_visibility(group, any(key in categories for key in keys))
+            for key in keys:
+                button = self.category_buttons[key]
+                self.set_group_visibility(button, key in categories)
+                variant = 'selected' if key == self.category and not terms else 'ghost'
+                if button.variant != variant:
+                    button.configure(variant=variant)
+        show_plugins = self.category == 'plugins' and not terms
+        self._show_content(show_plugins)
+        if show_plugins:
+            return
+        if self.skills_library in visible:
+            self.skills_library.show(skill_matches)
+        if visible == self._visible_sections:
+            return
+        for widget in self._visible_sections:
+            widget.pack_forget()
+        self.empty_message.pack_forget()
         for widget in visible:
             widget.pack(fill='x', padx=(0, 10), pady=(0, 16))
         if not visible:
             self.empty_message.pack(anchor='w', pady=10)
+        self._visible_sections = visible
         self.app.settings_area.canvas.yview_moveto(0)
+
+    @staticmethod
+    def set_group_visibility(widget, visible):
+        if visible and not widget.winfo_manager():
+            widget.grid()
+        elif not visible and widget.winfo_manager():
+            widget.grid_remove()
 
     def register_section(self, category, widget, keywords):
         self.sections[category].append((widget, f'{CATEGORIES[category]} {keywords}'.casefold()))
@@ -203,6 +334,7 @@ class SettingsPanel(tk.Frame):
         mode = self.app.project.permission_mode.get()
         busy = self.app.busy
         self.harness.sync_busy()
+        self.skills_library.sync_state()
         for key, button in self.permission_buttons.items():
             button.configure(variant='selected' if key == mode else 'secondary',
                              icon='check' if key == mode else PERMISSION_ICONS[key],
@@ -213,12 +345,21 @@ class SettingsPanel(tk.Frame):
             ' 文件工具开关可在聊天的权限菜单调整。' if mode != 'readonly' else ''))
 
     def build_memory(self):
-        memories = self.app.memories
-        memory = self.card('general', '长期记忆',
-                           '调整自动保存、联网授权和记忆检索。',
-                           '记忆 自动记忆 外置上下文 联网授权 置顶 每次都参考', icon='memory')
-        self.memory_settings_button = FlatButton(memory, '打开记忆设置', memories.show_settings, icon='memory',
-                                                  variant='secondary', height=32, font_size=11)
+        app = self.app
+        memory = self.card('general', 'AI 身份与长期记忆',
+                           '切换或管理当前 AI，查看它的长期记忆。',
+                           '我的 AI 迁移 自动记忆 外置上下文 联网授权 置顶 每次都参考', icon='memory')
+        controls = tk.Frame(memory, bg=C['surface'])
+        controls.pack(fill='x', pady=(12, 0))
+        controls.columnconfigure((0, 1), weight=1, uniform='identity')
+        app.ai_button = FlatButton(controls, app.ai_profile['name'], app.open_ai_identities,
+                                   icon='chevron_down', icon_side='right', height=36, font_size=11)
+        app.ai_button.grid(row=0, column=0, sticky='ew', padx=(0, 8))
+        app.memory_button = FlatButton(controls, '长期记忆', app.open_memory,
+                                       icon='memory', height=36, font_size=11)
+        app.memory_button.grid(row=0, column=1, sticky='ew')
+        self.memory_settings_button = FlatButton(memory, '打开记忆设置', app.memories.show_settings, icon='settings',
+                                                 variant='ghost', height=32, font_size=11)
         self.memory_settings_button.pack(anchor='w', pady=(8, 0))
 
     def build_coding_tools(self):
@@ -296,7 +437,7 @@ class SettingsPanel(tk.Frame):
                               '联网 API 连接 DeepSeek 自定义兼容接口 服务商 服务地址 模型名 API 密钥 '
                               '记住密钥 回答上限 思考 本地经验 保存设置 测试连接 使用 API 切回本机 清除已存密钥')
         app.api_panel = APISettingsPanel(app, api_host)
-        self.description(api_host, '这里的“本地经验”是任务经验库。联网读写长期记忆的授权在「常规与权限 → 长期记忆」。').pack(
+        self.description(api_host, '这里的“本地经验”是任务经验库。联网读写长期记忆的授权在「常规与权限 → AI 身份与长期记忆」。').pack(
             fill='x', pady=(0, 8))
         models = self.card('models', '模型占用', '需要推理时才加载模型。释放内存会保留模型选择，停用模型会清除选择。',
                            '本地模型 释放模型 停用模型 下载 能力中心')
@@ -314,14 +455,22 @@ class SettingsPanel(tk.Frame):
         app.text_size_picker.pack(anchor='w', pady=(10, 6))
         app.text_size_picker.bind('<<ComboboxSelected>>', app.change_text_size)
         label(text_body, '阅读预览：把想法变成可以完成的任务。', size=14, anchor='w', justify='left').pack(fill='x', pady=(4, 4))
-        body = self.card('appearance', '界面皮肤', keywords='主题 白蓝 蓝色 明亮 边缘行者 霓虹 经典深色')
-        app.skin_choice = tk.StringVar(self, next(name for name, value in CLIENT_SKINS.items() if value == app.theme))
+        body = self.card('appearance', '界面皮肤',
+                         keywords='主题 跟随系统 白蓝 明亮 边缘行者 霓虹 经典深色 强调色 主色 蓝色 紫色 青绿 橙色')
+        app.skin_choice = tk.StringVar(self, next(name for name, value in CLIENT_SKINS.items() if value == app.theme_preference))
         app.skin_picker = ttk.Combobox(body, values=list(CLIENT_SKINS), textvariable=app.skin_choice,
                                       state='readonly', width=24)
         app.skin_picker.pack(anchor='w', pady=(9, 6))
-        app.skin_notice = tk.StringVar(self, '选择皮肤后，重新打开 Free AI 生效。')
+        app.skin_notice = tk.StringVar(self)
         self.description(body, textvariable=app.skin_notice).pack(fill='x')
         app.skin_picker.bind('<<ComboboxSelected>>', app.save_skin)
+        label(body, '强调色', size=11, bold=True).pack(anchor='w', pady=(10, 4))
+        app.accent_choice = tk.StringVar(
+            self, next(name for name, value in ACCENT_CHOICES.items() if value == app.accent_preference))
+        app.accent_picker = ttk.Combobox(body, values=list(ACCENT_CHOICES), textvariable=app.accent_choice,
+                                        state='readonly', width=24)
+        app.accent_picker.pack(anchor='w', pady=(0, 6))
+        app.accent_picker.bind('<<ComboboxSelected>>', app.save_accent)
 
     def build_storage(self):
         app = self.app

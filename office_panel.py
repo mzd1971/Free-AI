@@ -10,7 +10,6 @@ from conversation_popovers import ActionOption
 from paths import ARTIFACTS
 
 
-_OPEN = [('Office 文件', '*.docx *.xlsx *.pptx'), ('所有文件', '*.*')]
 _SAVE = [('Word 文档', '*.docx'), ('Excel 工作簿', '*.xlsx'), ('PowerPoint 演示文稿', '*.pptx')]
 _SKILL_SUFFIX = {'office_word': '.docx', 'office_excel': '.xlsx', 'office_ppt': '.pptx'}
 
@@ -34,29 +33,7 @@ def _record_output(app, produce, *, answer_index=None, source=''):
 
 
 def attach_office(app):
-    if app.busy:
-        return
-    selected = filedialog.askopenfilename(parent=app.root, title='添加 Office 文件', filetypes=_OPEN)
-    if not selected:
-        return
-    from office_documents import read_office
-
-    source = Path(selected)
-    app.select_page(0)
-
-    def done(result):
-        text = result['text']
-        if not text:
-            app.status.set('这份 Office 文件里没有读到可用的文字内容。')
-            return
-        scope = ' · 只添加了前段内容' if result['truncated'] else ''
-        note = (result['note'] + '\n') if result['note'] else ''
-        app.input.insert('end', f'\n\nOffice 文件《{source.name}》的摘录，仅供参考{scope}：\n'
-                         f'{note}--- 文件内容开始 ---\n{text}\n--- 文件内容结束 ---\n\n我的要求：')
-        app.status.set('已添加 ' + source.name + scope)
-        app.input.focus_set()
-
-    app.submit('正在读取 Office 文件', lambda: read_office(source, max_chars=10_000), done)
+    return app.choose_attachment(office_only=True)
 
 
 def export_office(app):
@@ -85,6 +62,7 @@ def export_office(app):
         path, receipt = result
         if receipt is not None and answer_index is not None:
             render_office_deliveries(app, answer_index, [receipt])
+            app.record_office_delivery(receipt)
         app.status.set('已保存：' + str(path) + (' · 交付记录未能保存' if receipt is None else ''))
 
     app.submit('正在生成 Office 文件', _record_output(app, lambda: save_office(destination, answer),

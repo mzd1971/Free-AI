@@ -260,6 +260,10 @@ class MemoryPanel:
         if not was_open:
             self.app.animate_chat_panel(self.frame)
 
+    def show_management(self):
+        self.show()
+        self._switch_view('manage')
+
     def show_settings(self):
         self.show()
         self._switch_view('settings')

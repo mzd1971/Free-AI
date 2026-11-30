@@ -1,4 +1,4 @@
-"""Verify trainer branding, persisted theme and importing a ready dataset without training."""
+"""Verify trainer branding, live themes and importing a ready dataset without training."""
 import os
 from pathlib import Path
 import subprocess
@@ -10,11 +10,13 @@ ROOT = Path(__file__).resolve().parents[2]
 SCENARIO = r'''
 import json
 from pathlib import Path
+from time import monotonic, sleep
 import tkinter as tk
+from tkinter import ttk
 from unittest.mock import patch
 from paths import ARTIFACTS
 from trainer_app import TrainerApp
-from ui_kit import ui_font
+from ui_kit import COLORS, ui_font
 from training_desktop import FILES
 
 root = tk.Tk()
@@ -45,11 +47,42 @@ assert app.dataset_panel.winfo_manager()
 app.toggle_online_data()
 assert not app.dataset_panel.winfo_manager()
 app.epochs.set('3')
+body = app.body
+original_fields = ttk.Style(root).lookup('Studio.TEntry', 'fieldbackground')
 app.theme_choice.set('经典深色')
 app.change_theme()
+root.update()
 assert app.settings.get('trainer_theme') == 'dark'
 assert app.epochs.get() == '3'
-assert app.theme == 'light', 'theme save must not rebuild and discard work'
+assert app.theme == 'dark' and app.body is body
+assert app.body.cget('bg') == COLORS['bg']
+assert ttk.Style(root).lookup('Studio.TEntry', 'fieldbackground') == COLORS['input']
+assert original_fields != COLORS['input']
+with patch.object(app.settings, 'set', side_effect=OSError('fixture')):
+    app.theme_choice.set('白蓝')
+    app.change_theme()
+    assert app.theme_choice.get() == '经典深色' and app.theme == 'dark'
+
+os_mode = 'light'
+with patch('system_theme.system_theme', side_effect=lambda: os_mode), patch('system_theme._POLL_INTERVAL_MS', 12):
+    app.theme_choice.set('跟随系统')
+    app.change_theme()
+    assert app.settings.get('trainer_theme') == 'system' and app.theme == 'light'
+    watcher = app._theme_watcher
+    assert watcher is not None and watcher._job is not None
+    os_mode = 'dark'
+    deadline = monotonic() + 2
+    while app.theme != 'dark' and monotonic() < deadline:
+        root.update()
+        sleep(.01)
+    assert app.theme == 'dark' and app.body is body and app.epochs.get() == '3'
+    app.settings.set('client_theme', 'system')
+    app.theme_choice.set('跟随客户端')
+    app.change_theme()
+    assert app._theme_watcher is watcher and watcher._job is not None
+    app.theme_choice.set('经典深色')
+    app.change_theme()
+    assert watcher._job is None
 target=ARTIFACTS/'datasets'/'fixture'
 target.mkdir(parents=True)
 for index,name in enumerate(FILES):

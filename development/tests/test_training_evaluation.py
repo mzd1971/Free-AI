@@ -98,6 +98,15 @@ class TrainingEvaluationTests(unittest.TestCase):
         self.assertEqual(result['metrics']['domain']['after_cutoff'], 1)
         self.assertIn('domain_regression', result['reason_codes'])
 
+    def test_schema_invalid_output_cannot_pass_even_when_text_matches(self):
+        rows = comparison_rows()
+        rows[0]['after']['structured_output_valid'] = False
+        result = self.score(rows)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['cases'][0]['after'], 'schema_invalid')
+        self.assertEqual(result['metrics']['domain']['after_score'], .8)
+        self.assertIn('domain_schema_invalid', result['reason_codes'])
+
     def test_missing_or_malformed_results_block_acceptance_even_with_coverage(self):
         rows = comparison_rows(6)
         del rows[0]['after']

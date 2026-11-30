@@ -6,7 +6,7 @@ from weakref import WeakSet
 
 from ui_motion import animate
 from ui_preferences import DEFAULT_TEXT_SIZE, TEXT_SCALE
-from ui_vectors import icon_image
+from ui_vectors import disc_image, icon_image
 
 LIGHT_COLORS = {
     'bg': '#f7f9fc', 'side': '#f3f5f9', 'surface': '#ffffff', 'input': '#ffffff',
@@ -47,8 +47,24 @@ CYBER_COLORS = {
     'card_border': '#32747a', 'selected_bg': '#14494c', 'selected_fg': '#b3ff3b',
     'brand': '#a5ff24', 'secondary': '#fff12a',
 }
-CLIENT_SKINS = {'白蓝（默认）': 'light', '经典深色': 'dark', '边缘行者 · 霓虹': 'cyberpunk'}
-COLORS = LIGHT_COLORS.copy()
+CLIENT_SKINS = {'跟随系统': 'system', '白蓝（默认）': 'light', '经典深色': 'dark', '边缘行者 · 霓虹': 'cyberpunk'}
+_PALETTES = {'light': LIGHT_COLORS, 'dark': DARK_COLORS, 'cyberpunk': CYBER_COLORS}
+
+
+def _theme_colors(theme, palette=None):
+    values = dict(_PALETTES[theme])
+    if palette:
+        values.update(palette)
+    for role, fallback in (('selected_bg', 'line'), ('selected_fg', 'text'), ('brand', 'text'), ('secondary', 'muted')):
+        values.setdefault(role, values[fallback])
+    values.setdefault('danger', '#a13243' if theme == 'light' else '#ff8c9b')
+    # Tk retains #rrrrggggbbbb in cget(), while Windows displays the upper byte of each channel.
+    # Keep roles distinct even when two surfaces share the same visible RGB in the current skin.
+    return {role: f'#{rgb[1:3]}{index:02x}{rgb[3:5] * 2}{rgb[5:7] * 2}'
+            for index, (role, rgb) in enumerate(sorted(values.items()), 1)}
+
+
+COLORS = _theme_colors('light')
 FONT = 'Microsoft YaHei UI'
 
 
@@ -81,6 +97,10 @@ def text_scale(widget):
     return TEXT_SCALE[choice] * display_scale(widget)
 
 
+def _icon_scale(widget):
+    return max(display_scale(widget), float(widget.tk.call('tk', 'scaling')) / (96 / 72))
+
+
 def set_text_size(root, choice):
     if choice not in TEXT_SCALE:
         raise ValueError('未知字号')
@@ -105,19 +125,67 @@ def background(parent):
         return COLORS['bg']
 
 
+def _install_control_arrows(style, root):
+    scale = _icon_scale(root)
+    replacements = {}
+    registered = set(style.element_names())
+    foreground, disabled = COLORS['muted'], COLORS['disabled_fg']
+    for source, symbol, size, width, height in (
+        ('Combobox.downarrow', 'chevron_down', 18, 30, 22),
+        ('Spinbox.uparrow', 'chevron_up', 12, 20, 12),
+        ('Spinbox.downarrow', 'chevron_down', 12, 20, 12),
+        ('Scrollbar.uparrow', 'chevron_up', 12, 16, 16),
+        ('Scrollbar.downarrow', 'chevron_down', 12, 16, 16),
+        ('Scrollbar.leftarrow', 'chevron_left', 12, 16, 16),
+        ('Scrollbar.rightarrow', 'chevron_right', 12, 16, 16),
+    ):
+        size, width, height = (max(1, round(value * scale)) for value in (size, width, height))
+        name = f'FreeAI.{foreground[1:]}.{disabled[1:]}.{size}x{width}x{height}.{source}'
+        if name not in registered:
+            style.element_create(name, 'image', icon_image(root, symbol, size, foreground),
+                ('disabled', icon_image(root, symbol, size, disabled)), width=width, height=height, sticky='')
+        replacements[source] = name
+
+    def replace_icons(layout):
+        elements = []
+        for name, setting in layout:
+            setting = dict(setting)
+            if 'children' in setting:
+                setting['children'] = replace_icons(setting['children'])
+            # Native spinbox and scrollbar bindings identify arrows by their suffix.
+            original = '.'.join(name.split('.')[-2:])
+            elements.append((replacements.get(original, name), setting))
+        return elements
+
+    for name in ('TCombobox', 'TSpinbox', 'Vertical.TScrollbar', 'Horizontal.TScrollbar'):
+        style.layout(name, replace_icons(style.layout(name)))
+
+
 def setup_theme(root, title, size=(1320, 880), theme='light', *,
                 text_size=DEFAULT_TEXT_SIZE, min_size=(940, 640), palette=None):
-    palettes = {'light': LIGHT_COLORS, 'dark': DARK_COLORS, 'cyberpunk': CYBER_COLORS}
-    if theme not in palettes:
+    if theme not in _PALETTES:
         raise ValueError('Unknown application theme')
-    COLORS.clear()
-    COLORS.update(palette or palettes[theme])
-    root._free_ai_theme = theme
     root.title(title)
     width = min(size[0], root.winfo_screenwidth() - 70)
     height = min(size[1], root.winfo_screenheight() - 95)
     root.geometry(f'{width}x{height}+32+28')
     root.minsize(min(min_size[0], width), min(min_size[1], height))
+    _set_theme_palette(root, theme, _theme_colors(theme, palette))
+    set_text_size(root, text_size)
+    try:
+        from paths import ROOT
+        root.iconbitmap(str(ROOT / 'assets/free-ai.ico'))
+    except (OSError, tk.TclError):
+        pass
+    if sys.platform == 'win32':
+        root.after_idle(lambda: _set_windows_titlebar_theme(root))
+
+
+def _set_theme_palette(root, theme, colors):
+    COLORS.clear()
+    COLORS.update(colors)
+    root._free_ai_theme = theme
+    root._free_ai_colors = colors
     root.configure(bg=COLORS['bg'])
     root.option_add('*Font', ui_font(root))
     root.option_add('*Menu.background', COLORS['surface'])
@@ -144,7 +212,8 @@ def setup_theme(root, title, size=(1320, 880), theme='light', *,
         root.option_add(f'*{widget}.selectColor', COLORS['input'])
         root.option_add(f'*{widget}.disabledForeground', COLORS['disabled_fg'])
     style = ttk.Style(root)
-    style.theme_use('clam')
+    if style.theme_use() != 'clam':
+        style.theme_use('clam')
     style.configure('.', font=ui_font(root), background=COLORS['bg'], foreground=COLORS['text'],
                     bordercolor=COLORS['line'], lightcolor=COLORS['line'], darkcolor=COLORS['line'],
                     focuscolor=COLORS['focus'], selectbackground=COLORS['selection_bg'],
@@ -172,7 +241,7 @@ def setup_theme(root, title, size=(1320, 880), theme='light', *,
     style.map('TEntry', bordercolor=[('focus', COLORS['focus'])],
               lightcolor=[('focus', COLORS['focus'])], darkcolor=[('focus', COLORS['focus'])])
     style.configure('TCombobox', fieldbackground=COLORS['input'], background=COLORS['side'],
-                    foreground=COLORS['text'], arrowcolor=COLORS['text'], borderwidth=0, padding=6,
+                    foreground=COLORS['text'], borderwidth=0, padding=6,
                     selectforeground=COLORS['selection_fg'], selectbackground=COLORS['selection_bg'])
     style.map('TCombobox',
               fieldbackground=[('disabled', COLORS['disabled_bg']), ('readonly', COLORS['input'])],
@@ -185,7 +254,7 @@ def setup_theme(root, title, size=(1320, 880), theme='light', *,
     style.map('TCheckbutton', background=[('active', COLORS['side'])],
               indicatorbackground=[('selected', COLORS['tint'])])
     style.configure('Vertical.TScrollbar', background=COLORS['side'],
-                    troughcolor=COLORS['bg'], arrowcolor=COLORS['muted'])
+                    troughcolor=COLORS['bg'])
     style.map('Vertical.TScrollbar', background=[('active', COLORS['hover'])])
     if hasattr(root, '_free_ai_display_scale'):
         style.layout('Vertical.TScrollbar', [('Vertical.Scrollbar.trough', {
@@ -193,16 +262,85 @@ def setup_theme(root, title, size=(1320, 880), theme='light', *,
         })])
         style.configure('Vertical.TScrollbar', width=round(6 * display_scale(root)), arrowsize=0,
                         borderwidth=0, background=COLORS['line'], troughcolor=COLORS['bg'])
+    _install_control_arrows(style, root)
     style.configure('Horizontal.TProgressbar', background=COLORS['accent'], troughcolor=COLORS['side'],
                     borderwidth=0, lightcolor=COLORS['accent'], darkcolor=COLORS['accent'])
-    set_text_size(root, text_size)
-    try:
-        from paths import ROOT
-        root.iconbitmap(str(ROOT / 'assets/free-ai.ico'))
-    except (OSError, tk.TclError):
-        pass
+
+
+_COLOR_OPTIONS = frozenset((
+    'background', 'foreground', 'activebackground', 'activeforeground', 'disabledbackground',
+    'disabledforeground', 'highlightbackground', 'highlightcolor', 'selectbackground',
+    'selectforeground', 'insertbackground', 'readonlybackground', 'selectcolor', 'fill',
+    'outline', 'activefill', 'activeoutline', 'disabledfill', 'disabledoutline',
+))
+
+
+def _color_changes(options, replacements):
+    changes = {}
+    for name in options.keys() & _COLOR_OPTIONS:
+        color = str(options[name][-1])
+        updated = replacements.get(color, color)
+        if updated != color:
+            changes[name] = updated
+    return changes
+
+
+def _recolor_canvas(canvas, replacements, icons):
+    for item in canvas.find_all():
+        options = canvas.itemconfigure(item)
+        changes = _color_changes(options, replacements)
+        if 'image' in options and (key := icons.get(str(options['image'][-1]))) is not None:
+            name, size, color = key
+            if color in replacements and replacements[color] != color:
+                changes['image'] = icon_image(canvas, name, size, replacements[color])
+        if changes:
+            canvas.itemconfigure(item, **changes)
+
+
+def _recolor_dropdown(picker):
+    # Tk owns the dropdown listbox and does not expose it through winfo_children().
+    listbox = f'{picker._w}.popdown.f.l'
+    if picker.tk.getboolean(picker.tk.call('winfo', 'exists', listbox)):
+        picker.tk.call(listbox, 'configure', '-background', COLORS['input'], '-foreground', COLORS['text'],
+                       '-selectbackground', COLORS['selection_bg'], '-selectforeground', COLORS['selection_fg'])
+
+
+def apply_theme(root, theme, *, palette=None):
+    """Switch palette in place so the window, text and controls keep their identity."""
+    if theme not in _PALETTES:
+        raise ValueError('Unknown application theme')
+    previous = root._free_ai_colors
+    colors = _theme_colors(theme, palette)
+    if theme == root._free_ai_theme and previous == colors:
+        return
+    replacements = {color: colors[role] for role, color in previous.items() if role in colors}
+    icons = {str(image): key for key, image in getattr(root, '_free_ai_svg_images', {}).items() if len(key) == 3}
+    _set_theme_palette(root, theme, colors)
+    stack = list(root.winfo_children())
+    repaint = []
+    while stack:
+        widget = stack.pop()
+        stack.extend(widget.winfo_children())
+        changes = _color_changes(tk.Misc.configure(widget), replacements)
+        if changes:
+            tk.Misc.configure(widget, **changes)
+        refresh = getattr(widget, 'refresh_theme', None)
+        if refresh is not None:
+            repaint.append(refresh)
+        if isinstance(widget, tk.Canvas) and refresh is None:
+            _recolor_canvas(widget, replacements, icons)
+        elif isinstance(widget, tk.Text):
+            for tag in widget.tag_names():
+                changes = _color_changes(widget.tag_configure(tag), replacements)
+                if changes:
+                    widget.tag_configure(tag, **changes)
+        elif isinstance(widget, ttk.Combobox):
+            _recolor_dropdown(widget)
+    for refresh in repaint:
+        refresh(replacements)
     if sys.platform == 'win32':
-        root.after_idle(lambda: _set_windows_titlebar_theme(root))
+        _set_windows_titlebar_theme(root)
+    root.event_generate('<<FreeAIThemeChanged>>')
 
 
 def _set_windows_titlebar_theme(root):
@@ -283,6 +421,11 @@ class RoundedFrame(tk.Frame):
         self.body.pack(fill='both', expand=True, padx=pad_x, pady=pad_y)
         self.canvas.bind('<Configure>', self.draw)
 
+    def refresh_theme(self, replacements):
+        self.color = replacements.get(self.color, self.color)
+        self.border = replacements.get(self.border, self.border)
+        self.draw()
+
     def draw(self, event=None):
         self.canvas.delete('all')
         right, bottom = max(2, self.winfo_width() - 1), max(2, self.winfo_height() - 1)
@@ -313,11 +456,15 @@ class Icon(tk.Canvas):
 
     def __init__(self, parent, icon, *, size=18, color=None, bg=None):
         self.icon, self.color, self.size = icon, color or COLORS['accent'], size
-        self._icon_scale = max(display_scale(parent), float(parent.tk.call('tk', 'scaling')) / (96 / 72))
+        self._icon_scale = _icon_scale(parent)
         pixels = round(size * self._icon_scale)
         super().__init__(parent, width=pixels, height=pixels, bg=bg or background(parent),
                          bd=0, highlightthickness=0, takefocus=False)
         self.bind('<Configure>', self.draw)
+
+    def refresh_theme(self, replacements):
+        self.color = replacements.get(self.color, self.color)
+        self.draw()
 
     def draw(self, event=None):
         self.delete('all')
@@ -355,6 +502,9 @@ class FlatButton(tk.Canvas):
     """Canvas button with an optional vector icon beside or in place of the caption."""
 
     _ICON_GAP = 7
+
+    def refresh_theme(self, _replacements):
+        self.draw()
 
     def __init__(self, parent, text='', command=None, variant='secondary', width=None, height=40,
                  radius=12, font_size=12, anchor='center', state='normal', *, max_width=None,
@@ -410,7 +560,7 @@ class FlatButton(tk.Canvas):
         return width, height
 
     def _icon_size(self):
-        return max(18, min(26, self._font.metrics('linespace')))
+        return max(18, min(round(26 * self._display_scale), self._font.metrics('linespace')))
 
     def _resize_text(self):
         width, height = self._requested_size()
@@ -503,12 +653,15 @@ class FlatButton(tk.Canvas):
         self.delete('all')
         disabled = self.button_state == 'disabled'
         fill = {'primary': COLORS['primary_bg'], 'secondary': COLORS['side'], 'ghost': background(self.master),
-                'selected': COLORS.get('selected_bg', COLORS['line']), 'accent': COLORS['tint']}.get(self.variant, COLORS['side'])
+                'link': background(self.master), 'selected': COLORS.get('selected_bg', COLORS['line']),
+                'accent': COLORS['tint']}.get(self.variant, COLORS['side'])
         if self.hovered and not disabled:
             fill = COLORS['primary_hover'] if self.variant == 'primary' else COLORS['hover']
         foreground = COLORS['primary_fg'] if self.variant == 'primary' else COLORS['text']
         if self.variant == 'selected':
             foreground = COLORS.get('selected_fg', COLORS['text'])
+        elif self.variant == 'link':
+            foreground = COLORS['accent']
         if disabled:
             foreground = COLORS['disabled_fg']
             if self.variant == 'primary':
@@ -519,6 +672,7 @@ class FlatButton(tk.Canvas):
         scale = self._display_scale
         radius = self.radius * scale
         cyberpunk = _is_cyberpunk(self)
+        circular = not cyberpunk and self._base_width == self._base_height and self.radius >= self._base_height / 2
         if cyberpunk:
             outline = fill
             if not disabled and (self.variant in ('secondary', 'selected', 'accent') or self.hovered):
@@ -526,11 +680,11 @@ class FlatButton(tk.Canvas):
                 if self.variant == 'primary':
                     outline = fill
             _chamfered(self, 1, 1, w - 1, h - 1, round(7 * scale), fill=fill, outline=outline)
+        elif circular:
+            self.create_image(0, 0, image=disc_image(self, w, h, fill, inset=1),
+                              anchor='nw', tags='button-disc')
         else:
-            if self._base_width == self._base_height and self.radius >= self._base_height / 2:
-                self.create_oval(1, 1, w-1, h-1, fill=fill, outline=fill)
-            else:
-                rounded(self, 1, 1, w-1, h-1, radius, fill=fill, outline=fill)
+            rounded(self, 1, 1, w-1, h-1, radius, fill=fill, outline=fill)
         if self.icon:
             self._draw_icon_content(w, h, foreground)
         else:
@@ -550,6 +704,9 @@ class FlatButton(tk.Canvas):
                 focus = COLORS['primary_fg']
             if cyberpunk:
                 _chamfered(self, 3, 3, w - 3, h - 3, round(6 * scale), fill='', outline=focus, width=1)
+            elif circular and min(w, h) > 5:
+                self.create_image(0, 0, image=disc_image(self, w, h, 'none', inset=2.5, stroke=focus),
+                                  anchor='nw', tags='button-focus')
             else:
                 rounded(self, 2, 2, w-2, h-2, radius, fill='', outline=focus, width=1)
 
@@ -565,6 +722,8 @@ class ScrollArea(tk.Frame):
         super().__init__(parent, bg=color, **kwargs)
         self.max_width = max_width
         self._body_x = self._body_offset_x = self._body_offset_y = 0
+        self._body_width = 1
+        self._position = self._scroll_region = None
         self.canvas = tk.Canvas(self, bg=color, bd=0, highlightthickness=0)
         if scrollbar:
             bar = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
@@ -575,7 +734,7 @@ class ScrollArea(tk.Frame):
         self.window = self.canvas.create_window((0, 0), window=self.body, anchor='nw', width=1)
         self.body.bind('<Configure>', self._update_scroll_region)
         self.canvas.bind('<Configure>', self._resize_body)
-        self.canvas.bind('<Map>', lambda event: self._position_body(), add='+')
+        self.canvas.bind('<Map>', self._remap_body, add='+')
         self.canvas.bind('<MouseWheel>', self.wheel)
         self.body.bind('<MouseWheel>', self.wheel)
 
@@ -586,12 +745,22 @@ class ScrollArea(tk.Frame):
 
     def _resize_body(self, event):
         width = min(event.width, self.max_width) if self.max_width else event.width
-        self.canvas.itemconfigure(self.window, width=width)
+        if width != self._body_width:
+            self._body_width = width
+            self.canvas.itemconfigure(self.window, width=width)
         self._body_x = (event.width - width) // 2
         self._position_body()
 
+    def _remap_body(self, _event):
+        # Tk may unmap the embedded window while this canvas is hidden.
+        self._position = self._scroll_region = None
+        self._position_body()
+
     def _position_body(self):
-        self.canvas.coords(self.window, self._body_x + self._body_offset_x, self._body_offset_y)
+        position = (self._body_x + self._body_offset_x, self._body_offset_y)
+        if position != self._position:
+            self._position = position
+            self.canvas.coords(self.window, *position)
         self._update_scroll_region()
 
     def settle(self, *, dx=0, dy=8):
@@ -606,7 +775,10 @@ class ScrollArea(tk.Frame):
 
     def _update_scroll_region(self, event=None):
         height = self.body.winfo_reqheight() + max(0, self._body_offset_y)
-        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), height))
+        region = (0, 0, self.canvas.winfo_width(), height)
+        if region != self._scroll_region:
+            self._scroll_region = region
+            self.canvas.configure(scrollregion=region)
 
     def bind_wheel(self, widget):
         if isinstance(widget, (tk.Text, ttk.Treeview)):

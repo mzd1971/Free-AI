@@ -275,5 +275,6 @@ class AIMigrationDialog(tk.Toplevel):
     def close(self, event=None):
         self.grab_release()
         self.destroy()
-        self.app.ai_button.focus_set()
+        focus = self.app.ai_button if self.app.current_page == 2 else self.app.input
+        focus.focus_set()
         return 'break'

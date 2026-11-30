@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+from time import monotonic
 import uuid
 
 from acp_transport import ACPProcess, ACPError, ACPCancelled, ACPRemoteError
@@ -243,6 +244,9 @@ class HarnessAgent:
         self.context_usage = None
         self.native_delegations = {}
         self.answer = ''
+        self._reply_chars = 0
+        self._live_phase = None
+        self._last_reply_update = 0.0
         self.secret = getattr(model, '_api_key', '')
         self.denied = False
         self.failed_tools = set()
@@ -283,14 +287,30 @@ class HarnessAgent:
                     'used': used, 'limit': size, 'unit': 'tokens', 'source': 'DeepSeek Harness 上下文估算',
                 }
                 self.event('context_usage', '组件更新了上下文用量。', usage=self.context_usage)
+        elif kind == 'agent_thought_chunk':
+            if self._live_phase in (None, 'tool'):
+                self._live_phase = 'analysis'
+                self.on_event({'type': 'harness_analysis'})
         elif kind == 'agent_message_chunk':
             content = update.get('content', {})
-            if content.get('type') == 'text':
-                chunk = str(content.get('text', ''))[:24000]
+            chunk = content.get('text')
+            if content.get('type') == 'text' and isinstance(chunk, str) and chunk:
+                chunk = chunk[:24000]
+                first_reply = not self._reply_chars
+                self._reply_chars += len(chunk)
                 self.answer = (self.answer + chunk)[-64000:]
-                # Redact the joined final answer: a credential can span multiple chunks.
-                self.event('harness_text', '正在接收组件回复。')
+                now = monotonic()
+                # The final answer is redacted after joining. A credential can span chunks,
+                # so live notifications include only a count and never the chunk itself.
+                if first_reply:
+                    self.event('harness_text', '正在接收组件回复。')
+                    self._last_reply_update = now
+                elif self._live_phase != 'reply' or now - self._last_reply_update >= .35:
+                    self.on_event({'type': 'harness_reply_progress', 'received_chars': self._reply_chars})
+                    self._last_reply_update = now
+                self._live_phase = 'reply'
         elif kind in ('tool_call', 'tool_call_update'):
+            self._live_phase = 'tool'
             identity = update.get('toolCallId')
             if not isinstance(identity, str) or len(identity) > 256:
                 raise ValueError('组件返回了无效的操作编号。')
@@ -320,7 +340,7 @@ class HarnessAgent:
                                    delegation=self.native_delegations[identity])
             else:
                 self.event('tool', title, tool='harness_tool')
-        # Thoughts are not shown or persisted. ACP does not expose trustworthy test exit codes/plans.
+        # Thought text stays private. ACP does not expose trustworthy test exit codes/plans.
 
     def request(self, method, params):
         if method != 'session/request_permission':

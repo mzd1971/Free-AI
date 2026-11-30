@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -29,6 +30,8 @@ def exercise_chat(test):
     executable = scratch / 'dsh.exe'
     calls = []
     operation = '{"kind":"edit","title":"修改 README","locations":[{"path":"README.md"}]}'
+    allow_finish = Event()
+    test.addCleanup(allow_finish.set)
 
     class FakeHarness:
         def __init__(self, folder, model, *, runs_root, approve_command, on_event, **options):
@@ -52,6 +55,9 @@ def exercise_chat(test):
                     'cwd': self.workspace, 'timeout': 1800, 'operation': operation, 'argv': []})
                 if not decision:
                     raise AssertionError('fixture operation was not approved')
+                self.event({'type': 'harness_reply_progress', 'received_chars': 128})
+                if not allow_finish.wait(5):
+                    raise AssertionError('fixture reply progress was not displayed')
             return result
 
     root = tk.Tk()
@@ -71,7 +77,7 @@ def exercise_chat(test):
         app.input.delete('1.0', 'end')
         app.input.insert('1.0', value)
 
-    def settle(wait_for_request=False):
+    def settle(wait_for_request=False, wait_for_reply=False):
         until = time.monotonic() + 6
         while time.monotonic() < until:
             root.update()
@@ -79,8 +85,11 @@ def exercise_chat(test):
             card = app.project.active
             if wait_for_request and card and card.request:
                 return card
+            if wait_for_reply and card and card.status.get() == '组件正在回复 · 已接收 128 字符':
+                return card
             if not app.busy:
                 test.assertFalse(wait_for_request, 'task finished without requesting permission')
+                test.assertFalse(wait_for_reply, 'task finished without displaying reply progress')
                 return
             time.sleep(.01)
         test.fail('project chat did not settle')
@@ -135,11 +144,27 @@ def exercise_chat(test):
             widgets.extend(widget.winfo_children())
         test.assertTrue(buttons)
         waiting_status = card.status.get()
+        test.assertIsNone(card.analysis_pulse)
+        with patch.object(app.project, 'save_card') as save_progress:
+            card.event({'type': 'harness_analysis'})
+            card.event({'type': 'harness_reply_progress', 'received_chars': 64})
+            save_progress.assert_not_called()
+        test.assertEqual(card.status.get(), waiting_status)
+        test.assertIsNone(card.analysis_pulse)
         card.decide(True)
+        card.event({'type': 'harness_analysis'})
+        pulse = card.analysis_pulse
+        test.assertEqual(pulse.winfo_manager(), 'pack')
+        settle(wait_for_reply=True)
+        test.assertIsNone(card.analysis_pulse)
+        test.assertFalse(pulse.winfo_exists())
+        test.assertNotIn('128 字符', card.activity)
+        allow_finish.set()
         settle()
         builtin.assert_not_called()
         test.assertEqual(calls, [(text, None)])
         test.assertEqual(card.result['status'], 'review')
+        test.assertIsNone(card.analysis_pulse)
         test.assertTrue(card.can_resume())
         test.assertEqual(card.undo_button.cget('state'), 'disabled')
         test.assertIn('待验收', card.status.get())

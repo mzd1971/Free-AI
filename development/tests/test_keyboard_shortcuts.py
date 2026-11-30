@@ -72,7 +72,7 @@ class NativeShortcutScenario(unittest.TestCase):
         self.assertEqual(sum(bool(card.winfo_manager()) for card, _ in panel.sections['shortcuts']), 1)
 
         app.busy = app.cancellable = True
-        search = next(widget for widget in panel.navigation.winfo_children() if isinstance(widget, ttk.Entry))
+        search = panel.search_entry
         press(search, '<Escape>')
         self.assertEqual(panel.query.get(), '')
         self.assertFalse(app.generation_cancel.is_set())
@@ -117,6 +117,10 @@ class NativeShortcutScenario(unittest.TestCase):
         self.assertTrue(app.memories.opened)
         press(app.input, '<Control-Shift-M>')
         self.assertFalse(app.memories.opened)
+        with patch.object(app, 'search_sessions') as search:
+            press(app.input, '<Control-Shift-F>')
+            search.assert_called_once_with()
+        self.assertEqual(draft(), '先保留草稿\n')
 
         identity = app.sessions.create()
         app.choose_session(identity)
@@ -223,6 +227,50 @@ class NativeShortcutScenario(unittest.TestCase):
 
 
 class KeyboardShortcutTests(unittest.TestCase):
+    def test_new_bindings_preserve_existing_custom_keys(self):
+        from keyboard_shortcuts import DEFAULT_SHORTCUTS, load_shortcut_preferences
+
+        old_keys = {key: value for key, value in DEFAULT_SHORTCUTS.items()
+                    if key not in ('quick_actions', 'find_chat', 'activity_view')}
+        old_keys['sidebar'] = 'Ctrl+Shift+P'
+        old_keys['memory'] = 'F5'
+        old_keys['workspace'] = 'Ctrl+Shift+F'
+        sessions = Mock()
+        sessions.get.return_value = {'send_key': 'Ctrl+Enter', 'keys': old_keys}
+        send_key, bindings = load_shortcut_preferences(sessions)
+        self.assertEqual(send_key, 'Ctrl+Enter')
+        self.assertEqual(bindings, {**old_keys, 'quick_actions': 'Ctrl+Shift+K', 'find_chat': 'Ctrl+Shift+G',
+                                    'activity_view': 'Ctrl+Alt+U'})
+
+    def test_activity_view_uses_windows_alt_and_leaves_composition_alone(self):
+        from keyboard_shortcuts import DEFAULT_SHORTCUTS, install_shortcuts
+
+        root = Mock()
+        root.tk.call.return_value = ''
+        app = SimpleNamespace(root=root, shortcut_keys=DEFAULT_SHORTCUTS, toggle_activity_view=Mock())
+        widget = Mock()
+        widget.winfo_toplevel.return_value = root
+        install_shortcuts(app)
+        handler = root.bind.call_args.args[1]
+        event = SimpleNamespace(widget=widget, keysym='u', keycode=0x55)
+        with (patch('keyboard_shortcuts.sys.platform', 'win32'),
+              patch('keyboard_shortcuts._windows_right_alt_down', return_value=False) as right_alt,
+              patch('keyboard_shortcuts.is_ime_event', return_value=False) as ime):
+            for state in (0x20004, 0x14, 0x2003E):
+                event.state = state
+                self.assertEqual(handler(event), 'break')
+            self.assertEqual(app.toggle_activity_view.call_count, 3)
+            for state in (0x2E, 0x20005):
+                event.state = state
+                self.assertIsNone(handler(event))
+            event.state = 0x20004
+            right_alt.return_value = True
+            self.assertIsNone(handler(event))
+            right_alt.return_value = False
+            ime.return_value = True
+            self.assertIsNone(handler(event))
+            self.assertEqual(app.toggle_activity_view.call_count, 3)
+
     def test_ime_process_key_and_windows_composition(self):
         from keyboard_shortcuts import is_ime_event
 

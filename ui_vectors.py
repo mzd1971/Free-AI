@@ -43,12 +43,23 @@ def _svg_photo(widget, key, document, image_format='svg'):
     return cache[key]
 
 
-def icon_image(widget, name, size, color):
+def _css_color(widget, color):
+    if not color or color == 'none':
+        return color
+    if color.startswith('#'):
+        if len(color) == 7:
+            return color
+        if len(color) == 13:
+            return f'#{color[1:3]}{color[5:7]}{color[9:11]}'
     red, green, blue = (component >> 8 for component in widget.winfo_rgb(color))
-    stroke = f'#{red:02x}{green:02x}{blue:02x}'
-    key = (name, size, stroke)
+    return f'#{red:02x}{green:02x}{blue:02x}'
+
+
+def icon_image(widget, name, size, color):
+    key = (name, size, color)
     root, cache = _svg_images(widget)
     if key not in cache:
+        stroke = _css_color(widget, color)
         shapes = _symbols()[name]
         document = (f'<svg xmlns="{_SVG_NS}" width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" '
                     f'stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
@@ -57,13 +68,22 @@ def icon_image(widget, name, size, color):
     return cache[key]
 
 
+def disc_image(widget, width, height, fill, *, inset=0, stroke=None):
+    key = ('disc', width, height, fill, inset, stroke)
+    radius = min(width, height) / 2 - inset
+    outline = f' stroke="{_css_color(widget, stroke)}" stroke-width="1"' if stroke else ''
+    document = (f'<svg xmlns="{_SVG_NS}" width="{width}" height="{height}">'
+                f'<circle cx="{width / 2}" cy="{height / 2}" r="{radius}" fill="{_css_color(widget, fill)}"{outline}/></svg>')
+    return _svg_photo(widget, key, document)
+
+
 def switch_image(widget, width, height, track_color, active, focus_color=None, *, thumb=None):
     center = thumb if thumb is not None else (35 if active else 15)
     key = ('switch', width, height, track_color, center, focus_color)
     focus = (f'<rect x="1" y="1" width="48" height="28" rx="14" fill="none" '
-             f'stroke="{focus_color}" stroke-width="1.25"/>' if focus_color else '')
+             f'stroke="{_css_color(widget, focus_color)}" stroke-width="1.25"/>' if focus_color else '')
     document = (f'<svg xmlns="{_SVG_NS}" width="{width}" height="{height}" viewBox="0 0 50 30">'
-                f'<rect x="3" y="3" width="44" height="24" rx="12" fill="{track_color}"/>'
+                f'<rect x="3" y="3" width="44" height="24" rx="12" fill="{_css_color(widget, track_color)}"/>'
                 f'<circle cx="{center}" cy="15" r="9" fill="#ffffff"/>{focus}</svg>')
     return _svg_photo(widget, key, document)
 

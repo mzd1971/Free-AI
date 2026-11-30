@@ -2,6 +2,9 @@
 from copy import deepcopy
 
 
+RECOMMENDED_CHAT_MODEL_ID = 'text-default'
+
+
 def _entries(catalog):
     """Accept PackageManager.catalog, or the JSON document before manager loading."""
     if not isinstance(catalog, dict):

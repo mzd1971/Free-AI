@@ -63,20 +63,20 @@ def check_search():
     if time.monotonic()-started > 35:
         ready({'search_ok': False, 'message': panel.search_message.get(), 'files_message': panel.files_message.get()})
         return
-    if not app.busy and not panel._pending:
-        if phase == 'search' and panel._repositories:
-            repository = next((repo for repo in panel._repositories if repo == 'Qwen/Qwen2.5-Coder-1.5B-GGUF'), next(iter(panel._repositories)))
-            phase = 'files'
-            panel.repository_tree.selection_set(repository)
-            panel.repository_tree.event_generate('<<TreeviewSelect>>')
-        elif phase == 'files' and panel._files:
-            selected = next((key for key, row in panel._files.items() if row['available'] and 'q4_k_m' in row['filename'].lower()), next(iter(panel._files)))
-            panel.file_tree.selection_set(selected)
-            panel.file_tree.event_generate('<<TreeviewSelect>>')
-            ready({'search_ok': True, 'repository': panel._repo_id, 'repositories': len(panel._repositories),
-                   'files': list(panel._files.values()), 'download_started': bool(app.downloading),
-                   'model_selected': app.selected_model})
-            return
+    if phase == 'search' and panel.result_buttons:
+        repository = next((repo for repo in panel.result_buttons if repo == 'Qwen/Qwen2.5-Coder-1.5B-GGUF'),
+                          next(iter(panel.result_buttons)))
+        phase = 'files'
+        panel.result_buttons[repository].invoke()
+    elif phase == 'files' and panel._files:
+        selected = next((key for key, row in panel._files.items() if row['available'] and 'q4_k_m' in row['filename'].lower()),
+                        next(iter(panel._files)))
+        panel.file_tree.selection_set(selected)
+        panel.file_tree.event_generate('<<TreeviewSelect>>')
+        ready({'search_ok': True, 'repository': panel._repo_id, 'repositories': len(panel._repositories),
+               'files': list(panel._files.values()), 'download_started': bool(app.downloading),
+               'model_selected': app.selected_model})
+        return
     root.after(100, check_search)
 
 def begin():
