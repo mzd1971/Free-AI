@@ -19,9 +19,9 @@ from model_catalog import RECOMMENDED_CHAT_MODEL_ID, chat_models, is_chat_model,
 from app_skills import skill_catalog, get_skill, execute_skill
 from api_settings import APISettings
 from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopover, ConversationSearchPopover,
-                                   ProjectFilePopover, answer_options, attachment_options, capability_options,
+                                   ProjectFilePopover, attachment_options, capability_options,
                                    context_options, model_options, project_workspace_options, quick_action_options,
-                                   skill_options, workspace_mode_options)
+                                   sidebar_more_options, sidebar_task_options, skill_options, workspace_mode_options)
 from conversation_sidebar import ConversationSidebar
 from desktop_app import DesktopApp as ExistingActions, size_text
 from epistemology import KnowledgeStore
@@ -29,7 +29,9 @@ from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers
                                 load_shortcut_preferences, save_shortcut_preferences,
                                 shortcut_available, shortcut_hint)
 from memory_route_runtime import routing_configured
+from memory_cache_usage import MemoryCachePopover, read_memory_cache
 from paths import ROOT, ARTIFACTS
+from sidebar_rail import SidebarRail
 from accent_colors import ACCENT_CHOICES, accent_palette
 from system_theme import SystemThemeWatcher, system_theme
 from ui_kit import (COLORS as C, CLIENT_SKINS, CLIENT_LIGHT_COLORS, CYBER_COLORS, DARK_COLORS,
@@ -94,6 +96,7 @@ class ClientApp(ExistingActions):
         self._active_chat_archived = False
         self._session_context_usage = {}
         self._context_usage_popover = None
+        self._memory_cache_usage = self._memory_cache_popover = self._memory_cache_job = None
         self.draft_session_id = None
         self._saved_draft = self._draft_save_id = self._composer_size_id = None
         self._followups = []
@@ -124,11 +127,18 @@ class ClientApp(ExistingActions):
         self.send_key, self.shortcut_keys = load_shortcut_preferences(self.sessions)
         self.chat_hint = tk.StringVar(value=shortcut_hint(self.send_key))
         self.download_status = tk.StringVar()
+        self.sidebar_rail = SidebarRail(root, commands={
+            'home': self.return_to_chat, 'files': self.show_current_files, 'tasks': self.show_sidebar_tasks,
+            'plugins': self.show_plugins, 'more': self.show_sidebar_more,
+        }, show_usage=self.show_memory_cache, px=px)
+        self.sidebar_rail.pack(side='left', fill='y')
+        self.sidebar_rail.bind('<Destroy>', self._stop_memory_cache_refresh, add='+')
         self.sidebar = ConversationSidebar(self)
         self.sidebar.pack(side='left', fill='y')
         self.buttons.append(self.sidebar.mode_button)
         self.new_chat_button = self.sidebar.new_chat_button
-        self.plugins_button = self.sidebar.plugins_button
+        self.plugins_button = self.sidebar_rail.buttons['plugins']
+        self.more_button = self.sidebar_rail.buttons['more']
         self.session_search_button = self.sidebar.search_button
         main = self.main = tk.Frame(root, bg=C['bg'])
         main.pack(side='left', fill='both', expand=True)
@@ -194,6 +204,7 @@ class ClientApp(ExistingActions):
         self._system_theme_watcher = SystemThemeWatcher(root, self._apply_skin)
         self._sync_skin_decorations()
         self._sync_skin_preference()
+        self._memory_cache_job = root.after_idle(self._refresh_memory_cache)
 
     def px(self, value):
         return round(value * self.density)
@@ -311,7 +322,7 @@ class ClientApp(ExistingActions):
             self.back_to_chat_button.pack_forget()
         else:
             self.back_to_chat_button.pack(side='left', padx=(0, self.px(10)), before=self.sidebar_button)
-        self.plugins_button.configure(variant='selected' if index in (1, 3) else 'ghost')
+        self.update_navigation_rail()
         self.page_title.set(self._conversation_titles.get(self.session_id, '新对话') if index == 0 else
                             ['对话', '模型与扩展', '设置', '训练工作台'][index])
         self.update_chat_header()
@@ -327,6 +338,32 @@ class ClientApp(ExistingActions):
         """Leave settings without creating a session or replacing the draft."""
         self.select_page(0)
         self.input.focus_set()
+
+    def update_navigation_rail(self):
+        active = 'home' if self.current_page == 0 else None
+        if self.current_page == 2 and self.settings_panel.category == 'plugins' and not self.settings_panel.query.get():
+            active = 'plugins'
+        self.sidebar_rail.set_active(active)
+
+    def show_general_settings(self):
+        self.select_page(2)
+        self.settings_panel.select_category('general')
+
+    def show_sidebar_more(self):
+        return self._show_conversation_popover(self.more_button, '更多操作', sidebar_more_options,
+                                               compact=True, width=420, placement='right')
+
+    def show_sidebar_tasks(self):
+        return self._show_conversation_popover(self.sidebar_rail.buttons['tasks'], '任务', sidebar_task_options,
+                                               compact=True, width=335)
+
+    def show_task_activity(self):
+        if self.current_page != 0:
+            self.select_page(0)
+        if not self.sidebar.winfo_manager():
+            self.toggle_sidebar()
+        if not self.sidebar.activity_view:
+            self.sidebar.toggle_activity()
 
     def show_plugins(self, tab=None):
         if self.current_page != 2:
@@ -432,7 +469,8 @@ class ClientApp(ExistingActions):
 
     def update_chat_header(self):
         self._sync_archive_badge()
-        if self.current_page == 0 and (self.project.enabled.get() or any(self._session_detail_groups().values())):
+        if self.current_page == 0 and (self.project.enabled.get() or self._show_empty_details
+                                       or any(self._session_detail_groups().values())):
             self.details_button.pack(side='right', padx=(self.px(4), 0), before=self.header_title)
         else:
             self.details_button.pack_forget()
@@ -452,6 +490,7 @@ class ClientApp(ExistingActions):
     def build_chat(self, page):
         self.show_project_details = True
         self._show_conversation_details = False
+        self._show_empty_details = False
         self._office_receipts = ()
         self._details_cache = {}
         self._sidebar_paths_cache = (None, ())
@@ -557,8 +596,6 @@ class ClientApp(ExistingActions):
         self.send_button = FlatButton(tools, '', self.send_or_stop, icon='arrow_up', width=38, height=38,
             radius=19, font_size=11, variant='primary', state='disabled')
         self.send_button.pack(side='right')
-        self.more_button = FlatButton(tools, '', self.answer_menu, icon='more', variant='ghost', width=34, height=34, font_size=11)
-        self.more_button.pack(side='right', padx=8)
         tools.bind('<Configure>', lambda event: self.layout_composer_tools())
         self.hint_label = label(self.chat_stack, size=9, color=C['muted'], wraplength=760,
                                 anchor='w', justify='left')
@@ -621,7 +658,7 @@ class ClientApp(ExistingActions):
     def layout_composer_tools(self):
         tools = self.composer_tools
         permission = self.project.permissions_button if hasattr(self, 'project') else None
-        buttons = (self.add_button, self.more_button, self.model_button, self.send_button)
+        buttons = (self.add_button, self.model_button, self.send_button)
         if permission is not None:
             buttons += (permission,)
         widths = tuple(button.winfo_reqwidth() for button in buttons)
@@ -633,14 +670,14 @@ class ClientApp(ExistingActions):
         for button in buttons:
             button.pack_forget()
             button.grid_forget()
-        tools.columnconfigure(3, weight=1)
+        tools.columnconfigure(2, weight=1)
         self.add_button.grid(row=0, column=0, sticky='w')
-        self.more_button.grid(row=0, column=1, sticky='w', padx=self.px(3))
         if permission is not None:
-            permission.grid(row=int(tight), column=0 if tight else 2, columnspan=3 if tight else 1,
-                            sticky='w', pady=(self.px(4) if tight else 0, 0))
-        self.model_button.grid(row=0, column=4, sticky='e')
-        self.send_button.grid(row=0, column=5, sticky='e', padx=(self.px(6), 0))
+            padding = (0, 0) if tight else (self.px(4), 0)
+            permission.grid(row=int(tight), column=0 if tight else 1, columnspan=2 if tight else 1,
+                            sticky='w', padx=padding, pady=(self.px(4) if tight else 0, 0))
+        self.model_button.grid(row=0, column=3, sticky='e')
+        self.send_button.grid(row=0, column=4, sticky='e', padx=(self.px(6), 0))
         self._schedule_composer_size()
 
     def _schedule_composer_size(self, _event=None):
@@ -975,8 +1012,8 @@ class ClientApp(ExistingActions):
         scale = text_scale(self.root)
         memory_width = round(328 * scale)
         self._memory_drawer = bool(memory_open and page_width < memory_width + round(420 * scale) + 54)
-        show_details = self.show_project_details if project_mode else (
-            self._show_conversation_details and any(self._session_detail_groups().values()))
+        show_details = self.show_project_details if project_mode else (self._show_conversation_details and (
+            self._show_empty_details or any(self._session_detail_groups().values())))
         wide = page_width >= 1000 * scale
         open_drawer = self._project_drawer_requested if project_mode else self._show_conversation_details
         self._project_drawer = bool(show_details and not memory_open and not wide and open_drawer)
@@ -1098,18 +1135,46 @@ class ClientApp(ExistingActions):
 
     def toggle_project_details(self):
         project_mode = self.project.enabled.get()
-        if not project_mode and not any(self._session_detail_groups().values()):
+        if (not project_mode and not self.project_summary.winfo_manager()
+                and not any(self._session_detail_groups().values())):
             return
         opened = not bool(self.project_summary.winfo_manager())
         if project_mode:
             self.show_project_details = self._project_drawer_requested = opened
         else:
             self._show_conversation_details = opened
+            if not opened:
+                self._show_empty_details = False
+        self.update_chat_header()
         if self.memories.opened:
             self.memories.toggle()
         self.layout_chat()
         self.refresh_project_summary()
         self.animate_chat_panel(self.project_summary)
+
+    def show_current_files(self):
+        if self.current_page != 0:
+            self.select_page(0)
+        else:
+            self._close_active_popover()
+        already_open = bool(self.project_summary.winfo_manager())
+        self._open_session_details(show_empty=True)
+        self._close_sidebar_preview()
+        self.refresh_project_summary()
+        if not already_open:
+            self.animate_chat_panel(self.project_summary)
+
+    def _open_session_details(self, *, show_empty=False):
+        if self.memories.opened:
+            self.memories.toggle()
+        if self.project.enabled.get():
+            self.show_project_details = self._project_drawer_requested = True
+        else:
+            self._show_conversation_details = True
+            if show_empty:
+                self._show_empty_details = True
+        self.layout_chat()
+        self.update_chat_header()
 
     def _session_detail_groups(self):
         if self._details_cache is None:
@@ -1166,13 +1231,7 @@ class ClientApp(ExistingActions):
 
     def show_sidebar_preview(self, path, name, *, receipt=None):
         self._close_active_popover()
-        if self.memories.opened:
-            self.memories.toggle()
-        if self.project.enabled.get():
-            self.show_project_details = self._project_drawer_requested = True
-        else:
-            self._show_conversation_details = True
-        self.layout_chat()
+        self._open_session_details()
         if not hasattr(self, '_sidebar_preview'):
             self._build_project_summary()
         self.refresh_project_summary()
@@ -1207,7 +1266,8 @@ class ClientApp(ExistingActions):
             return
         mode = self.project.enabled.get()
         groups = self._session_detail_groups()
-        layout_state = (mode, self._show_conversation_details and any(groups.values()))
+        has_details = self._show_empty_details or any(groups.values())
+        layout_state = (mode, self._show_conversation_details and has_details)
         previous_layout = getattr(self, '_summary_layout_state', None)
         if previous_layout is None:
             self.project_summary.bind('<Map>', self.refresh_project_summary, add='+')
@@ -1219,7 +1279,7 @@ class ClientApp(ExistingActions):
         if not hasattr(self, '_summary_fields'):
             self._build_project_summary()
         self._detail_sections.refresh(groups, self.session_id)
-        if mode or any(groups.values()):
+        if mode or has_details:
             if not self._detail_sections.winfo_manager():
                 self._detail_sections.grid()
         elif self._detail_sections.winfo_manager():
@@ -1335,9 +1395,11 @@ class ClientApp(ExistingActions):
         if str(height) != self.project_summary.place_info().get('height'):
             self.project_summary.place_configure(height=height)
 
-    def _jump_to_project_card(self):
-        card = self._summary_task
+    def _jump_to_project_card(self, card=None):
+        card = self._summary_task if card is None else card
         if card in self.project.cards and card.frame.winfo_exists():
+            if self.current_page != 0:
+                self.select_page(0)
             self.chat_scroll.scroll(str(card.frame))
 
     def _open_session_detail(self, group, row, anchor):
@@ -1787,9 +1849,9 @@ class ClientApp(ExistingActions):
         self.select_page(0)
         self.status.set('已切回本机模式。选择已下载的模型后再发送，也可以直接使用本机小工具。')
 
-    def skill_menu(self, anchor=None):
-        return self._show_conversation_popover(anchor or self.more_button, '选择技能', skill_options,
-            icon='sparkle', subtitle='按当前任务选择合适的技能。', search='搜索技能')
+    def skill_menu(self):
+        return self._show_conversation_popover(self.more_button, '选择技能', skill_options,
+            icon='sparkle', subtitle='按当前任务选择合适的技能。', search='搜索技能', placement='right')
 
     def select_skill(self, identity):
         if self.busy:
@@ -1886,20 +1948,46 @@ class ClientApp(ExistingActions):
         self.status.set('本机模型已释放，当前仍选择联网 API。' if self.backend == 'api'
                         else '模型已释放。已选择的模型会在下次发送消息时加载。')
 
-    def answer_menu(self):
-        return self._show_conversation_popover(self.more_button, '更多操作', answer_options,
-                                               icon='more', subtitle=shortcut_hint(self.send_key))
+    def context_menu(self):
+        return self._show_conversation_popover(self.more_button, '对话长度', context_options,
+            icon='book', subtitle='下次回答时生效，较长的上下文会占用更多内存。', width=420, placement='right')
 
-    def context_menu(self, anchor=None):
-        return self._show_conversation_popover(anchor or self.more_button, '对话长度', context_options,
-            icon='book', subtitle='下次回答时生效，较长的上下文会占用更多内存。', width=420)
+    def _refresh_memory_cache(self):
+        self._memory_cache_job = None
+        if self.sidebar_rail.winfo_viewable():
+            self._sample_memory_cache()
+        self._memory_cache_job = self.root.after(2000, self._refresh_memory_cache)
 
-    def show_context_usage(self):
+    def _sample_memory_cache(self):
+        usage = read_memory_cache()
+        if usage != self._memory_cache_usage:
+            self._memory_cache_usage = usage
+            self.sidebar_rail.set_usage(usage)
+            panel = self._memory_cache_popover
+            if panel is not None and panel.opened:
+                panel.update_usage(usage)
+
+    def _stop_memory_cache_refresh(self, event):
+        if event.widget is self.sidebar_rail and self._memory_cache_job is not None:
+            self.root.after_cancel(self._memory_cache_job)
+            self._memory_cache_job = None
+
+    def show_memory_cache(self):
+        anchor = self.sidebar_rail.usage_button
+        self._sample_memory_cache()
+        if self._memory_cache_popover is None:
+            self._memory_cache_popover = MemoryCachePopover(self.root, lambda: self.show_context_usage(anchor))
+        panel = self._memory_cache_popover
+        panel.update_usage(self._memory_cache_usage)
+        panel.open(anchor)
+        return panel
+
+    def show_context_usage(self, anchor=None):
         if self._context_usage_popover is None:
             self._context_usage_popover = ContextUsagePopover(self.root)
         panel = self._context_usage_popover
         panel.update_usage(self._session_context_usage.get(self.session_id))
-        panel.open(self.more_button)
+        panel.open(anchor or self.more_button)
         return panel
 
     def set_context_usage(self, identity, usage):
@@ -1994,6 +2082,7 @@ class ClientApp(ExistingActions):
         if changed_conversation:
             self.chat_hint.set('')
             self.status.set('')
+            self._show_empty_details = False
         self.ai_id, self.ai_profile, self.knowledge = target_ai, profile, knowledge
         if changed_ai:
             self.memories.rows.clear()
@@ -3006,7 +3095,6 @@ class ClientApp(ExistingActions):
             return
         self._training_active = self.busy = trainer.busy
         self.cancellable = trainer.busy and trainer.cancellable
-        self.plugins_button.configure(text='工具与插件 · 训练中' if trainer.busy else '工具与插件')
         self.status.set('训练工作台 · ' + trainer.status.get())
         self._sync_task_controls()
         if not trainer.busy:

@@ -163,17 +163,8 @@ class ConversationSidebar(tk.Frame):
         self.new_chat_button = FlatButton(self, '新对话', app.new_conversation,
             icon='plus', variant='accent', anchor='w', height=40, font_size=11, radius=10)
         self.new_chat_button.pack(fill='x', padx=px(12))
-        self.plugins_button = FlatButton(self, '工具与插件', app.show_plugins,
-            icon='grid', variant='ghost', anchor='w', height=36, font_size=10, radius=9)
-        self.plugins_button.pack(fill='x', padx=px(12), pady=(px(5), px(9)))
-
-        bottom = tk.Frame(self, bg=C['side'])
-        bottom.pack(side='bottom', fill='x', padx=px(12), pady=(px(8), px(10)))
-        tk.Frame(bottom, bg=C['card_border'], height=px(1)).pack(fill='x', padx=px(5), pady=(0, px(7)))
-        FlatButton(bottom, '设置', lambda: app.select_page(2), icon='settings', variant='ghost',
-                   anchor='w', height=36, font_size=10, radius=9).pack(fill='x')
         self.history = ScrollArea(self, bg=C['side'], scrollbar=True)
-        self.history.pack(fill='both', expand=True, padx=(px(12), px(5)))
+        self.history.pack(fill='both', expand=True, padx=(px(12), px(5)), pady=(px(9), px(8)))
         self.rows = {}
         self.project_headers = {}
         self.section_headers = {}

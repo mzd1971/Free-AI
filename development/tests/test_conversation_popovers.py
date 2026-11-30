@@ -256,7 +256,8 @@ class NativeConversationPopovers(unittest.TestCase):
         from app_state import CONTEXTS
 
         app = self.app
-        panel = self.open(app.more_button)
+        panel = self.open(app.sidebar_rail.buttons['more'])
+        self.assertTrue({'settings', 'models', 'memory', 'quick-actions', 'context', 'deliverables'}.issubset(panel.rows))
         self.assertTrue({'copy', 'save', 'read', 'correct'}.isdisjoint(panel.rows))
 
         skills = panel.rows['skill'].invoke()
@@ -287,11 +288,20 @@ class NativeConversationPopovers(unittest.TestCase):
 
         app.last_answer = '回答内容'
         panel = self.open(app.more_button)
-        self.assertTrue(panel.rows['copy'].option.enabled)
+        for key in ('copy', 'save', 'export-office', 'read'):
+            self.assertTrue(panel.rows[key].option.enabled)
         with patch.object(self.root, 'clipboard_append') as copy:
             panel.rows['copy'].invoke()
             copy.assert_called_once_with('回答内容')
         self.assertFalse(panel.opened)
+        self.assert_draft()
+
+        app.select_page(2)
+        self.settle()
+        panel = self.open(app.more_button)
+        self.assertEqual(set(panel.rows), {'settings', 'models', 'memory'})
+        panel.close()
+        app.return_to_chat()
         self.assert_draft()
 
     def test_attachment_options_use_file_actions_and_keep_existing_draft(self):

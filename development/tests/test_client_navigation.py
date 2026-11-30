@@ -77,6 +77,95 @@ class NativeNavigationScenario(unittest.TestCase):
         self.assertFalse(errors, errors)
 
 
+class NativeRailScenario(unittest.TestCase):
+    def runTest(self):
+        import tkinter as tk
+        from client_app import ClientApp
+        from memory_cache_usage import read_memory_cache
+        from ui_kit import FlatButton
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = ClientApp(root)
+        self.addCleanup(lambda: root.after_cancel(app.poll_id))
+        errors = []
+        root.report_callback_exception = lambda kind, error, trace: errors.append(error)
+        self.enterContext(patch('ui_popover._monitor_work_area', return_value=(8000, 8000, 15000, 15000)))
+        cache = self.enterContext(patch('client_app.read_memory_cache', return_value={
+            'used': 4_000_000_000, 'limit': 16_000_000_000, 'available': 8_000_000_000,
+        }))
+        root.geometry(f'{app.px(940)}x{app.px(710)}+9000+9000')
+        root.deiconify()
+        root.update()
+        rail = app.sidebar_rail
+        self.assertEqual(list(rail.buttons), ['home', 'files', 'tasks', 'plugins', 'more'])
+        self.assertEqual(rail.buttons['home'].variant, 'selected')
+        for button in rail.buttons.values():
+            self.assertTrue(button.winfo_viewable())
+
+        app.input.insert('1.0', '保留这条草稿')
+        rail.buttons['files'].invoke()
+        root.update()
+        self.assertTrue(app.project_summary.winfo_viewable())
+        self.assertTrue(app._detail_sections.winfo_ismapped())
+        app.details_button.invoke()
+        self.assertFalse(app.project_summary.winfo_manager())
+
+        rail.buttons['plugins'].invoke()
+        root.update()
+        self.assertEqual(app.settings_panel.category, 'plugins')
+        self.assertEqual(rail.buttons['plugins'].variant, 'selected')
+        rail.buttons['more'].invoke()
+        root._free_ai_popover.rows['settings'].invoke()
+        self.assertEqual(app.settings_panel.category, 'general')
+        rail.buttons['home'].invoke()
+        self.assertEqual(app.current_page, 0)
+        self.assertEqual(app.input.get('1.0', 'end-1c'), '保留这条草稿')
+        app.toggle_sidebar()
+        self.assertFalse(app.sidebar.winfo_manager())
+        self.assertTrue(rail.winfo_viewable())
+
+        identity = app.sessions.create()
+        app.sessions.append(identity, 'user', '为项目补一条测试')
+        app.sessions.append_project_reply(identity, {'answer': '已验证。'}, str(ROOT), '')
+        app.load_conversation(identity)
+        with patch.object(app.chat_scroll, 'scroll', wraps=app.chat_scroll.scroll) as scroll:
+            rail.buttons['tasks'].invoke()
+            task = root._free_ai_popover.rows['task-0']
+            self.assertEqual(task.option.title, '为项目补一条测试')
+            task.invoke()
+            scroll.assert_called_with(str(app.project.cards[-1].frame))
+
+        memory = rail.usage_button.invoke()
+        self.assertTrue(memory.opened)
+        self.assertEqual(rail.usage_button.itemcget('usage-caption', 'text'), '25%')
+        self.assertIn('4.00 GB / 16.00 GB', memory.amount.cget('text'))
+        cache.return_value = {'used': 8_000_000_000, 'limit': 16_000_000_000, 'available': 4_000_000_000}
+        app._sample_memory_cache()
+        self.assertEqual(rail.usage_button.itemcget('usage-caption', 'text'), '50%')
+        self.assertIn('50.0%', memory.amount.cget('text'))
+        app.set_context_usage(identity, dict(used=1024, limit=4096, unit='tokens', source='测试'))
+        context = next(button for button in memory.body.winfo_children() if isinstance(button, FlatButton)).invoke()
+        self.assertTrue(context.opened)
+        self.assertIn('tokens', context.amount.cget('text'))
+        context.close()
+        cache.return_value = None
+        app._sample_memory_cache()
+        self.assertEqual(rail.usage_button.itemcget('usage-caption', 'text'), '—')
+
+        for width in (940, 1440):
+            root.geometry(f'{app.px(width)}x{app.px(710)}+9000+9000')
+            root.update()
+            self.assertEqual(rail.winfo_rootx(), root.winfo_rootx())
+            self.assertGreaterEqual(rail.usage_button.winfo_rooty(), rail.buttons['more'].winfo_rooty() + app.px(40))
+        if sys.platform == 'win32':
+            usage = read_memory_cache()
+            self.assertGreater(usage['limit'], 0)
+            self.assertLessEqual(usage['used'], usage['limit'])
+        self.assertFalse(errors, errors)
+
+
 class NativeSidebarScenario(unittest.TestCase):
     def runTest(self):
         import tkinter as tk
@@ -456,6 +545,9 @@ class NativeActivityViewScenario(unittest.TestCase):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_rail_opens_current_content_and_updates_memory_cache(self):
+        self.run_native('NativeRailScenario')
+
     def test_return_from_settings_keeps_conversation_and_draft(self):
         self.run_native('NativeNavigationScenario')
 

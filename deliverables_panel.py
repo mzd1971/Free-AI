@@ -224,7 +224,7 @@ def open_recent(app):
     panel = getattr(app, '_delivery_panel', None)
     if panel is None:
         panel = app._delivery_panel = Popover(app.root, '交付文件',
-            '当前 AI 最近保存的 Office 文件和项目产物', 'file', width=500)
+            '当前 AI 最近保存的 Office 文件和项目产物', 'file', width=500, placement='right')
     if panel.opened:
         panel.close()
     for widget in panel.body.winfo_children():

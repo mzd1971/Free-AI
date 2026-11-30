@@ -49,7 +49,7 @@ def _absolute_geometry(width, height, x, y):
 
 
 class Popover(tk.Toplevel):
-    def __init__(self, owner, title, subtitle='', icon='grid', width=480, *, compact=False):
+    def __init__(self, owner, title, subtitle='', icon='grid', width=480, *, compact=False, placement='auto'):
         self.owner = owner
         super().__init__(owner, bg=C['surface'])
         self.withdraw()
@@ -63,6 +63,7 @@ class Popover(tk.Toplevel):
         self._focus_entered = False
         self._scale = display_scale(self)
         self._width = width
+        self._placement = placement
         self._vertical_padding = 9 if compact else 14
         self.shell = RoundedFrame(self, radius=13 if compact else 20,
                                   padding=(10 if compact else 16, self._vertical_padding))
@@ -171,10 +172,18 @@ class Popover(tk.Toplevel):
             return
         left, top, right, bottom, width = self._bounds
         height = min(bottom - top, self._chrome_height() + self.body.winfo_reqheight())
-        x = min(max(left, self._anchor.winfo_rootx()), right - width)
-        above = self._anchor.winfo_rooty() - height - self.px(8)
-        below = self._anchor.winfo_rooty() + self._anchor.winfo_height() + self.px(8)
-        y = max(top, above if above >= top else min(below, bottom - height))
+        anchor_x = self._anchor.winfo_rootx()
+        anchor_y = self._anchor.winfo_rooty()
+        gap = self.px(8)
+        beside = max(left, anchor_x + self._anchor.winfo_width() + gap)
+        if self._placement == 'right' and beside + width <= right:
+            x = beside
+            y = max(top, min(anchor_y, bottom - height))
+        else:
+            x = min(max(left, anchor_x), right - width)
+            above = anchor_y - height - gap
+            below = anchor_y + self._anchor.winfo_height() + gap
+            y = max(top, above if above >= top else min(below, bottom - height))
         geometry = _absolute_geometry(width, height, x, y)
         if geometry != self.geometry():
             self.geometry(geometry)

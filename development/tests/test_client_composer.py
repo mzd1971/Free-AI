@@ -601,7 +601,9 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertAlmostEqual(home_center / page.winfo_height(), .52, delta=.05)
         self.assertFalse(app.context_bar.winfo_viewable())
         self.assertTrue(app.project.permissions_button.winfo_viewable())
-        self.assertLess(app.more_button.winfo_rootx(), app.model_button.winfo_rootx())
+        self.assertIs(app.more_button, app.sidebar_rail.buttons['more'])
+        self.assertNotIn(app.more_button, app.composer_tools.winfo_children())
+        self.assertLess(app.more_button.winfo_rootx(), app.sidebar.winfo_rootx())
         self.assertLess(app.model_button.winfo_rootx(), app.send_button.winfo_rootx())
 
         # A long validation hint must grow the empty state without hiding setup.

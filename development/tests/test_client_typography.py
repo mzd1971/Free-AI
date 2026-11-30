@@ -44,7 +44,7 @@ class NativeTypographyScenario(unittest.TestCase):
             root.update()
             app.layout_chat()
             root.update()
-            for button in (app.send_button, app.model_button, app.more_button,
+            for button in (app.send_button, app.model_button,
                            app.project.folder_button, app.project.permissions_button):
                 self.assertTrue(button.winfo_viewable(), (geometry, button.cget('text')))
                 self.assertGreaterEqual(button.winfo_rootx(), app.main.winfo_rootx())
@@ -52,12 +52,12 @@ class NativeTypographyScenario(unittest.TestCase):
                 self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), root.winfo_rooty() + root.winfo_height())
             self.assertGreater(app.transcript.winfo_height(), 110)
             self.assertLess(app.chat_stack.winfo_width(), 1250)
-            # Length and skills are reachable through the graphical overflow panel,
-            # instead of taking space away from the model and send controls.
             root.focus_force()
-            panel = app.answer_menu()
+            panel = app.more_button.invoke()
             root.update()
             self.assertTrue(panel.opened)
+            self.assertGreaterEqual(panel.winfo_rootx(), app.more_button.winfo_rootx() + app.more_button.winfo_width())
+            self.assertLessEqual(panel.winfo_rootx() + panel.winfo_width(), root.winfo_rootx() + root.winfo_width())
             self.assertEqual(panel.rows['context'].option.title, '对话长度')
             self.assertTrue(panel.rows['context'].option.enabled)
             panel.close()

@@ -178,8 +178,9 @@ class ContextUsagePopover(Popover):
 
 class ActionPopover(Popover):
     def __init__(self, owner, title, sections, *, subtitle='', icon='grid', search='', width=480,
-                 empty_message='没有匹配的选项', footer_actions=(), compact=False, confirm_first=False):
-        super().__init__(owner, title, subtitle=subtitle, icon=icon, width=width, compact=compact)
+                 empty_message='没有匹配的选项', footer_actions=(), compact=False, confirm_first=False,
+                 placement='auto'):
+        super().__init__(owner, title, subtitle=subtitle, icon=icon, width=width, compact=compact, placement=placement)
         self.compact = compact
         self.sections = sections
         self.empty_message = empty_message
@@ -581,7 +582,7 @@ def answer_options(app):
     selection = [ActionOption('quick-actions', '快捷操作', '搜索模型、项目文件、对话和应用操作。', 'search',
                               app.open_quick_actions, status=app.shortcut_keys.get('quick_actions', '')),
                  ActionOption('context', '对话长度', '选择对话与资料可以使用的上下文长度。', 'book',
-                              lambda: app.context_menu(app.more_button), status=app.context.get().split(' · ')[0],
+                              app.context_menu, status=app.context.get().split(' · ')[0],
                               enabled=idle)]
     if app._session_context_usage.get(app.session_id) is not None:
         selection.append(ActionOption('usage', '上下文用量', '查看当前对话最近一次请求使用的容量。', 'book',
@@ -590,7 +591,7 @@ def answer_options(app):
                                   lambda: open_recent(app), enabled=idle))
     if not app.project.enabled.get():
         selection.append(ActionOption('skill', '选择技能', '切换任务用途或本机小工具。', 'sparkle',
-                                      lambda: app.skill_menu(app.more_button), enabled=idle))
+                                      app.skill_menu, enabled=idle))
     answer = [ActionOption(key, title, description, icon, command, enabled=idle)
               for key, title, description, icon, command in (
         ('copy', '复制回答', '复制最近一次回答到剪贴板。', 'copy', app.copy_answer),
@@ -615,6 +616,31 @@ def answer_options(app):
         answer.append(ActionOption('execution', '查看实际执行记录', '查看工具完成的操作和结果。', 'checklist',
                                    lambda: app.show_details('实际执行记录', app.last_tool_result)))
     return (('对话选项', selection), ('回答操作', answer))
+
+
+def sidebar_task_options(app):
+    tasks = []
+    for index, card in enumerate(reversed(app.project.cards[-8:])):
+        previous = app.history[:card.assistant_index]
+        prompt = next((row['content'] for row in reversed(previous) if row['role'] == 'user'), '')
+        # The first line identifies the task without displaying the whole prompt.
+        title = ' '.join(prompt.split())[:70] or (Path(card.workspace).name if card.workspace else '助手任务')
+        tasks.append(ActionOption(f'task-{index}', title, card.status.get(), 'checklist',
+                                  lambda current=card: app._jump_to_project_card(current)))
+    return (('当前对话', tasks), ('', (
+        ActionOption('activity', '对话活动', '查看正在处理和最近更新的对话。', 'activity', app.show_task_activity),
+        ActionOption('training', '训练工作台', '查看本地训练任务。', 'sparkle', app.open_training,
+                     status='进行中' if app._training_active else ''),
+    )))
+
+
+def sidebar_more_options(app):
+    navigation = ('应用', (
+        ActionOption('settings', '设置', '', 'settings', app.show_general_settings),
+        ActionOption('models', '模型与扩展', '', 'grid', app.show_capabilities),
+        ActionOption('memory', '长期记忆', '', 'memory', app.memories.show_management),
+    ))
+    return (navigation, *answer_options(app)) if app.current_page == 0 else (navigation,)
 
 
 def context_options(app):

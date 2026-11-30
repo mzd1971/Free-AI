@@ -252,6 +252,7 @@ class SettingsPanel(tk.Frame):
                     button.configure(variant=variant)
         show_plugins = self.category == 'plugins' and not terms
         self._show_content(show_plugins)
+        self.app.update_navigation_rail()
         if show_plugins:
             return
         if self.skills_library in visible:
