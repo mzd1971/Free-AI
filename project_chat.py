@@ -131,7 +131,7 @@ class ActivityCard:
         self.status_label.pack(side='left', fill='x', expand=True)
         self.progress = label(self.inner, '', size=10, color=C['muted'], anchor='w', justify='left')
         from reasoning_view import ReasoningPanel
-        self.reasoning_panel = ReasoningPanel(self.inner, on_resize=self.resize)
+        self.reasoning_panel = ReasoningPanel(self.inner, on_resize=self.resize, compact=True)
         self.resume_button = FlatButton(self.inner, '继续任务', lambda: self.controller.resume(self),
                                         variant='primary', height=30, font_size=10)
         self.recovery_button = FlatButton(self.inner, '核实中断后继续', self.confirm_recovery,
@@ -501,7 +501,11 @@ class ActivityCard:
                 outcome = COMMAND_STATES.get(result.get('status'), outcome)
                 if result.get('status') == 'exited' and 'returncode' in result:
                     outcome = '退出码 ' + str(result['returncode'])
-            self.status.set(f'{title} · {outcome} · {self.steps} 步')
+            self.status.set(f'执行中 · 已记录 {self.steps} 步')
+            activity = f'{title} · {outcome}'
+            recent = (self.result or {}).get('tool_activity', [])
+            self.result = {**(self.result or {}), 'tool_activity': [*recent[-3:], activity]}
+            self._show_tool_activity()
             if tool in ('web_search', 'web_fetch'):
                 self.record_web_result(tool, result, outcome)
             else:
@@ -582,11 +586,23 @@ class ActivityCard:
                 self.status.set('命令已批准，等待执行' if allowed else '已跳过命令')
         self.resize()
 
+    def _show_tool_activity(self):
+        recent = self.result.get('tool_activity')
+        if isinstance(recent, list):
+            lines = [text[:200] for text in recent[-4:] if isinstance(text, str) and text.strip()]
+            for index, text in enumerate(lines):
+                self.reasoning_panel.set_activity(f'tool-{index}', text, 'terminal', notify=False)
+            if lines:
+                self.reasoning_panel.pack(fill='x', pady=(6, 0), after=self.header)
+
     def finish(self, result):
         self.decide(False)
+        if (recent := (self.result or {}).get('tool_activity')) and not result.get('tool_activity'):
+            result = {**result, 'tool_activity': recent}
         if self.reasoning_panel.text and not result.get('reasoning'):
             result = {**result, 'reasoning': self.reasoning_panel.text}
         self.result = result
+        self._show_tool_activity()
         if result.get('reasoning'):
             self.reasoning_panel.set_text(result['reasoning'])
             self.reasoning_panel.pack(fill='x', pady=(6, 0), after=self.header)
@@ -1705,7 +1721,7 @@ class ProjectConversation:
             saved = self.save_card(card)
             if card.assistant_index is None:
                 try:
-                    card.assistant_index = app.sessions.append_project_reply(identity, result, workspace, card.activity)
+                    card.assistant_index = app.sessions.append_project_reply(identity, card.result, workspace, card.activity)
                     saved = True
                 except Exception:
                     logging.exception('Project reply creation failed')

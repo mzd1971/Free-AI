@@ -702,8 +702,9 @@ class ClientApp(ExistingActions):
                     and not (self.image_path or self.skill_file or self.tool_mode.get())):
                 from clock_context import clock_query_kind
                 from memory_correction import parse_correction
+                from answer_review import brief_reply
 
-                direct = bool(clock_query_kind(message) or parse_correction(message))
+                direct = bool(clock_query_kind(message) or parse_correction(message) or brief_reply(message))
             if (message or (not project_mode and skill == 'csv_summary' and self.skill_file)) and (
                     self._model_available or direct):
                 state = 'normal'
@@ -1421,7 +1422,7 @@ class ClientApp(ExistingActions):
     def _mount_reasoning_view(self, index='end-1c'):
         from reasoning_view import ReasoningPanel
         wrapper = tk.Frame(self.transcript, bg=C['bg'])
-        panel = ReasoningPanel(wrapper, on_resize=self._resize_reasoning_views)
+        panel = ReasoningPanel(wrapper, on_resize=self._resize_reasoning_views, compact=True)
         panel.pack(fill='x')
         self._reasoning_views.append((wrapper, panel))
         self.transcript.configure(state='normal')
@@ -1461,8 +1462,27 @@ class ClientApp(ExistingActions):
             self._plain_reasoning_buffer = ''
         else:
             self._plain_reasoning_current.append(text)
-        self.chat_hint.set('模型正在返回思考内容…')
         self.chat_scroll.changed(content=True)
+
+    def _show_plain_activity(self, event):
+        if self.pending_chat is None:
+            return
+        if self._plain_reasoning_current is None:
+            self._plain_reasoning_current = self._mount_reasoning_view('reasoning_insert')
+        self._plain_reasoning_current.set_activity(*event)
+        self.chat_scroll.changed(content=True)
+
+    def _begin_plain_review(self, _):
+        if self.pending_chat is None:
+            return
+        if self.streamed:
+            self.transcript.configure(state='normal')
+            try:
+                self.transcript.delete('plain_answer_start', 'end-1c')
+            finally:
+                self.transcript.configure(state='disabled')
+            self.streamed = ''
+        self._show_plain_activity(('review', '正在复盘，重新核对本轮问题…', 'refresh'))
 
     def save_interrupted_answer(self, reason):
         if self.pending_chat is None:
@@ -1679,9 +1699,11 @@ class ClientApp(ExistingActions):
                 self.status.set('无法准备记忆更正，请检查内容或数据目录。草稿仍保留。')
                 return
         from clock_context import local_clock_reply
-        clock_reply = (local_clock_reply(message) if skill_id == 'general'
-                       and not self.image_path and not self.skill_file and not self.tool_mode.get() else None)
-        if correction is not None or clock_reply is not None:
+        from answer_review import brief_reply
+        ordinary_text = skill_id == 'general' and not (self.image_path or self.skill_file or self.tool_mode.get())
+        clock_reply = local_clock_reply(message) if ordinary_text else None
+        brief = brief_reply(message) if ordinary_text and not review_requested else None
+        if correction is not None or clock_reply is not None or brief is not None:
             direct_tool, use_api = True, False
         elif (skill_id == 'general' and not self.image_path and not self.tool_mode.get()
               and self.project.assistant_enabled.get() and not review_requested):
@@ -1768,6 +1790,8 @@ class ClientApp(ExistingActions):
                         'memory_correction': receipt}
             if clock_reply is not None:
                 return clock_reply
+            if brief is not None:
+                return {'answer': brief, 'source': 'conversation_signal'}
             if direct_tool:
                 result = execute_skill(skill_id, message, file_path=skill_file)
                 return {**result, 'tool_details': result}
@@ -1789,8 +1813,7 @@ class ClientApp(ExistingActions):
 
                 review = dict(answer_review=AnswerReview(ARTIFACTS, ai_id, identity,
                                     force=review_requested, read_method=not use_api),
-                              on_review_stage=lambda: self.events.put(('update', lambda _: self.chat_hint.set(
-                                  '正在结合当前问题复盘…'), None)))
+                              on_review_stage=lambda: self.events.put(('update', self._begin_plain_review, None)))
             result = chat(message, history, memory_store=knowledge, return_details=True, context=context,
                         image_path=picture, model_id=model_id, skill_id=skill_id, cancel_event=self.generation_cancel,
                         api_client=api_client, api_use_memory=api_memory,
@@ -1818,6 +1841,10 @@ class ClientApp(ExistingActions):
                 if self._plain_reasoning_current is None:
                     self._plain_reasoning_current = self._mount_reasoning_view('reasoning_insert')
                 self._plain_reasoning_current.set_text(canonical_reasoning)
+            elif self._plain_reasoning_current and result.get('answer_review_replaced'):
+                self._plain_reasoning_current.set_text('')
+            if reviewed := result.get('answer_review'):
+                self._show_plain_activity(('review', reviewed, 'refresh'))
             self.last_tool_result = result.get('tool_details')
             routing = result.get('memory_route')
             memory_notice = ''
@@ -1853,7 +1880,7 @@ class ClientApp(ExistingActions):
             else:
                 backend = api_client if use_api else getattr(qwen_chat, '_runtime', None)
                 notice = getattr(backend, 'last_context_notice', '')
-            self.chat_hint.set('' if correction is not None else result.get('answer_review') or getattr(routing, 'hint', '') or notice)
+            self.chat_hint.set('' if correction is not None else getattr(routing, 'hint', '') or notice)
             if receipt is not None:
                 self.memories.refresh()
             if not direct_tool:

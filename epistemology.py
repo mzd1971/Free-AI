@@ -286,9 +286,10 @@ def respond(task, generator, store=None, use_memory=True, record=True, domain=No
                     evidence={'generation_error': str(exc)}, rule_ids=context['rule_ids'], source=source, training_eligible=False)
             raise
         verified, evidence = verifier(answer) if verifier else (None, '尚未核验，需要用户反馈或独立验证器。')
+        eligible = training_eligible() if callable(training_eligible) else training_eligible
         identity = store.record(task, answer, domain=domain, outcome='pending' if verified is None else 'success' if verified else 'failure',
             verification='unverified' if verified is None else 'objective', evidence={'verifier': evidence},
-            rule_ids=context['rule_ids'], source=source, training_eligible=training_eligible) if record else None
+            rule_ids=context['rule_ids'], source=source, training_eligible=eligible) if record else None
         trace.append({'stage': 'record', 'episode_id': identity, 'verified': verified, 'evidence': evidence})
         result = {'answer': answer, 'episode_id': identity, 'verified': verified is True, 'verification_scope': 'objective' if verifier else 'unverified',
                   'domain': domain or domain_of(task), 'trace': trace, 'attempts': attempt}

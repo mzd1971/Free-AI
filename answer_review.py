@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 import re
+from time import monotonic
 import unicodedata
 
 from memory_policy import is_standalone_recall_question, user_text_blocks
@@ -33,6 +34,20 @@ def requested(question):
         return False
     return any(_REQUEST.match(clause.strip().removeprefix('请').strip())
                for block in user_text_blocks(question) for clause in re.split(r'[，。；！\n,.!;]+', block))
+
+
+def brief_reply(question):
+    text = ''.join(question.split())
+    if text and set(text) <= {'?', '？'}:
+        return '你想让我解释哪一点？'
+    text = text.rstrip('。！？!?… ').replace('，', '').replace(',', '')
+    if text in ('别说了', '不用说了', '先停一下', '先到这里', '到此为止'):
+        return '好，我先停在这里。'
+    if text in ('嗯知道了', '知道了', '明白了', '了解了', '好的谢谢'):
+        return '好。'
+    if text in ('啊', '呃', '额'):
+        return '你想接着聊哪一部分？'
+    return None
 
 
 def _normalized(value):
@@ -95,26 +110,33 @@ class AnswerReview:
         self.force, self.read_method = force, read_method
         self.notice = ''
 
-    def observe(self, question, memory):
+    @staticmethod
+    def _recent_turns(history):
+        return [row for row in (history or ())[-8:]
+                if isinstance(row, dict) and isinstance(row.get('content'), str)]
+
+    def observe(self, question, memory, history=None):
         if self.force or requested(question):
             return True
         question = question.strip()
         recall = (_RECALL.match(question) and not _CHANGED_CONDITION.search(question))
-        return bool(memory and not (_REPEAT.search(question) or recall or is_standalone_recall_question(question)))
+        if _REPEAT.search(question) or recall or is_standalone_recall_question(question):
+            return False
+        return bool(memory or any(row.get('role') == 'assistant' for row in self._recent_turns(history)))
 
     def revise(self, question, history, draft, memory, generate, *, cancel_event=None, on_stage=None):
-        if not self.observe(question, memory):
+        if not self.observe(question, memory, history):
             return draft
         normalized = _normalized(draft)
         lines = memory.splitlines()
         echoed = [line for line in lines if _memory_match(line, normalized)]
-        turns = [row for row in (history or ())[-8:]
-                 if isinstance(row, dict) and isinstance(row.get('content'), str)]
+        turns = self._recent_turns(history)
         latest = next((row['content'] for row in reversed(turns) if row.get('role') == 'user'), '')
         previous_answers = [row['content'] for row in turns if row.get('role') == 'assistant']
         repeats = (_normalized(question) != _normalized(latest) and
                    any(_similar(normalized, _normalized(answer), excerpt=True) for answer in previous_answers))
-        if self.force or requested(question):
+        explicit = self.force or requested(question)
+        if explicit:
             reason = '用户要求重新思考'
         elif echoed:
             reason = '草稿与引用的长期记忆大段重合'
@@ -124,6 +146,7 @@ class AnswerReview:
             return draft
         if cancel_event is not None and cancel_event.is_set():
             raise APICancelled('已停止回答。')
+        started = monotonic()
         if on_stage is not None:
             on_stage()
         notes = ''
@@ -152,14 +175,23 @@ class AnswerReview:
         revision = _normalized(revised)
         updated = bool(revision and revision != normalized and
                        (not _similar(revision, normalized) or len(revision) >= len(normalized) + 18))
+        if repeats and updated:
+            updated = not any(_similar(revision, _normalized(answer)) for answer in previous_answers)
+        rejected_echo = repeats and not explicit and not updated
         self.notice = ('已按当前问题复盘回答' if updated else
+                       '刚才的回答重复，已收起重复内容' if rejected_echo else
                        '已复盘，保留首次答复' if revision else '复盘未完成，保留首次答复')
         # Keep the reason and scope, not the user text, model drafts, or instructions.
         session = self.session_id if isinstance(self.session_id, str) and re.fullmatch(r'[0-9a-f]{32}', self.session_id) else '当前对话'
         try:
             with log_path(self.root, self.agent_id).open('a', encoding='utf-8') as stream:
-                stream.write(f'\n- {datetime.now(timezone.utc).isoformat(timespec="seconds")} · {session} · {reason}'
-                             f' · 跳过 {len(echoed)} 段高度重合的记忆 · {self.notice}。\n')
+                stream.write(f'\n### {datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")} · {session}\n'
+                             f'\n- 开始复盘 · {reason}\n')
+                if echoed:
+                    stream.write(f'- 跳过 {len(echoed)} 段高度重合的记忆\n')
+                stream.write(f'- {self.notice} · 用时 {monotonic() - started:.1f} 秒\n')
         except (ValueError, OSError):
             self.notice += ' · 复盘记录未保存'
+        if rejected_echo:
+            return '这次没能回答到点上。你想让我重新解释哪一点？'
         return revised if updated else draft

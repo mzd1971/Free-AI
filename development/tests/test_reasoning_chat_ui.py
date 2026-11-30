@@ -71,10 +71,11 @@ class NativeReasoningChat(unittest.TestCase):
         self.assertEqual(tagged_text('answer_heading').strip(), '回答')
         stored = app.sessions.project_runs(identity)[-1]['result']['reasoning']
         self.assertEqual(stored, card.reasoning_panel.text)
-        self.assertEqual(card.reasoning_panel._header.cget('icon'), 'chevron_up')
-        card.reasoning_panel.toggle()
         self.assertFalse(card.reasoning_panel.expanded)
         self.assertEqual(card.reasoning_panel._header.cget('icon'), 'chevron_down')
+        card.reasoning_panel.toggle()
+        self.assertTrue(card.reasoning_panel.expanded)
+        self.assertEqual(card.reasoning_panel._header.cget('icon'), 'chevron_up')
         app.load_conversation(identity)
         self.assertEqual(app.project.cards[-1].reasoning_panel.text, stored)
         self.assertNotIn('先核对', str(app.history))
@@ -85,7 +86,9 @@ class NativeReasoningChat(unittest.TestCase):
         def plain_chat(*args, **kwargs):
             kwargs['on_reasoning']('普通回答的独立说明。')
             kwargs['on_token']('正在整理回复。')
-            return {'answer': '普通回答。', 'memory_ids': ['memory-fixture']}
+            kwargs['on_review_stage']()
+            return {'answer': '普通回答。', 'memory_ids': ['memory-fixture'],
+                    'answer_review': '已按当前问题复盘回答'}
         with patch.object(app.manager, 'ready', return_value=True), patch('qwen_chat.chat', side_effect=plain_chat):
             send('解释这个概念')
         identity = app.session_id
@@ -97,6 +100,10 @@ class NativeReasoningChat(unittest.TestCase):
         self.assertNotIn(notice, app.transcript.get('1.0', 'end-1c'))
         self.assertIn('回答\n普通回答。', app.transcript.get('1.0', 'end-1c'))
         self.assertNotIn('正在整理回复', app.transcript.get('1.0', 'end-1c'))
+        panel = app._plain_reasoning_current
+        self.assertFalse(panel.expanded)
+        self.assertEqual(panel._activity_labels['review'].cget('text'), '已按当前问题复盘回答')
+        self.assertNotIn('复盘', app.chat_hint.get())
         app.load_conversation(identity)
         self.assertEqual(app._reasoning_views[0][1].text, '普通回答的独立说明。')
         self.assertNotIn(notice, app.transcript.get('1.0', 'end-1c'))
@@ -132,6 +139,10 @@ class NativeReasoningChat(unittest.TestCase):
         self.assertEqual(transcript.count(notice), 1)
         self.assertIn('模型引用。\n\n' + notice, transcript)
         self.assertIn('原始文本。\n\n[长期记忆] 任意正文', transcript)
+        app.project.assistant_enabled.set(True)
+        with patch.object(app.project, 'send', side_effect=AssertionError('收尾不应启动智能助手')):
+            send('别说了')
+        self.assertEqual(app.last_answer, '好，我先停在这里。')
         self.assertFalse(errors)
 
 

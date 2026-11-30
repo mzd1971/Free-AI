@@ -77,6 +77,39 @@ class AnswerReviewTests(unittest.TestCase):
         self.assertFalse(requested('请引用台词「重新回答」。'))
         self.assertTrue(requested('刚才重复了。请重新分析。'))
 
+    def test_changed_question_retries_even_with_memory_off(self):
+        calls, streamed = [], []
+
+        class Backend:
+            supports_background_context = True
+
+            def generate(self, question, history, **options):
+                answer = OLD if history else NEW
+                calls.append((question, history))
+                if options.get('on_token'):
+                    options['on_token'](answer)
+                return answer
+
+        with patch.object(qwen_chat, '_runtime', Backend()):
+            result = qwen_chat.chat(QUESTION, HISTORY, use_memory=False, answer_review=self.review,
+                                    return_details=True, on_token=streamed.append)
+
+        self.assertEqual(result['answer'], NEW)
+        self.assertEqual(calls, [(QUESTION, HISTORY), (QUESTION, [])])
+        self.assertEqual(streamed, [OLD])
+        self.assertIn('已按当前问题复盘', result['answer_review'])
+
+    def test_acknowledgement_and_stop_leave_model_idle(self):
+        with patch.object(qwen_chat, 'runtime', side_effect=AssertionError('简短收尾不需要调用模型')):
+            for message, expected in (('别说了。', '好，我先停在这里。'), ('嗯知道了', '好。')):
+                with self.subTest(message=message):
+                    self.assertEqual(qwen_chat.chat(message, HISTORY, use_memory=False, answer_review=self.review), expected)
+
+    def test_failed_retry_does_not_keep_an_unrelated_history_echo(self):
+        result = self.review.revise(QUESTION, HISTORY, OLD, '', lambda *_args: OLD + '。')
+        self.assertNotIn(OLD, result)
+        self.assertIn('刚才的回答重复', self.review.notice)
+
     def test_cloud_uses_builtin_methods_and_unchanged_answer_remains_usable(self):
         cloud = AnswerReview(self.root, 'b' * 32, 'c' * 32, read_method=False, force=True)
 

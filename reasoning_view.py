@@ -4,15 +4,16 @@ import tkinter as tk
 from tkinter import ttk
 
 from app_state import REASONING_LIMIT
-from ui_kit import COLORS as C, FlatButton, background, label, ui_font
+from ui_kit import COLORS as C, FlatButton, Icon, background, label, ui_font
 from ui_motion import settle_packed
 
 
 class ReasoningPanel(tk.Frame):
-    def __init__(self, parent, *, on_resize=None):
+    def __init__(self, parent, *, on_resize=None, compact=False):
         color = background(parent)
         super().__init__(parent, bg=color, bd=0, highlightthickness=0)
         self._on_resize = on_resize
+        self._compact = compact
         self._text = ''
         self._has_content = False
         self._drawn_length = 0
@@ -21,7 +22,10 @@ class ReasoningPanel(tk.Frame):
         self._pending = None
         self._following = True
         self._appended = False
-        self.expanded = True
+        self.expanded = not compact
+
+        self._activity = tk.Frame(self, bg=color)
+        self._activity_labels = {}
 
         self._header = FlatButton(self, '', self.toggle, variant='ghost', height=26, font_size=10,
                                   anchor='w', icon='chevron_up', icon_side='right')
@@ -49,6 +53,29 @@ class ReasoningPanel(tk.Frame):
     @property
     def text(self):
         return self._text if self._has_content else ''
+
+    def set_activity(self, key, text, icon, *, notify=True):
+        entry = self._activity_labels.get(key)
+        if entry is None:
+            if not self._activity.winfo_manager():
+                if self._header.winfo_manager():
+                    self._activity.pack(fill='x', before=self._header)
+                else:
+                    self._activity.pack(fill='x')
+            color = background(self._activity)
+            row = tk.Frame(self._activity, bg=color)
+            row.pack(fill='x', pady=(1, 2))
+            Icon(row, icon, size=14, color=C['muted'], bg=color).pack(side='left', padx=(0, 6))
+            entry = label(row, text, size=10, color=C['muted'], anchor='w', justify='left', wraplength=220)
+            entry.pack(side='left', fill='x', expand=True)
+            entry.bind('<Configure>', lambda event: entry.configure(wraplength=max(1, event.width)))
+            self._activity_labels[key] = entry
+        else:
+            if entry.cget('text') == text:
+                return
+            entry.configure(text=text)
+        if notify and self._on_resize is not None:
+            self._on_resize()
 
     def append(self, text):
         incoming = text[:REASONING_LIMIT - len(self._text)]
@@ -119,8 +146,11 @@ class ReasoningPanel(tk.Frame):
         if self._has_content:
             status = '已接收' if self._finished else '接收中'
             heading = f'模型思考 · {status}' if self.expanded else f'模型思考 · {status} · 展开'
-            if self._header.value != heading:
-                self._header.configure(text=heading, icon='chevron_up' if self.expanded else 'chevron_down')
+            if self._compact:
+                heading = '模型说明' if self._finished else '模型正在分析'
+            icon = 'chevron_up' if self.expanded else 'chevron_down'
+            if self._header.value != heading or self._header.cget('icon') != icon:
+                self._header.configure(text=heading, icon=icon)
             if not header_shown:
                 self._header.pack(anchor='w')
         elif header_shown:

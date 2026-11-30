@@ -51,6 +51,15 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
             if on_token is not None:
                 on_token(clock_reply['answer'])
             return clock_reply if return_details else clock_reply['answer']
+        if answer_review is not None and not answer_review.force:
+            from answer_review import brief_reply
+
+            if (answer := brief_reply(message)) is not None:
+                if on_token is not None:
+                    on_token(answer)
+                result = {'answer': answer, 'episode_id': None, 'trace': [], 'verified': False,
+                          'source': 'conversation_signal'}
+                return result if return_details else answer
     if legacy and not identity and memory_agent_id == 'freeai':
         from legacy_qwen_chat import chat as legacy_chat
         return legacy_chat(message, history, use_base, agent_model, use_memory, memory_store, return_details)
@@ -140,23 +149,31 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
         memory_used |= bool(memory)
         return answer
 
-    review_active = answer_review is not None and not (legacy or image_path) and answer_review.observe(message, review_memory)
+    review_enabled = answer_review is not None and not (legacy or image_path)
+    buffer_draft = review_enabled and answer_review.observe(message, review_memory)
+    review_active = buffer_draft or (review_enabled and answer_review.observe(message, review_memory, history))
+    replaced_draft = False
 
     def generate(prompt):
-        nonlocal reasoning
+        nonlocal reasoning, replaced_draft
         if not review_active:
             return invoke(prompt, history, memory_context)
-        draft = invoke(prompt, history, memory_context, stream=False)
+        # Existing history can be checked after streaming a provisional draft.
+        # The returned answer replaces it in clients that enabled review.
+        draft = invoke(prompt, history, memory_context, stream=not buffer_draft)
         initial_reasoning = reasoning
         answer = answer_review.revise(message, history, draft, review_memory,
             lambda guidance, memory: invoke(message, [], memory, stream=False, guidance=guidance),
             cancel_event=cancel_event, on_stage=on_review_stage)
         if answer == draft:
             reasoning = initial_reasoning
-        if on_token is not None:
+        else:
+            replaced_draft = True
+        if on_token is not None and buffer_draft:
             on_token(answer)
         return answer
-    training_eligible = not (memory_context or personalized_identity or review_active)
+    def training_eligible():
+        return not (memory_context or personalized_identity or buffer_draft or replaced_draft)
     if api_client is not None and scoped_knowledge:
         from epistemology import respond
         result = respond(message, generate, store=memory_store,
@@ -247,6 +264,8 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
         result['context_usage'] = context_usage
     if answer_review is not None and answer_review.notice:
         result['answer_review'] = answer_review.notice
+        if replaced_draft:
+            result['answer_review_replaced'] = True
     if warnings:
         result['memory_warning'] = ' '.join(warnings)
     return result if return_details else result['answer']

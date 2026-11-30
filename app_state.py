@@ -15,7 +15,7 @@ PROJECT_RESULT_FIELDS = ('status', 'answer', 'reasoning', 'memory_notice', 'run_
                          'task_state', 'continuation_available', 'permission_mode',
                          'snapshot_dir', 'snapshot', 'acceptance', 'fixed_check', 'allow_web', 'web_sources',
                          'capability_mode', 'csv_attachment', 'answer_review', 'goal', 'context_usage',
-                         'model_usage', 'deliverables', 'team_reviews', 'native_delegations')
+                         'model_usage', 'deliverables', 'team_reviews', 'native_delegations', 'tool_activity')
 PROJECT_RECORD_LIMIT = 512 * 1024
 PROJECT_STATE_FIELDS = ('task', 'status', 'phase', 'parent_run', 'uncertain')
 
@@ -374,6 +374,12 @@ class Sessions:
                 {'name': row['name'][:256], 'status': 'started'} for row in receipts
                 if isinstance(row, dict) and isinstance(row.get('name'), str) and row.get('status') == 'started'
             ]
+        if 'tool_activity' in public:
+            entries = public['tool_activity']
+            if not isinstance(entries, list):
+                raise ValueError('工具活动记录无效。')
+            public['tool_activity'] = [' '.join(text.split())[:200] for text in entries[-4:]
+                                       if isinstance(text, str) and text.strip()]
         state = public.get('task_state')
         if isinstance(state, dict):
             structured = {field: state[field] for field in PROJECT_STATE_FIELDS if field in state}
