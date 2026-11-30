@@ -72,7 +72,13 @@ class NativeComposerScenario(unittest.TestCase):
         app.choose_session(first)
         app.root.deiconify()
         app.root.update()
-        panel = app.context_usage_button.invoke()
+        def open_usage():
+            return app.more_button.invoke().rows['usage'].invoke()
+
+        options = app.more_button.invoke()
+        self.assertNotIn('usage', options.rows)
+        options.close()
+        panel = app.show_context_usage()
         self.assertTrue(panel.opened)
         self.assertEqual(panel.amount.cget('text'), '暂无用量数据')
         self.assertFalse(panel.progress.winfo_manager())
@@ -82,11 +88,14 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertEqual(panel.amount.cget('text'), '2,048 / 8,192 字节')
         self.assertEqual(panel.percent.cget('text'), '25.0%')
         self.assertEqual(float(panel.progress.cget('value')), 25)
-        app.context_usage_button.invoke()
+        panel.close()
         self.assertFalse(panel.opened)
 
         app.choose_session(second)
-        app.context_usage_button.invoke()
+        options = app.more_button.invoke()
+        self.assertNotIn('usage', options.rows)
+        options.close()
+        app.show_context_usage()
         app.set_context_usage(first, usage)
         self.assertEqual(panel.amount.cget('text'), '暂无用量数据')
         app.set_context_usage(second, {'used': 100, 'limit': None, 'unit': 'tokens', 'source': '联网 API 输入'})
@@ -96,7 +105,7 @@ class NativeComposerScenario(unittest.TestCase):
 
         app.choose_session(first)
         self.assertFalse(panel.opened)
-        app.context_usage_button.invoke()
+        open_usage()
         self.assertEqual(panel.percent.cget('text'), '25.0%')
         app.set_context_usage(first, {**usage, 'limit': 0})
         self.assertEqual(panel.amount.cget('text'), '2,048 / 0 字节')
@@ -282,18 +291,23 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertTrue(app.sidebar.winfo_viewable())
         self.assertEqual(self.text(), '未发送的草稿')
 
-    def test_toolbox_preserves_draft_when_browsing_models(self):
+    def test_plugin_center_preserves_draft_when_browsing_models(self):
         app, root = self.app, self.app.root
         root.deiconify()
         root.focus_force()
         root.update()
         app.input.insert('1.0', '已经写下的要求')
         with patch.object(app, 'send_chat') as send:
-            toolbox = app.toolbox_button.invoke()
+            app.plugins_button.invoke()
+            self.assertEqual(app.current_page, 4)
+            app.plugins_panel.query.set('聊天模型')
             root.update()
-            self.assertTrue(toolbox.opened)
-            self.assertEqual(list(toolbox.rows), ['models', 'training'])
-            toolbox.rows['models'].invoke()
+            from ui_kit import FlatButton, RoundedFrame
+
+            [card] = [child for child in app.plugins_panel.area.body.winfo_children()
+                      if isinstance(child, RoundedFrame)]
+            [action] = [child for child in card.body.winfo_children() if isinstance(child, FlatButton)]
+            action.invoke()
             root.update()
             self.assertEqual(app.current_page, 1)
             self.assertFalse(app.memory_button.winfo_viewable())
@@ -325,7 +339,7 @@ class NativeComposerScenario(unittest.TestCase):
             root.update()
             send.assert_not_called()
         self.assertEqual(self.text(), '先写下一条\n')
-        self.assertTrue(self.app.busy_draft_label.winfo_viewable())
+        self.assertTrue(self.app.hint_label.winfo_viewable())
         self.assertFalse(self.app.generation_cancel.is_set())
         self.app.send_or_stop()
         self.assertTrue(self.app.generation_cancel.is_set())

@@ -4,7 +4,9 @@ import tkinter as tk
 from tkinter import font as tkfont, ttk
 from weakref import WeakSet
 
+from ui_motion import animate
 from ui_preferences import DEFAULT_TEXT_SIZE, TEXT_SCALE
+from ui_vectors import icon_image
 
 LIGHT_COLORS = {
     'bg': '#f7f9fc', 'side': '#f3f5f9', 'surface': '#ffffff', 'input': '#ffffff',
@@ -301,96 +303,9 @@ class RoundedFrame(tk.Frame):
                     fill=self.color, outline=self.border or self.color, width=1)
 
 
-# Icon paths share a 24×24 drawing area with an inset for rounded strokes.
-_PANEL_OUTLINE = (6, 4, 18, 4, 20, 6, 20, 18, 18, 20, 6, 20, 4, 18, 4, 6, 6, 4)
-_BUTTON_ICON_PATHS = {
-    'sidebar': (_PANEL_OUTLINE, (9, 4, 9, 20), (6.5, 8, 6.7, 8), (6.5, 11, 6.7, 11)),
-    'plus': ((12, 5, 12, 19), (5, 12, 19, 12)),
-    'folder': ((4, 7, 6, 5, 10, 5, 12, 8, 18, 8, 20, 10, 20, 17, 18, 19, 6, 19, 4, 17, 4, 7),),
-    'grid': (
-        (4.5, 4.5, 10, 4.5, 10, 10, 4.5, 10, 4.5, 4.5),
-        (14, 4.5, 19.5, 4.5, 19.5, 10, 14, 10, 14, 4.5),
-        (4.5, 14, 10, 14, 10, 19.5, 4.5, 19.5, 4.5, 14),
-        (14, 14, 19.5, 14, 19.5, 19.5, 14, 19.5, 14, 14),
-    ),
-    'sparkle': (
-        (10, 4, 12, 9, 17, 11, 12, 13, 10, 18, 8, 13, 3, 11, 8, 9, 10, 4),
-        (18.5, 15.5, 18.5, 20), (16.25, 17.75, 20.75, 17.75),
-    ),
-    'memory': (
-        (8, 5, 16, 5, 19, 8, 19, 16, 16, 19, 8, 19, 5, 16, 5, 8, 8, 5),
-        (9.5, 9.5, 14.5, 9.5, 14.5, 14.5, 9.5, 14.5, 9.5, 9.5),
-        (9, 2.5, 9, 5), (15, 2.5, 15, 5), (9, 19, 9, 21.5), (15, 19, 15, 21.5),
-        (2.5, 9, 5, 9), (2.5, 15, 5, 15), (19, 9, 21.5, 9), (19, 15, 21.5, 15),
-    ),
-    'settings': (
-        (10, 3, 14, 3, 14.7, 6, 16.3, 7, 19.2, 6.1, 21.2, 9.5, 19, 11.1, 19, 12.9,
-         21.2, 14.5, 19.2, 17.9, 16.3, 17, 14.7, 18, 14, 21, 10, 21,
-         9.3, 18, 7.7, 17, 4.8, 17.9, 2.8, 14.5, 5, 12.9, 5, 11.1, 2.8, 9.5,
-         4.8, 6.1, 7.7, 7, 9.3, 6, 10, 3),
-    ),
-    'chevron_down': ((6, 9, 12, 15, 18, 9),),
-    'more': (),
-    'arrow_up': ((12, 20, 12, 4), (5, 11, 12, 4, 19, 11)),
-    'arrow_left': ((20, 12, 4, 12), (11, 5, 4, 12, 11, 19)),
-    'stop': ((8, 6, 16, 6, 18, 8, 18, 16, 16, 18, 8, 18, 6, 16, 6, 8, 8, 6),),
-    'copy': (
-        (10, 8, 18, 8, 20, 10, 20, 19, 18, 21, 10, 21, 8, 19, 8, 10, 10, 8),
-        (4, 16, 4, 5, 6, 3, 16, 3),
-    ),
-    'panel': (_PANEL_OUTLINE, (15, 4, 15, 20)),
-    'close': ((6, 6, 18, 18), (6, 18, 18, 6)),
-    'chevron_up': ((6, 15, 12, 9, 18, 15),),
-    'download': ((12, 3, 12, 15), (7, 10, 12, 15, 17, 10), (4, 16, 4, 21, 20, 21, 20, 16)),
-    'play': ((7, 4, 20, 12, 7, 20, 7, 4),),
-    'refresh': ((20, 9, 17, 5, 12, 3, 7, 5, 4, 10), (20, 3, 20, 9, 14, 9),
-                (4, 15, 7, 19, 12, 21, 17, 19, 20, 14), (4, 21, 4, 15, 10, 15)),
-    'check': ((5, 12, 10, 17, 20, 6),),
-    'info': ((12, 11, 12, 17), (12, 7, 12, 7.2)),
-    'keyboard': ((3, 5, 21, 5, 21, 19, 3, 19, 3, 5), (7, 9, 7.1, 9), (12, 9, 12.1, 9),
-                 (17, 9, 17.1, 9), (7, 13, 7.1, 13), (12, 13, 12.1, 13), (17, 13, 17.1, 13), (8, 16, 16, 16)),
-    'clock': ((12, 6, 12, 12, 16, 14),),
-    'file': ((5, 3, 14, 3, 20, 9, 20, 21, 5, 21, 5, 3), (14, 3, 14, 9, 20, 9), (9, 13, 16, 13), (9, 17, 16, 17)),
-    'image': (_PANEL_OUTLINE, (4, 17, 10, 11, 14, 15, 17, 12, 20, 16), (15, 8, 15.2, 8)),
-    'microphone': ((9, 4, 12, 2, 15, 4, 15, 12, 12, 14, 9, 12, 9, 4),
-                   (5, 10, 5, 13, 8, 17, 16, 17, 19, 13, 19, 10), (12, 17, 12, 22), (8, 22, 16, 22)),
-    'volume': ((3, 9, 7, 9, 12, 5, 12, 19, 7, 15, 3, 15, 3, 9), (16, 8, 18, 12, 16, 16), (19, 5, 22, 12, 19, 19)),
-    'trash': ((4, 6, 20, 6), (9, 6, 9, 3, 15, 3, 15, 6), (6, 6, 7, 21, 17, 21, 18, 6), (10, 10, 10, 17), (14, 10, 14, 17)),
-    'search': ((15, 15, 21, 21),),
-    'book': ((12, 5, 7, 3, 3, 4, 3, 20, 7, 19, 12, 21, 17, 19, 21, 20, 21, 4, 17, 3, 12, 5, 12, 21),),
-    'save': ((5, 3, 17, 3, 21, 7, 21, 21, 3, 21, 3, 3, 5, 3), (7, 3, 7, 9, 16, 9, 16, 3), (7, 21, 7, 14, 17, 14, 17, 21)),
-
-    'shield': ((12, 3, 20, 6, 19, 14, 16, 18, 12, 21, 8, 18, 5, 14, 4, 6, 12, 3), (8, 11, 11, 14, 16, 9)),
-    'eye': ((2, 12, 6, 7, 12, 5, 18, 7, 22, 12, 18, 17, 12, 19, 6, 17, 2, 12),
-            (9, 12, 10, 9.5, 14, 9.5, 15, 12, 14, 14.5, 10, 14.5, 9, 12)),
-    'terminal': (_PANEL_OUTLINE, (7, 9, 10, 12, 7, 15), (12, 15, 17, 15)),
-    'code': ((8, 7, 3, 12, 8, 17), (16, 7, 21, 12, 16, 17), (14, 4, 10, 20)),
-    'edit': ((5, 15, 16, 4, 20, 8, 9, 19, 4, 20, 5, 15), (13, 7, 17, 11)),
-    'globe': ((12, 3, 18, 5, 21, 12, 18, 19, 12, 21, 6, 19, 3, 12, 6, 5, 12, 3),
-              (12, 3, 8, 8, 8, 16, 12, 21, 16, 16, 16, 8, 12, 3), (3, 12, 21, 12)),
-    'checklist': ((4, 6, 6, 8, 9, 4), (12, 6, 20, 6), (4, 13, 6, 15, 9, 11), (12, 13, 20, 13), (5, 20, 20, 20)),
-}
-
-
 def _paint_button_icon(canvas, icon, left, top, size, color):
-    unit = size / 24
-    stroke = max(1, size * .065)
-    for path in _BUTTON_ICON_PATHS[icon]:
-        coords = [(top if index % 2 else left) + value * unit for index, value in enumerate(path)]
-        canvas.create_line(coords, fill=color, width=stroke, capstyle='round',
-                           joinstyle='round', tags='button-icon')
-    if icon in ('info', 'clock', 'search'):
-        edge = 17 if icon == 'search' else 21
-        canvas.create_oval(left + 3 * unit, top + 3 * unit, left + edge * unit, top + edge * unit,
-                           outline=color, width=stroke, tags='button-icon')
-    elif icon == 'settings':
-        canvas.create_oval(left + 9 * unit, top + 9 * unit, left + 15 * unit, top + 15 * unit,
-                           outline=color, width=stroke, tags='button-icon')
-    elif icon == 'more':
-        for x in (5, 12, 19):
-            canvas.create_oval(left + (x - 1.45) * unit, top + 10.55 * unit,
-                               left + (x + 1.45) * unit, top + 13.45 * unit,
-                               fill=color, outline='', tags='button-icon')
+    image = icon_image(canvas, icon, round(size), color)
+    canvas.create_image(round(left), round(top), image=image, anchor='nw', tags='button-icon')
 
 
 class Icon(tk.Canvas):
@@ -649,6 +564,7 @@ class ScrollArea(tk.Frame):
         color = bg or background(parent)
         super().__init__(parent, bg=color, **kwargs)
         self.max_width = max_width
+        self._body_x = self._body_offset_x = self._body_offset_y = 0
         self.canvas = tk.Canvas(self, bg=color, bd=0, highlightthickness=0)
         if scrollbar:
             bar = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
@@ -659,6 +575,7 @@ class ScrollArea(tk.Frame):
         self.window = self.canvas.create_window((0, 0), window=self.body, anchor='nw', width=1)
         self.body.bind('<Configure>', self._update_scroll_region)
         self.canvas.bind('<Configure>', self._resize_body)
+        self.canvas.bind('<Map>', lambda event: self._position_body(), add='+')
         self.canvas.bind('<MouseWheel>', self.wheel)
         self.body.bind('<MouseWheel>', self.wheel)
 
@@ -670,11 +587,26 @@ class ScrollArea(tk.Frame):
     def _resize_body(self, event):
         width = min(event.width, self.max_width) if self.max_width else event.width
         self.canvas.itemconfigure(self.window, width=width)
-        self.canvas.coords(self.window, (event.width - width) // 2, 0)
+        self._body_x = (event.width - width) // 2
+        self._position_body()
+
+    def _position_body(self):
+        self.canvas.coords(self.window, self._body_x + self._body_offset_x, self._body_offset_y)
         self._update_scroll_region()
 
+    def settle(self, *, dx=0, dy=8):
+        scale = display_scale(self)
+
+        def draw(progress):
+            self._body_offset_x = round(dx * scale * (1 - progress))
+            self._body_offset_y = round(dy * scale * (1 - progress))
+            self._position_body()
+
+        animate(self.canvas, draw)
+
     def _update_scroll_region(self, event=None):
-        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), self.body.winfo_reqheight()))
+        height = self.body.winfo_reqheight() + max(0, self._body_offset_y)
+        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), height))
 
     def bind_wheel(self, widget):
         if isinstance(widget, (tk.Text, ttk.Treeview)):

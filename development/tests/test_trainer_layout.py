@@ -25,9 +25,10 @@ with patch.object(TrainingKnowledgePanel, 'refresh'):
     app = TrainerApp(root)
     errors = []
     root.report_callback_exception = lambda kind, error, trace: errors.append(error)
-    actions = (app.tools_button, app.model_button, app.use_model_button)
     root.geometry('1550x820+2500+1400')
     root.update()
+    actions = tuple(button for button in (app.tools_button, app.model_button, app.use_model_button) if button.winfo_viewable())
+    assert actions
     assert len(app.pages) == 3
     assert app.main.winfo_width() == TRAINER_CONTENT_WIDTH
     assert abs(2 * app.main.winfo_x() + app.main.winfo_width() - app.main.master.winfo_width()) <= 2
@@ -59,8 +60,8 @@ with patch.object(TrainingKnowledgePanel, 'refresh'):
     app.select_page(0)
     app.toggle_parameters()
     root.update()
-    assert len({button.winfo_y() for button in actions}) > 1
     for button in actions:
+        assert button.winfo_viewable()
         assert button.winfo_x() + button.winfo_width() <= button.master.winfo_width()
         text_item = next(item for item in button.find_all() if button.type(item) == 'text')
         assert button.itemcget(text_item, 'text') == button.cget('text')

@@ -25,8 +25,6 @@ _BUILT_INS = (
     ('对话工具', (
         _Plugin('web', '网页搜索与阅读', '搜索公开网页，并读取页面内容作为回答参考。',
                 'globe', '管理联网权限', '联网 浏览器 网站 web'),
-        _Plugin('memory', '长期记忆', '查看和管理 AI 的长期记忆，调整自动保存和联网授权。',
-                'memory', '管理记忆', '知识 检索 memory'),
         _Plugin('skills', '技能与本机工具', '浏览写作、翻译、代码审查等技能，以及计算、JSON 检查和 CSV 统计工具。',
                 'sparkle', '查看技能', '任务 skill'),
         _Plugin('office-authoring', 'Office 文件', '读取 Word、Excel 和 PowerPoint 文件。回答可另存为 Office 文件。',
@@ -50,7 +48,7 @@ _COMFY_MEDIA = _Plugin('comfy-media', '图像与视频', '本机画图，或连�
 _OFFICE_PREVIEW = _Plugin('office-preview', 'Office 预览与转换', '生成 PDF 预览或转换格式，也可重新计算 Excel 公式。',
                          'file', '下载插件', 'office 文档 表格 预览 转换 pdf 重算')
 _DISCOVERY = (
-    ('可选扩展', (_HARNESS, _MODELS, _MEDIA, _COMFY_MEDIA, _OFFICE_PREVIEW)),
+    ('可选扩展', (_HARNESS, _MEDIA, _COMFY_MEDIA, _OFFICE_PREVIEW)),
     ('DeepSeek Harness 官方资源', (
         _Plugin('official_plugins', 'DeepSeek Harness 插件指南', '在浏览器查看 DSH 的插件索引和安装说明。',
                 'globe', '查看官方指南', 'dsh 原生 第三方 市场 marketplace'),
@@ -75,16 +73,8 @@ class PluginCenter(tk.Frame):
         scale = display_scale(self)
         margin = round(24 * scale)
         gap = round(10 * scale)
-        hero = RoundedFrame(self, bg=C['tint'], padding=(18, 14), radius=16)
-        hero.pack(fill='x', padx=margin, pady=(gap, gap))
-        top = tk.Frame(hero.body, bg=C['tint'])
-        top.pack(fill='x')
-        Icon(top, 'grid', size=24).pack(side='left', padx=(0, gap))
-        label(top, '插件中心', size=21, bold=True).pack(side='left')
-        self._description(hero.body, '管理 Free AI 内置工具、可选扩展和外部服务。').pack(fill='x', pady=(5, 0))
-
         bar = tk.Frame(self, bg=C['bg'])
-        bar.pack(fill='x', padx=margin, pady=(0, gap))
+        bar.pack(fill='x', padx=margin, pady=(gap, gap))
         self.tabs = {}
         for key, title in _TABS.items():
             button = FlatButton(bar, title, lambda key=key: self.show_tab(key), width=78,
@@ -127,21 +117,21 @@ class PluginCenter(tk.Frame):
         elif tab == 'indexes' and self.indexes is None:
             from plugin_tools_panel import PluginIndexesPanel
             self.indexes = PluginIndexesPanel(self.app, self.content)
+        from ui_motion import show_page
+        changed = self.active_tab != tab
+        previous = getattr(self, self.active_tab) if self.active_tab in _TOOLS_TABS else self.area
+        shown = getattr(self, tab) if tab in _TOOLS_TABS else self.area
         self.active_tab = tab
         for key, button in self.tabs.items():
             button.configure(variant='selected' if key == tab else 'ghost')
-        for key in _TOOLS_TABS:
-            panel = getattr(self, key)
-            if panel is not None and key != tab:
-                panel.pack_forget()
         if tab in _TOOLS_TABS:
             self.search.pack_forget()
-            self.area.pack_forget()
-            getattr(self, tab).pack(fill='both', expand=True)
         else:
             self.search.pack(side='right', padx=(6, 0))
-            self.area.pack(fill='both', expand=True)
+        show_page(shown, previous if previous.winfo_manager() else None)
         self.refresh()
+        if previous is shown and changed:
+            self.area.settle()
 
     def refresh(self):
         if self.active_tab in _TOOLS_TABS:
@@ -175,16 +165,16 @@ class PluginCenter(tk.Frame):
         packages = getattr(self.app, 'package_rows', {})
         installed = {key: package for key, package in packages.items() if package.get('installed')}
         model_count = sum(package.get('kind') == 'model' for package in installed.values())
-        if model_count:
-            downloaded.append(_Plugin('models', '本机聊天模型', f'已有 {model_count} 个可用的本机聊天模型。',
-                                      _MODELS.icon, '管理模型', _MODELS.keywords))
+        models = _Plugin(_MODELS.key, _MODELS.title, f'已有 {model_count} 个本机模型。查找、下载或切换模型。',
+                         _MODELS.icon, '管理模型', _MODELS.keywords) if model_count else _MODELS
         media = '、'.join(name for key, name in (
             ('vision', '看图'), ('speech-model', '语音识别'), ('image-model', '图片生成'),
         ) if key in installed)
         if media:
             downloaded.append(_Plugin('media', _MEDIA.title, f'已下载 {media}。',
                                       _MEDIA.icon, '管理媒体扩展', _MEDIA.keywords))
-        return (*_BUILT_INS, ('已下载的扩展', tuple(downloaded))) if downloaded else _BUILT_INS
+        groups = (*_BUILT_INS, ('模型管理', (models,)))
+        return (*groups, ('已下载的扩展', tuple(downloaded))) if downloaded else groups
 
     def _render_catalog(self, *_):
         tab = self.active_tab

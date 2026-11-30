@@ -56,7 +56,8 @@ class TrainerStudioTests(unittest.TestCase):
         self.errors = []
         self.root.report_callback_exception = lambda kind, error, trace: self.errors.append(error)
         self.resize(1550, 910)
-        self.assertEqual(self.app.status.get(), '先选择训练模型，再检查练习题。')
+        self.assertFalse(self.app.footer.winfo_viewable())
+        self.assertFalse(self.app.log_card.winfo_viewable())
         self.submit.assert_not_called()
         return self.app
 
@@ -113,6 +114,10 @@ class TrainerStudioTests(unittest.TestCase):
         self.assertEqual(app.studio_step_index, 2)
         canvas = app.train_scroll.canvas
         self.assertGreater(canvas.yview()[0], 0)
+        self.assertFalse(app.start_button.winfo_viewable())
+        app.trainer_model.set('legacy-training-model')
+        app.refresh_studio(tools_ready=True, model_ready=True)
+        self.root.update()
         offset = app.start_button.winfo_rooty() - app.train_scroll.body.winfo_rooty()
         canvas.yview_moveto(max(0, offset - 8) / app.train_scroll.body.winfo_height())
         self.root.update()
@@ -121,7 +126,6 @@ class TrainerStudioTests(unittest.TestCase):
         self.assertGreaterEqual(app.start_button.winfo_rooty(), canvas.winfo_rooty())
         self.assertLessEqual(app.start_button.winfo_rooty() + app.start_button.winfo_height(),
                              canvas.winfo_rooty() + canvas.winfo_height())
-        app.start_button.invoke()
         self.assertFalse(app.busy)
         self.submit.assert_not_called()
         self.assertEqual(self.errors, [])
@@ -159,6 +163,13 @@ class TrainerStudioTests(unittest.TestCase):
         self.assertEqual(app.page_index, 0)
         self.assertEqual(app.studio_checks['model'].cget('text'), '待下载')
         self.assertEqual(app.studio_checks['data'].cget('text'), '待检查')
+        self.assertFalse(app.use_model_button.winfo_viewable())
+        with patch.object(app, 'model_ready', return_value=True):
+            app.refresh_setup()
+            self.root.update()
+            self.assertFalse(app.model_button.winfo_viewable())
+            self.assertTrue(app.use_model_button.winfo_viewable())
+        app.refresh_setup()
         app.checked_dataset = app.dataset.get()
         app.refresh_studio()
         self.assertEqual(app.studio_checks['data'].cget('text'), '已检查')

@@ -74,11 +74,14 @@ class AIIdentityPanel(Popover):
         self._schedule_fit()
 
     def show_identities(self):
+        was_editing = self.editor.winfo_ismapped()
         self.editor.pack_forget()
         self.notice.set('')
         self.browse.pack(fill='x')
         self.finish()
         self.scroll.canvas.yview_moveto(0)
+        if was_editing:
+            self.scroll.settle(dy=-6)
         self._schedule_fit()
 
     def show_editor(self):
@@ -87,6 +90,7 @@ class AIIdentityPanel(Popover):
         self.editor.pack(fill='x')
         self.finish()
         self.scroll.canvas.yview_moveto(0)
+        self.scroll.settle(dy=6)
         self._schedule_fit()
         self.name_input.focus_set()
 

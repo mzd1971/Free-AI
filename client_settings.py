@@ -105,17 +105,21 @@ class SettingsPanel(tk.Frame):
             self.app.project.allow_write.trace_remove('write', self._file_permission_trace)
 
     def select_category(self, category):
+        changed = category != self.category or bool(self.query.get())
         self.category = category
         if self.query.get():
             self.query.set('')
         else:
             self.render()
+        if changed:
+            self.app.settings_area.settle()
 
     def toggle_navigation(self):
         if self.navigation.winfo_manager():
             self.navigation.pack_forget()
         else:
             self.navigation.pack(side='left', fill='y', padx=(0, 24), before=self.app.settings_area)
+        self.app.settings_area.settle(dx=10 if self.navigation.winfo_manager() else -10, dy=0)
 
     def render(self, *_):
         terms = self.query.get().casefold().strip().split()

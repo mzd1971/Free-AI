@@ -73,6 +73,8 @@ class NativeClockScenario(unittest.TestCase):
                     for message in ('今天几号', '搜索今天的日期'):
                         with self.subTest(message=message):
                             app.input.insert('1.0', message)
+                            root.update()
+                            self.assertEqual(app.send_button.cget('state'), 'normal')
                             app.send_button.invoke()
                             wait_for_reply()
                             answer = app.last_answer
@@ -80,7 +82,8 @@ class NativeClockScenario(unittest.TestCase):
                             self.assertIn('本机系统时钟（UTC+08:00）', answer)
                             self.assertNotIn('2023', answer)
                             self.assertIn(answer, app.transcript.get('1.0', 'end-1c'))
-                            self.assertIn('已保存', app.chat_hint.get())
+                            self.assertFalse(app.hint_label.winfo_viewable())
+                            self.assertFalse(app.footer.winfo_viewable())
                             self.assertEqual(app.input.get('1.0', 'end-1c'), '')
                             expected_history.extend([
                                 {'role': 'user', 'content': message},

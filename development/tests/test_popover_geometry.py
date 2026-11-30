@@ -29,6 +29,7 @@ class PopoverGeometryTests(unittest.TestCase):
 
     def test_fit_keeps_popover_inside_negative_monitor_bounds(self):
         panel = Mock()
+        panel._fade_on_fit = False
         panel._bounds = (-1588, -138, -512, 618, 480)
         panel.scroll.winfo_height.return_value = 700
         panel._chrome_height.return_value = 70

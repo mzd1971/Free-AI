@@ -5,6 +5,7 @@ from tkinter import ttk
 
 from app_state import REASONING_LIMIT
 from ui_kit import COLORS as C, FlatButton, background, label, ui_font
+from ui_motion import settle_packed
 
 
 class ReasoningPanel(tk.Frame):
@@ -78,6 +79,8 @@ class ReasoningPanel(tk.Frame):
         self.expanded = not self.expanded
         self._cancel_flush()
         self._flush()
+        if self._has_content:
+            settle_packed(self._body if self.expanded else self._header)
 
     def _cancel_flush(self, _event=None):
         if self._pending is not None:

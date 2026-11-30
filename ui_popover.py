@@ -3,6 +3,7 @@ import sys
 import tkinter as tk
 
 from ui_kit import COLORS as C, FlatButton, RoundedFrame, ScrollArea, display_scale, label, rounded, _paint_button_icon
+from ui_motion import fade_window, motion_enabled, stop_motion, window_alpha
 
 
 def _monitor_work_area(owner):
@@ -48,7 +49,7 @@ def _absolute_geometry(width, height, x, y):
 
 
 class Popover(tk.Toplevel):
-    def __init__(self, owner, title, subtitle='', icon='grid', width=480):
+    def __init__(self, owner, title, subtitle='', icon='grid', width=480, *, compact=False):
         self.owner = owner
         super().__init__(owner, bg=C['surface'])
         self.withdraw()
@@ -58,30 +59,37 @@ class Popover(tk.Toplevel):
         self._bindings = []
         self._focus_job = self._placement_job = None
         self._anchor = self._previous_focus = None
+        self._fade_on_fit = False
+        self._focus_entered = False
         self._scale = display_scale(self)
         self._width = width
-        self.shell = RoundedFrame(self, radius=20, padding=(16, 14))
+        self._vertical_padding = 9 if compact else 14
+        self.shell = RoundedFrame(self, radius=13 if compact else 20,
+                                  padding=(10 if compact else 16, self._vertical_padding))
         self.shell.pack(fill='both', expand=True)
         self.header = header = tk.Frame(self.shell.body, bg=C['surface'])
         header.pack(fill='x')
-        self.badge(header, icon).pack(side='left', padx=(0, self.px(10)))
+        if not compact:
+            self.badge(header, icon).pack(side='left', padx=(0, self.px(10)))
         title_box = tk.Frame(header, bg=C['surface'])
         title_box.pack(side='left', fill='x', expand=True)
-        self.title_label = label(title_box, title, size=14, bold=True)
+        self.title_label = label(title_box, title, size=11 if compact else 14, bold=True)
         self.title_label.pack(anchor='w')
         self.subtitle = label(title_box, subtitle, size=9, color=C['muted'])
-        self.subtitle.pack(anchor='w', pady=(self.px(2), 0))
-        self.close_button = FlatButton(header, '', lambda: self.close(restore_focus=True),
+        if not compact:
+            self.subtitle.pack(anchor='w', pady=(self.px(2), 0))
+        self.close_button = FlatButton(header, '', self.dismiss,
                                        icon='close', variant='ghost', width=30, height=30, font_size=10)
         self.close_button.pack(side='right', anchor='n')
         self.scroll = ScrollArea(self.shell.body, bg=C['surface'], scrollbar=True)
-        self.scroll.pack(fill='both', expand=True, pady=(self.px(14), 0))
+        self.scroll.pack(fill='both', expand=True, pady=(self.px(4 if compact else 14), 0))
         self.body = self.scroll.body
-        self.bind('<Escape>', lambda event: self.close(restore_focus=True))
+        self.bind('<Escape>', self.dismiss)
+        self.bind('<FocusIn>', self._focus_entered_popup)
         self.bind('<FocusOut>', self._schedule_focus_check)
         self.bind('<Map>', self._schedule_fit)
         self.body.bind('<Configure>', self._schedule_fit, add='+')
-        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.protocol('WM_DELETE_WINDOW', self.dismiss)
 
     def px(self, value):
         return round(value * self._scale)
@@ -98,7 +106,7 @@ class Popover(tk.Toplevel):
 
     def open(self, anchor):
         if self.opened:
-            self.close(restore_focus=True)
+            self.dismiss()
             return
         if not self.owner.winfo_viewable():
             return
@@ -109,16 +117,24 @@ class Popover(tk.Toplevel):
         previous = getattr(self.owner, '_free_ai_popover', None)
         if previous is not None and previous is not self:
             previous.close()
+        reopening = previous is self
+        if reopening:
+            stop_motion(self)
+            self._hide()
         self._anchor = anchor
-        self._previous_focus = self.owner.focus_get()
+        if not reopening:
+            self._previous_focus = self.owner.focus_get()
         left, top, right, bottom = bounds
         width = min(self.px(self._width), right - left)
         self._bounds = (left, top, right, bottom, width)
-        self.geometry(_absolute_geometry(width, bottom - top, left, top))
         self.attributes('-topmost', self.owner.attributes('-topmost'))
         self.opened = True
         self.owner._free_ai_popover = self
         self._owner_geometry = owner_geometry
+        self._focus_entered = False
+        self._fit()
+        self._fade_on_fit = motion_enabled()
+        window_alpha(self, 0.0 if self._fade_on_fit else 1.0)
         self.deiconify()
         self.scroll.canvas.yview_moveto(0)
         self._schedule_fit()
@@ -139,7 +155,7 @@ class Popover(tk.Toplevel):
 
     def _chrome_height(self):
         # Use requested sizes, not transient WM/child heights while resize events settle.
-        height = self.px(28)
+        height = 2 * self.px(self._vertical_padding)
         for child in self.shell.body.pack_slaves():
             padding = child.pack_info().get('pady', 0)
             values = padding if isinstance(padding, (tuple, list)) else self.tk.splitlist(str(padding))
@@ -151,7 +167,7 @@ class Popover(tk.Toplevel):
 
     def _fit(self):
         self._placement_job = None
-        if not self.opened or self.scroll.winfo_height() <= 1:
+        if not self.opened:
             return
         left, top, right, bottom, width = self._bounds
         height = min(bottom - top, self._chrome_height() + self.body.winfo_reqheight())
@@ -162,31 +178,48 @@ class Popover(tk.Toplevel):
         geometry = _absolute_geometry(width, height, x, y)
         if geometry != self.geometry():
             self.geometry(geometry)
+        if self._fade_on_fit:
+            self._fade_on_fit = False
+            fade_window(self, .62, 1.0)
 
     def _outside_click(self, event):
         if self.opened and event.widget is not self._anchor:
-            self.close()
+            self.close(fade=True)
 
     def _owner_changed(self, event):
         if event.widget is self.owner and (event.type == tk.EventType.Unmap or self._geometry_of_owner() != self._owner_geometry):
             self.close()
 
     def _schedule_focus_check(self, event):
-        if self.opened and self._focus_job is None:
+        if self.opened and self._focus_entered and self._focus_job is None:
             self._focus_job = self.after_idle(self._check_focus)
 
-    def _check_focus(self):
+    def _focus_entered_popup(self, _event):
+        if self.opened:
+            self._focus_entered = True
+
+    def _check_focus(self, retry_empty=True):
         self._focus_job = None
-        focus = self.focus_get()
-        # The anchor takes focus on mouse-down and toggles us on mouse-up.
-        # Keep the panel open between those events so a second click closes it.
-        if focus is self._anchor:
+        # Ttk creates combobox popdowns in Tcl, without a Python widget object.
+        focus = str(self.tk.call('focus'))
+        if focus in (str(self._anchor), str(self)) or focus.startswith(str(self) + '.'):
             return
-        if self.opened and (focus is None or focus.winfo_toplevel() is not self):
+        if self.opened:
+            if not focus and retry_empty:
+                # Windows may briefly report no focus while transferring between popovers.
+                self._focus_job = self.after(40, self._check_focus, False)
+                return
             self.close()
 
-    def close(self, restore_focus=False):
+    def dismiss(self, event=None):
+        if self.opened:
+            self.close(restore_focus=True, fade=True)
+        return 'break'
+
+    def close(self, restore_focus=False, *, fade=False):
+        fade = fade and self.opened and self.winfo_viewable() and not self._fade_on_fit
         self.opened = False
+        self._fade_on_fit = False
         for name in ('_placement_job', '_focus_job'):
             job = getattr(self, name)
             if job is not None:
@@ -195,16 +228,23 @@ class Popover(tk.Toplevel):
         for event, binding in self._bindings:
             self.owner.unbind(event, binding)
         self._bindings.clear()
-        if getattr(self.owner, '_free_ai_popover', None) is self:
-            self.owner._free_ai_popover = None
-        self.withdraw()
         if restore_focus:
             focus = self._previous_focus
             if focus is None or not focus.winfo_exists():
                 focus = self._anchor
             if focus is not None and focus.winfo_exists():
                 focus.focus_set()
+        if fade:
+            fade_window(self, None, .24, duration=110, finish=self._hide)
+        else:
+            stop_motion(self)
+            self._hide()
         return 'break'
+
+    def _hide(self):
+        if getattr(self.owner, '_free_ai_popover', None) is self:
+            self.owner._free_ai_popover = None
+        self.withdraw()
 
     def destroy(self):
         self.close()

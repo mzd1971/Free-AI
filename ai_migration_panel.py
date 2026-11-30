@@ -8,6 +8,7 @@ from tkinter import filedialog
 
 import ai_migration
 from ui_kit import COLORS as C, FlatButton, Icon, RoundedFrame, ScrollArea, display_scale, label
+from ui_motion import dismiss_dialog, show_dialog
 from ui_popover import _absolute_geometry, _monitor_work_area
 
 
@@ -22,8 +23,8 @@ class AIMigrationDialog(tk.Toplevel):
         self.withdraw()
         self.title('迁移 AI')
         self.transient(app.root)
-        self.protocol('WM_DELETE_WINDOW', self.close)
-        self.bind('<Escape>', self.close)
+        self.protocol('WM_DELETE_WINDOW', self.dismiss)
+        self.bind('<Escape>', self.dismiss)
         self.app = app
         self.export_ai = app.ai_id
         self.export_name = ''
@@ -38,9 +39,9 @@ class AIMigrationDialog(tk.Toplevel):
         label(content, '迁移一个 AI', size=16, bold=True).pack(anchor='w')
         modes = tk.Frame(content, bg=C['surface'])
         modes.pack(fill='x', pady=(self.px(12), self.px(10)))
-        self.export_mode = FlatButton(modes, '导出当前 AI', self.show_export, height=34, font_size=11)
+        self.export_mode = FlatButton(modes, '导出当前 AI', lambda: self.switch_mode(self.show_export), height=34, font_size=11)
         self.export_mode.pack(side='left', padx=(0, self.px(6)))
-        self.import_mode = FlatButton(modes, '从文件导入', self.show_import, height=34, font_size=11)
+        self.import_mode = FlatButton(modes, '从文件导入', lambda: self.switch_mode(self.show_import), height=34, font_size=11)
         self.import_mode.pack(side='left')
 
         footer = tk.Frame(content, bg=C['surface'])
@@ -48,7 +49,7 @@ class AIMigrationDialog(tk.Toplevel):
         self.wrap(footer, textvariable=self.notice, color=C['accent']).pack(fill='x', pady=(0, self.px(6)))
         self.action = FlatButton(footer, '保存迁移包', variant='primary', height=36, font_size=11)
         self.action.pack(side='right')
-        self.close_button = FlatButton(footer, '关闭', self.close, variant='ghost', height=36, font_size=11)
+        self.close_button = FlatButton(footer, '关闭', self.dismiss, variant='ghost', height=36, font_size=11)
         self.close_button.pack(side='right', padx=(0, self.px(6)))
 
         self.scroll = ScrollArea(content, bg=C['surface'], scrollbar=True)
@@ -64,7 +65,7 @@ class AIMigrationDialog(tk.Toplevel):
         self.geometry(_absolute_geometry(width, height, x, y))
         self.minsize(min(width, self.px(380)), min(height, self.px(300)))
         self.show_export()
-        self.deiconify()
+        show_dialog(self)
         self.grab_set()
         self.export_mode.focus_set()
 
@@ -81,6 +82,10 @@ class AIMigrationDialog(tk.Toplevel):
         for child in self.body.winfo_children():
             child.destroy()
         self.scroll.canvas.yview_moveto(0)
+
+    def switch_mode(self, show):
+        show()
+        self.scroll.settle()
 
     def show_export(self):
         self.bundle = None
@@ -263,6 +268,9 @@ class AIMigrationDialog(tk.Toplevel):
         verb = '已打开' if self.imported['already_imported'] else '已导入'
         self.app.status.set(f'{verb} {self.app.ai_profile["name"]}。')
         self.close()
+
+    def dismiss(self, event=None):
+        return dismiss_dialog(self, self.close)
 
     def close(self, event=None):
         self.grab_release()

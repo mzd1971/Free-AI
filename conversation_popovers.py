@@ -28,10 +28,12 @@ class ActionOption:
 class ActionRow(RoundedFrame):
     """A single focusable target, including its icon, text and status."""
 
-    def __init__(self, parent, option, activate, px):
-        super().__init__(parent, radius=11, padding=(9, 7), border=C['card_border'],
+    def __init__(self, parent, option, activate, px, *, compact=False):
+        super().__init__(parent, radius=8 if compact else 11,
+                         padding=(8, 5) if compact else (9, 7),
+                         border=C['surface'] if compact else C['card_border'],
                          takefocus=option.enabled)
-        self.option, self._activate = option, activate
+        self.option, self._activate, self._compact = option, activate, compact
         self._hovered = False
         cursor = 'hand2' if option.enabled else 'arrow'
         muted = C['muted'] if option.enabled else C['disabled_fg']
@@ -40,7 +42,7 @@ class ActionRow(RoundedFrame):
         tile = tk.Frame(self.body, bg=C['tint'] if option.enabled else C['disabled_bg'])
         tile.grid(row=0, column=0, padx=(0, px(9)), sticky='n')
         icon = Icon(tile, option.icon, size=18, color=C['accent'] if option.enabled else muted)
-        icon.pack(padx=px(7), pady=px(7))
+        icon.pack(padx=px(0 if compact else 7), pady=px(3 if compact else 7))
 
         words = tk.Frame(self.body)
         words.grid(row=0, column=1, sticky='ew')
@@ -55,7 +57,14 @@ class ActionRow(RoundedFrame):
         state = tk.Frame(self.body)
         state.grid(row=0, column=2, padx=(px(7), 0), sticky='e')
         self._background_widgets = [self.body, words, title, description, state]
-        if option.selected:
+        if compact:
+            self._background_widgets.extend((tile, icon))
+            self.body.columnconfigure(2, minsize=px(21))
+            if option.selected:
+                check = Icon(state, 'check', size=15, color=C['accent'])
+                check.pack(anchor='e')
+                self._background_widgets.append(check)
+        elif option.selected:
             selected = label(state, '当前使用', size=9, bold=True, color=C['selection_fg'], padx=px(5), pady=px(2))
             selected.configure(bg=C['selection_bg'])
             selected.pack(anchor='e')
@@ -104,7 +113,8 @@ class ActionRow(RoundedFrame):
         focused = self.focus_get() is self
         self.color = (C.get('selected_bg', C['tint']) if self.option.selected else
                       C['hover'] if self._hovered else C['surface'])
-        self.border = C['focus'] if focused or self.option.selected else C['card_border']
+        self.border = (C['focus'] if focused or (self.option.selected and not self._compact)
+                       else self.color if self._compact else C['card_border'])
         for widget in self._background_widgets:
             widget.configure(bg=self.color)
         self.draw()
@@ -159,15 +169,28 @@ class ContextUsagePopover(Popover):
 
 
 class ActionPopover(Popover):
-    def __init__(self, owner, title, sections, *, subtitle='', icon='grid', search='', width=480):
+    def __init__(self, owner, title, sections, *, subtitle='', icon='grid', search='', width=480,
+                 empty_message='没有匹配的选项', footer_actions=()):
         super().__init__(owner, title, subtitle=subtitle, icon=icon, width=width)
         self.sections = sections
+        self.empty_message = empty_message
         self.query = self.search_entry = None
         if search:
             self._build_search(search)
         self.results = tk.Frame(self.body, bg=C['surface'])
         self.results.pack(fill='x')
         self.rows = {}
+        self.footer_buttons = {}
+        if footer_actions:
+            footer = tk.Frame(self.shell.body, bg=C['surface'])
+            footer.pack(side='bottom', fill='x', before=self.scroll, pady=(self.px(8), 0))
+            ttk.Separator(footer).pack(fill='x', pady=(0, self.px(6)))
+            for key, title, icon, command, enabled in footer_actions:
+                button = FlatButton(footer, title, lambda action=command: self._run_footer(action),
+                                    icon=icon, height=33, font_size=10, variant='secondary',
+                                    state='normal' if enabled else 'disabled')
+                button.pack(side='left', padx=(0, self.px(5)))
+                self.footer_buttons[key] = button
         self._render_options()
         self.finish()
         self._query_trace = self.query.trace_add('write', self._filter) if self.query is not None else None
@@ -242,7 +265,7 @@ class ActionPopover(Popover):
                 row.bind('<FocusIn>', self._reveal_row, add='+')
                 self.rows[option.key] = row
         if not self.rows:
-            label(self.results, '没有匹配的选项', size=10, color=C['muted']).pack(pady=self.px(18))
+            label(self.results, self.empty_message, size=10, color=C['muted']).pack(pady=self.px(18))
 
     @staticmethod
     def _matches(option, terms):
@@ -262,6 +285,10 @@ class ActionPopover(Popover):
         elif bottom > viewport_top + viewport_height:
             canvas.yview_moveto((bottom - viewport_height) / max(1, self.body.winfo_reqheight()))
 
+    def _run_footer(self, command):
+        query = self.query.get().strip() if self.query is not None else ''
+        return self._run(lambda: command(query))
+
     def _run(self, command):
         if self.opened:
             self.close(restore_focus=True)
@@ -270,27 +297,17 @@ class ActionPopover(Popover):
 
 def model_options(app):
     app.manager.refresh_trained_models()
-    profile = app.api_settings.public()
-    idle = not app.busy
-    api = ActionOption('api', '联网 API', '服务商模型 · ' + profile['model'], 'globe', app.enable_api,
-                       status='已配置' if profile.get('key_available') else '待配置',
-                       selected=app.backend == 'api', enabled=idle)
-    configure = ActionOption('api-settings', '配置 API 连接', '设置服务商、模型名和密钥。',
-                             'settings', app.show_api_settings)
     models = []
     for spec in chat_models(app.manager.catalog):
         identity = spec['id']
-        ready = app.manager.ready(identity)
-        status = '已下载' if ready else '文件待检查' if spec.get('local_training') else '未下载'
-        command = (lambda i=identity: app.enable_model(i)) if ready else lambda: app.show_capabilities('models')
-        models.append(ActionOption(identity, model_name(app.manager.catalog, identity),
-                                   spec.get('description') or '通过本机模型处理对话。',
-                                   'grid' if ready else 'download', command, status=status,
-                                   selected=app.backend == 'local' and identity == app.selected_model,
-                                   enabled=idle or not ready))
-    catalog = ActionOption('model-catalog', '查看全部模型与下载大小', '在能力中心比较模型并管理下载。',
-                           'folder', lambda: app.show_capabilities('models'))
-    return (('联网服务', (api, configure)), ('本机模型', models), ('', (catalog,)))
+        if not app.manager.ready(identity):
+            continue
+        models.append(ActionOption(
+            identity, model_name(app.manager.catalog, identity),
+            spec.get('description', ''), 'grid', lambda model=identity: app.enable_model(model),
+            selected=app.backend == 'local' and identity == app.selected_model, enabled=not app.busy,
+        ))
+    return (('已下载', models),)
 
 
 def skill_options(app):
@@ -307,18 +324,7 @@ def skill_options(app):
                               status='需要模型' if uses_model else '无需模型',
                               selected=app.skill.get() == identity, enabled=not app.busy)
         (prompts if uses_model else tools).append(option)
-    details = ActionOption('skill-details', '查看技能说明', '浏览技能的用途和输入要求。', 'book',
-                           lambda: app.show_capabilities('skills'))
-    return (('模型技能', prompts), ('本机工具', tools), ('', (details,)))
-
-
-def toolbox_options(app):
-    training = getattr(app, 'trainer', None)
-    return (('', (
-        ActionOption('models', '模型与扩展', '查找、下载和管理模型。', 'grid', app.show_capabilities),
-        ActionOption('training', '训练工作台', '训练模型、查看训练记录和经验。', 'sparkle', app.open_training,
-                     status='训练中' if training is not None and training.busy else ''),
-    )),)
+    return (('模型技能', prompts), ('本机工具', tools))
 
 
 def attachment_options(app):
@@ -343,24 +349,26 @@ def attachment_options(app):
     )
     files = [(key, title, Path(path).name) for key, title, path in
              (('image_path', '图片', app.image_path), ('skill_file', 'CSV', app.skill_file)) if path]
-    remove = [ActionOption('clear', '移除已选文件', '、'.join(name for _, _, name in files),
-                           'trash', app.clear_attachments, enabled=idle)] if files else []
-    if len(files) > 1:
-        remove.extend(ActionOption('remove-' + key, '仅移除' + title, name, 'trash',
-                                   lambda key=key: app._remove_draft_attachment(key), enabled=idle)
-                      for key, title, name in files)
+    remove = [ActionOption('remove-' + key, '仅移除' + title, name, 'trash',
+                           lambda key=key: app._remove_draft_attachment(key), enabled=idle)
+              for key, title, name in files] if len(files) > 1 else []
     return (('添加到草稿', add), ('音频与图片', media), ('已选文件', remove))
 
 
 def answer_options(app):
+    from answer_review import notes_directory
     from deliverables_panel import open_recent
+    from paths import ARTIFACTS
 
     idle = not app.busy
     selection = [ActionOption('context', '对话长度', '选择对话与资料可以使用的上下文长度。', 'book',
                               lambda: app.context_menu(app.more_button), status=app.context.get().split(' · ')[0],
-                              enabled=idle),
-                 ActionOption('deliverables', '交付文件', '查看文件、验证记录和来源对话。', 'file',
-                              lambda: open_recent(app), enabled=idle)]
+                              enabled=idle)]
+    if app._session_context_usage.get(app.session_id) is not None:
+        selection.append(ActionOption('usage', '上下文用量', '查看当前对话最近一次请求使用的容量。', 'book',
+                                      app.show_context_usage))
+    selection.append(ActionOption('deliverables', '交付文件', '查看文件、验证记录和来源对话。', 'file',
+                                  lambda: open_recent(app), enabled=idle))
     if not app.project.enabled.get():
         selection.append(ActionOption('skill', '选择技能', '切换任务用途或本机小工具。', 'sparkle',
                                       lambda: app.skill_menu(app.more_button), enabled=idle))
@@ -370,17 +378,20 @@ def answer_options(app):
         ('save', '保存回答', '将最近一次回答保存为 Markdown 或文本。', 'save', app.export_answer),
         ('export-office', '导出为 Office 文件', '把回答另存为 Word、Excel 或 PowerPoint。', 'file', app.export_office),
         ('read', '读给我听', '用系统语音朗读最近一次回答。', 'volume', app.read_aloud),
-        ('correct', '纠正这次回答', '为最近一次回答提交本机反馈。', 'edit', app.open_epistemology),
     )] if app.last_answer else []
+    if app.last_answer and app.last_episode:
+        answer.append(ActionOption('correct', '纠正这次回答', '为最近一次回答提交本机反馈。',
+                                   'edit', app.open_epistemology, enabled=idle))
     if not app.project.enabled.get():
-        answer.extend((
-            ActionOption('review-answer', '复盘后再答', '重新分析当前输入或上一问，重点回应这次的要求。',
-                         'sparkle', app.review_current_answer, enabled=idle),
-            ActionOption('review-method', '编辑思考.md', '设置当前 AI 的本地复盘方法。',
-                         'edit', app.open_review_file),
-            ActionOption('review-log', '查看思考过程.md', '查看当前 AI 的复盘原因和结果。',
-                         'file', lambda: app.open_review_file(log=True)),
-        ))
+        if app._model_available and app.can_review_answer() and (
+                app.input.get('1.0', 'end-1c').strip() or any(row['role'] == 'user' for row in app.history)):
+            answer.append(ActionOption('review-answer', '复盘后再答', '重新分析当前输入或上一问。',
+                                       'sparkle', app.review_current_answer))
+        answer.append(ActionOption('review-method', '编辑思考.md', '设置当前 AI 的本地复盘方法。',
+                                   'edit', app.open_review_file))
+        if (notes_directory(ARTIFACTS, app.ai_id) / '思考过程.md').is_file():
+            answer.append(ActionOption('review-log', '查看思考过程.md', '查看复盘原因和结果。',
+                                       'file', lambda: app.open_review_file(log=True)))
     if app.last_tool_result:
         answer.append(ActionOption('execution', '查看实际执行记录', '查看工具完成的操作和结果。', 'checklist',
                                    lambda: app.show_details('实际执行记录', app.last_tool_result)))

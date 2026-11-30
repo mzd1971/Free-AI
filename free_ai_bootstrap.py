@@ -79,7 +79,9 @@ def self_test(trainer=False):
                 report.update(api_default_unselected=True, api_startup_offline=True)
                 app.input.insert('1.0', '缺少模型时保留草稿')
                 app.send_chat()
-                assert app.current_page == 1
+                assert app.current_page == 0
+                assert app.model_button.cget('text') == '未选模型 · 设置'
+                assert app.send_button.cget('state') == 'disabled'
                 assert app.input.get('1.0', 'end').strip() == '缺少模型时保留草稿'
                 assert app.project.assistant_enabled.get()
                 # Keep the streaming/cancel smoke on the plain generator. The

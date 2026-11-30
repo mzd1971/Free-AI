@@ -2,7 +2,9 @@
 
 import tkinter as tk
 
-from ui_kit import COLORS as C, background, display_scale, label, rounded
+from ui_kit import COLORS as C, background, display_scale, label
+from ui_motion import animate, stop_motion
+from ui_vectors import switch_image
 
 
 class SwitchRow(tk.Frame):
@@ -17,6 +19,7 @@ class SwitchRow(tk.Frame):
         self._wraplength = 0
         self._key = None
         self._mouse_pressed = False
+        self._thumb = None
         scale = display_scale(self)
 
         self._labels = tk.Frame(self, bg=color, bd=0)
@@ -52,7 +55,14 @@ class SwitchRow(tk.Frame):
         if self._trace is not None:
             self._variable.trace_remove('write', self._trace)
         self._variable = variable
-        self._trace = variable.trace_add('write', self._draw)
+        self._trace = variable.trace_add('write', self._variable_changed)
+        stop_motion(self)
+        self._thumb = None
+
+    def _variable_changed(self, *_):
+        stop_motion(self)
+        self._thumb = None
+        self._draw()
 
     def _set_wrap(self, width):
         width = min(width, self._wraplength) if self._wraplength else width
@@ -109,17 +119,9 @@ class SwitchRow(tk.Frame):
             track_fill = C['accent'] if active else C['line']
         else:
             track_fill = C['primary_bg'] if active else '#b6c1d0'
-        center = height / 2
-        left, right = 15 * scale, width - 15 * scale
-        canvas.create_line(left, center, right, center, width=22 * scale, capstyle='round',
-                           fill=track_fill, tags='track')
-        knob = right if active else left
-        radius = 8 * scale
-        canvas.create_oval(knob - radius, center - radius, knob + radius, center + radius,
-                           fill='#ffffff', outline='', tags='thumb')
-        if self.focus_get() is self and not disabled:
-            rounded(canvas, 1, 1, width - 2, height - 2, height / 2,
-                    fill='', outline=C['focus'], width=1, tags='focus')
+        focus_color = C['focus'] if not disabled and self.focus_get() is self else None
+        image = switch_image(canvas, width, height, track_fill, active, focus_color, thumb=self._thumb)
+        canvas.create_image(0, 0, image=image, anchor='nw', tags='switch')
 
     def _update_style(self):
         disabled = self._state == 'disabled'
@@ -147,6 +149,8 @@ class SwitchRow(tk.Frame):
             self._state = state
             if state == 'disabled':
                 self._key, self._mouse_pressed = None, False
+                stop_motion(self)
+                self._thumb = None
         if 'text' in options:
             self._title.configure(text=options.pop('text'))
         if 'description' in options:
@@ -185,7 +189,16 @@ class SwitchRow(tk.Frame):
     def invoke(self):
         if self._state == 'disabled':
             return None
-        self._variable.set(not self._variable.get())
+        active = self._variable.get()
+        start = self._thumb if self._thumb is not None else (35 if active else 15)
+        end = 15 if active else 35
+        self._variable.set(not active)
+
+        def draw(progress):
+            self._thumb = None if progress == 1.0 else round(start + (end - start) * progress)
+            self._draw()
+
+        animate(self, draw, duration=120)
         if self._command is not None:
             return self._command()
         return None

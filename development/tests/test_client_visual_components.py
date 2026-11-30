@@ -7,6 +7,7 @@ from ui_kit import (
     CLIENT_LIGHT_COLORS, COLORS, FlatButton, RoundedFrame,
     display_scale, set_text_size, setup_theme, text_scale, ui_font,
 )
+from ui_vectors import _symbols, icon_image
 
 
 class ClientVisualComponentTests(unittest.TestCase):
@@ -23,10 +24,7 @@ class ClientVisualComponentTests(unittest.TestCase):
 
     def test_each_icon_draws_inside_an_icon_only_button(self):
         root = self.create_root()
-        names = (
-            'sidebar', 'plus', 'folder', 'grid', 'sparkle', 'memory', 'settings',
-            'chevron_down', 'more', 'arrow_up', 'stop', 'copy', 'panel',
-        )
+        names = tuple(_symbols())
         button = FlatButton(root, width=34, height=34, font_size=11, icon='plus')
         button.pack()
         root.update()
@@ -85,8 +83,10 @@ class ClientVisualComponentTests(unittest.TestCase):
                 button.config({'state': 'disabled', 'icon': 'stop'})
                 self.assertEqual(button.cget('state'), 'disabled')
                 self.assertEqual(button.cget('icon'), 'stop')
-                for item in button.find_withtag('button-icon'):
-                    self.assertEqual(button.itemcget(item, 'fill'), COLORS['disabled_fg'])
+                icon, = button.find_withtag('button-icon')
+                self.assertEqual(button.type(icon), 'image')
+                expected = icon_image(button, 'stop', button._icon_size(), COLORS['disabled_fg'])
+                self.assertEqual(button.itemcget(icon, 'image'), str(expected))
                 self.assertIsNone(button.invoke())
 
     def test_layout_scale_keeps_pixel_dimensions_and_font_points_independent(self):

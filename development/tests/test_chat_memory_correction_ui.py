@@ -49,7 +49,8 @@ def run_native_scenario(test):
         scenario.wait_for(lambda: not app.busy)
         correction_chat = app.session_id
         test.assertIn('已更新', app.sessions.messages(correction_chat)[-1]['content'])
-        test.assertEqual(app.status.get(), '记忆已更新')
+        test.assertFalse(app.footer.winfo_viewable())
+        test.assertFalse(app.hint_label.winfo_viewable())
         test.assertIn('云雀916', app.transcript.get('1.0', 'end-1c'))
         test.assertEqual(store.get(note['id'])['content'], note['content'])
         test.assertTrue(app.undo_memory_button.winfo_viewable())
@@ -64,7 +65,7 @@ def run_native_scenario(test):
         app.send_chat()
         scenario.wait_for(lambda: not app.busy)
         test.assertIn('没找到「书签柜」对应的记忆', app.last_answer)
-        test.assertEqual(app.status.get(), '未找到要更正的记忆')
+        test.assertFalse(app.hint_label.winfo_viewable())
 
         app.choose_session(correction_chat)
         scenario.update()

@@ -127,11 +127,13 @@ class ConnectorsPanel(tk.Frame):
             self.remove.pack_forget()
         self.form.pack(fill='x', pady=(8, 0), before=self.list_area)
         self.scroll.canvas.yview_moveto(0)
+        self.scroll.settle(dy=6)
         self.name_input.focus_set()
 
     def close_edit(self):
         self.form.pack_forget()
         self.editing = None
+        self.scroll.settle(dy=-6)
 
     def save_edit(self):
         if self.app.busy:

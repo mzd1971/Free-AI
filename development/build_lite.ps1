@@ -35,7 +35,7 @@ $taskRequired += @('trainer_studio.py')
 $taskRequired += @('memory_retention.py', 'typing_extensions.py', 'training_memory.py')
 $taskRequired += @('memory_retrieval_panel.py', 'memory_policy.py', 'memory_correction.py')
 $taskRequired += @('memory_routing.py', 'memory_route_runtime.py', 'local_runtime.py')
-$taskRequired += @('ui_controls.py', 'project_controls.py', 'ui_popover.py', 'conversation_popovers.py')
+$taskRequired += @('ui_controls.py', 'project_controls.py', 'ui_popover.py', 'ui_motion.py', 'conversation_popovers.py')
 $taskRequired += @('experience_judge.py', 'memory_algorithm_runtime.py', 'memory_algorithm_auto.py', 'memory_algorithm_panel.py')
 foreach ($taskName in $taskRequired) {
     if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot $taskName) -PathType Leaf)) { throw "Missing application source: $taskName" }
@@ -62,6 +62,8 @@ foreach ($taskFile in Get-ChildItem -LiteralPath $SourceRoot -File -Filter '*.py
     Copy-Item -LiteralPath $taskFile.FullName -Destination (Join-Path $taskStage $taskFile.Name)
 }
 $taskStatic = @('capability_catalog.json','使用说明.md','assets\free-ai.ico','assets\free-ai-ui.png')
+$taskStatic += @('assets\free-ai.svg', 'assets\interface-icons.svg', 'assets\lucide-LICENSE',
+    'third_party\tksvg\libtksvg.dll', 'third_party\tksvg\LICENSE.md')
 $taskStatic += @('MEMORY.md', 'DIFY_REFERENCE.md', 'AI_IDENTITIES.md')
 $taskStatic += @('third_party\office\office-win-amd64-cp311.tar.xz', 'third_party\office\THIRD_PARTY_NOTICES.txt',
     'third_party\office\wheel-lock.json', 'third_party\office\README.md')

@@ -271,13 +271,13 @@ class NativeProjectScenario(unittest.TestCase):
                 app.send_chat()
             self.assertFalse(app.busy)
             self.assertEqual(app.input.get('1.0', 'end-1c'), unsent)
-            self.assertIn('文字模型', app.status.get())
+            self.assertIn('文字模型', app.chat_hint.get())
             app.backend = 'api'
             with patch.object(app, 'make_api_client', side_effect=ValueError('fixture unavailable')):
                 app.send_chat()
             self.assertFalse(app.busy)
             self.assertEqual(app.input.get('1.0', 'end-1c'), unsent)
-            self.assertIn('API 配置', app.status.get())
+            self.assertIn('API 配置', app.chat_hint.get())
             self.assertEqual(len(app.history), message_count)
             self.assertEqual(app.sessions.project_runs(identity), runs)
 

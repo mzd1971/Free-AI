@@ -17,6 +17,7 @@ from project_controls import ProjectControls
 from project_experience import ExperienceReview, passed_check, review_draft, reviewed_text
 from project_long_task import command_identity, finish_round, goal_summary, next_round, pause_goal, recoverable, start_goal
 from ui_kit import COLORS as C, FlatButton, label, ui_font
+from ui_motion import settle_packed
 
 TITLES = {'remember_memory': '保存长期记忆', 'list_files': '查看项目', 'search_text': '搜索项目',
           'read_file': '读取文件', 'write_file': '写入文件', 'replace_text': '修改文件',
@@ -258,6 +259,7 @@ class ActivityCard:
         self.expand_button.configure(text='收起' if self.expanded else '详情',
                                      icon=None if self.expanded else 'chevron_down')
         self.resize()
+        settle_packed(self.detail if self.expanded else self.header, top=8 if self.expanded else 0, finish=self.resize)
 
     def close_review(self):
         self.review_box.pack_forget()
@@ -268,12 +270,15 @@ class ActivityCard:
             return
         if self.check_box.winfo_manager():
             self.check_box.pack_forget()
+            animated = self.check_tools
         else:
             if not self.expanded:
                 self.toggle()
             self.check_box.pack(fill='x', pady=(6, 0), after=self.check_tools)
+            animated = self.check_box
             self.check_entry.focus_set()
         self.resize()
+        settle_packed(animated, top=6 if animated is self.check_box else 0, finish=self.resize)
 
     def toggle_review(self):
         if self.assistant:
@@ -284,6 +289,7 @@ class ActivityCard:
             anchor = self.progress if self.progress.winfo_manager() else self.header
             self.detail.pack(fill='x', pady=(8, 0), after=anchor)
             self.resize()
+            settle_packed(self.detail, top=8, finish=self.resize)
             return
         if not self.result or not self.result.get('run_dir') or self.controller.active is self:
             return
@@ -311,6 +317,7 @@ class ActivityCard:
         self.review_box.pack(fill='x', pady=(6, 0), after=self.tools)
         self.review_button.configure(text='关闭改动')
         self.resize()
+        settle_packed(self.review_box, top=6, finish=self.resize)
 
     def render_review_file(self, file):
         status = {'unchanged': '最终内容与改动前相同', 'unavailable': '缺少可验证的前后版本',
@@ -851,19 +858,21 @@ class ProjectConversation:
                 hints.append(PERMISSION_HINTS[mode])
             if mode == 'automatic':
                 hints.append('文件工具限于所选项目')
-            if mode != 'readonly':
-                hints.append('文件工具修改可撤回' if self.allow_write.get() else '文件工具修改关闭')
+            if mode != 'readonly' and not self.allow_write.get():
+                hints.append('文件工具修改关闭')
             from harness_settings import load_preferences as load_execution_preferences
 
             if self.allow_web.get() and load_execution_preferences(self.app.sessions)['engine'] == 'builtin':
                 hints.append('允许联网查资料')
         else:
-            self.permissions_button.configure(text='助手工具')
+            self.permissions_button.configure(text='工具权限')
             if self.assistant_enabled.get() and self.allow_web.get():
                 hints.append('允许联网查资料')
             elif not self.assistant_enabled.get():
                 hints.append('自动使用工具关闭')
         self.app.chat_hint.set(' · '.join(hints))
+        self.app.placeholder.configure(text='描述要完成的项目任务…' if enabled else '想聊点什么？')
+        self.app._sync_send_button()
         self.menu_assistant_enabled.set(self.assistant_enabled.get())
         self.layout_bar()
         self.sync_busy()
@@ -1363,9 +1372,7 @@ class ProjectConversation:
         if local:
             from model_catalog import is_chat_model
             if not is_chat_model(app.manager.catalog, app.selected_model) or not app.manager.ready(app.selected_model):
-                if assistant:
-                    app.show_capabilities('models')
-                app.status.set('请先选择已下载的文字模型，或接通 API；草稿会保留。')
+                app.require_chat_model()
                 return
             from local_project_model import LocalProjectModel
             model = LocalProjectModel(model_id=app.selected_model)
@@ -1373,9 +1380,7 @@ class ProjectConversation:
             try:
                 model = app.make_api_client()
             except Exception:
-                if assistant:
-                    app.show_api_settings()
-                app.status.set('API 配置不可用，请在设置里检查；草稿会保留。')
+                app.require_chat_model()
                 return
         identity = app.session_id
         if assistant:

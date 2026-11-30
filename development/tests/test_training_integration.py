@@ -53,12 +53,15 @@ class TrainingIntegrationTests(unittest.TestCase):
         app.root, app.model_button, app.api_settings = Mock(), Mock(), Mock()
         app.sessions, app.status, app.refresh_capabilities, app.select_page = Mock(), Mock(), Mock(), Mock()
         app.manager, app.busy, app.backend, app.selected_model = self.client_manager, False, 'local', None
-        app.api_settings.public.return_value = {'model': 'fixture'}
+        app.api_settings.public.return_value = {'model': 'fixture', 'key_available': False}
+        app.downloading = None
+        app.project, app.chat_hint, app.send_key = Mock(), Mock(), 'Enter'
+        app.project.enabled.get.return_value = False
 
         trainer = TrainerApp.__new__(TrainerApp)
         trainer.manager, trainer.result, trainer.busy = self.trainer_manager, load_result(self.run), False
         trainer.events, trainer.cancel_event = queue.Queue(), threading.Event()
-        trainer.status, trainer.log, trainer.write = Mock(), Mock(), Mock()
+        trainer.status, trainer.write_log = Mock(), Mock()
         trainer.status.get.return_value = '发布完成'
         trainer.submit = Mock(side_effect=lambda title, work, done, **kwargs: done(work()))
         trainer.publish_result()
@@ -72,7 +75,7 @@ class TrainingIntegrationTests(unittest.TestCase):
         sections = popover.call_args.args[2]
         option, = (option for _, rows in sections for option in rows if option.key == identity)
         self.assertEqual(option.title, title)
-        self.assertEqual(option.status, '已下载')
+        self.assertEqual(option.status, '')
         with patch('qwen_chat.shutdown'):
             option.command()
         self.assertEqual(app.selected_model, identity)
@@ -115,7 +118,11 @@ class TrainingIntegrationTests(unittest.TestCase):
         app.manager, app.backend, app.selected_model = self.client_manager, 'local', identity
         app.cap_section, app.cap_tabs = 'hf-models', {}
         app.cap_cards, app.hf_model_panel, app.cap_area, app.cap_host = Mock(), Mock(), Mock(), Mock()
-        app.setup_button, app.space, app.model_state, app.model_button = Mock(), Mock(), Mock(), Mock()
+        app.download_panel = Mock()
+        app.downloading = None
+        app.space, app.model_state, app.model_button = Mock(), Mock(), Mock()
+        app._sync_send_button = Mock()
+        app.layout_composer_tools = Mock()
         app.layout_chat = Mock()
         app.cap_cards.winfo_children.return_value = []
 
@@ -124,7 +131,7 @@ class TrainingIntegrationTests(unittest.TestCase):
         self.assertNotIn(identity, app.package_rows)
         self.assertEqual(app.selected_model, identity)
         self.assertIn('所选模型记录已移除或损坏', app.model_state.set.call_args.args[0])
-        app.setup_button.pack.assert_called_once()
+        self.assertEqual(app.model_button.configure.call_args.kwargs['text'], '模型不可用 · 设置')
 
     def test_missing_or_damaged_adapter_cannot_start_base_alone(self):
         self.install_fixture('engine-cpu')
@@ -168,8 +175,8 @@ class TrainingIntegrationTests(unittest.TestCase):
         self.client_manager.uninstall(identity)
 
     def test_trainer_gates_publication_on_recomputed_acceptance(self):
-        app = SimpleNamespace(busy=False, result=load_result(self.run), publish_button=Mock(),
-                              status=Mock(), submit=Mock())
+        app = SimpleNamespace(busy=False, host_busy=False, result=load_result(self.run), publish_button=Mock(),
+                              status=Mock(), submit=Mock(), result_tools=Mock(), finetune_details={}, run_details_button=Mock())
         self.assertEqual(app.result['acceptance']['status'], 'passed')
         TrainerApp._refresh_publish_button(app)
         app.publish_button.configure.assert_called_with(state='normal')
@@ -191,6 +198,7 @@ class TrainingIntegrationTests(unittest.TestCase):
                 self.assertIn(label, result_text(app.result))
                 TrainerApp._refresh_publish_button(app)
                 app.publish_button.configure.assert_called_with(state='disabled')
+                self.assertIn(app.publish_button, app.result_tools.hide_controls.call_args.args)
                 TrainerApp.publish_result(app)
         app.submit.assert_not_called()
 

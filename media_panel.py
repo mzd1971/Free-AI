@@ -10,6 +10,7 @@ import webbrowser
 from comfy_media import ComfyMedia, DEFAULT_ADDRESS, MediaError, local_address, read_workflow, workflow_fields
 from paths import ARTIFACTS
 from ui_kit import COLORS as C, FlatButton, RoundedFrame, ScrollArea, label, ui_font
+from ui_motion import dismiss_dialog, show_dialog
 
 
 _SETTING = 'comfy_media_preferences'
@@ -25,12 +26,13 @@ def _wrap(parent, text='', **options):
 class MediaPanel(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app.root, bg=C['bg'])
+        self.withdraw()
         self.app = app
         self.title('图像与视频 · Free AI')
         self.transient(app.root)
         self.geometry('680x690')
         self.minsize(440, 430)
-        self.bind('<Escape>', lambda _event: self.destroy())
+        self.bind('<Escape>', self.dismiss)
         saved = app.sessions.get(_SETTING, {})
         self.address = tk.StringVar(self, saved.get('address', DEFAULT_ADDRESS) if isinstance(saved, dict)
                                     else DEFAULT_ADDRESS)
@@ -95,7 +97,11 @@ class MediaPanel(tk.Toplevel):
         self.results = tk.Frame(body, bg=C['bg'])
         self.results.pack(fill='x', pady=6)
         scroll.bind_wheel(body)
-        self.protocol('WM_DELETE_WINDOW', self.destroy)
+        self.protocol('WM_DELETE_WINDOW', self.dismiss)
+        show_dialog(self)
+
+    def dismiss(self, event=None):
+        return dismiss_dialog(self, self.destroy)
 
     @staticmethod
     def _combo(parent, caption, variable):
@@ -248,6 +254,8 @@ class MediaPanel(tk.Toplevel):
 def show_media(app):
     panel = getattr(app, '_image_plugin_panel', None)
     if panel is not None and panel.winfo_exists():
+        if panel._motion_closing:
+            show_dialog(panel)
         panel.lift()
         return panel
     if not app.busy:

@@ -1,6 +1,6 @@
 ﻿# Export the approved transparent artwork without changing the source design.
 [CmdletBinding()]
-param([string]$SourceArtwork = 'assets\free-ai-white.png')
+param([string]$SourceArtwork = 'assets\free-ai.svg')
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -186,18 +186,50 @@ if ($sourcePath -in $outputPaths) {
 
 $sizes = @(16, 24, 32, 48, 64, 128, 256)
 $frames = @{}
-$source = [System.Drawing.Image]::FromFile($sourcePath)
-try {
-    if ($source.Width -ne $source.Height -or $source.Width -lt 256 -or
-        -not [System.Drawing.Image]::IsAlphaPixelFormat($source.PixelFormat)) {
-        throw 'Expected square transparent source artwork at least 256px wide.'
+if ([IO.Path]::GetExtension($sourcePath) -eq '.svg') {
+    $renderer = @'
+import base64
+from pathlib import Path
+import sys
+import tkinter as tk
+
+source, renderer, *sizes = sys.argv[1:]
+root = tk.Tk()
+root.withdraw()
+try:
+    root.tk.call('load', renderer, 'tksvg')
+    artwork = Path(source).read_text(encoding='utf-8')
+    for pixels in map(int, sizes):
+        image = tk.PhotoImage(master=root, data=artwork, format=('svg', '-scaletowidth', pixels))
+        if (image.width(), image.height()) != (pixels, pixels) or not image.transparency_get(0, 0):
+            raise ValueError('Expected a square SVG with transparent corners.')
+        png = root.tk.call(str(image), 'data', '-format', 'png')
+        print(f'{pixels}:{base64.b64encode(png).decode("ascii")}')
+finally:
+    root.destroy()
+'@
+    $python = Join-Path $iconRoot 'runtime\python\python.exe'
+    $dll = Join-Path $iconRoot 'third_party\tksvg\libtksvg.dll'
+    $encoded = $renderer | & $python -E -s -B -X utf8 - $sourcePath $dll @sizes
+    if ($LASTEXITCODE -ne 0) { throw 'SVG icon rendering failed.' }
+    foreach ($entry in $encoded) {
+        $size, $png = $entry -split ':', 2
+        $frames[[int]$size] = [Convert]::FromBase64String($png)
     }
-    foreach ($size in $sizes) {
-        $frames[$size] = Convert-IconFrame -Source $source -Size $size
+} else {
+    $source = [System.Drawing.Image]::FromFile($sourcePath)
+    try {
+        if ($source.Width -ne $source.Height -or $source.Width -lt 256 -or
+            -not [System.Drawing.Image]::IsAlphaPixelFormat($source.PixelFormat)) {
+            throw 'Expected square transparent source artwork at least 256px wide.'
+        }
+        foreach ($size in $sizes) {
+            $frames[$size] = Convert-IconFrame -Source $source -Size $size
+        }
     }
-}
-finally {
-    $source.Dispose()
+    finally {
+        $source.Dispose()
+    }
 }
 
 $iconBytes = New-IconBundle -Sizes $sizes -Frames $frames

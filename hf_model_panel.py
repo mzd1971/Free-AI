@@ -7,7 +7,7 @@ import webbrowser
 import hf_models
 from capability_manager import PackageError
 from desktop_app import size_text
-from ui_kit import COLORS as C, FlatButton, RoundedFrame, label
+from ui_kit import COLORS as C, FlatButton, Icon, RoundedFrame, label, ui_font
 
 
 class HuggingFacePanel(tk.Frame):
@@ -29,21 +29,29 @@ class HuggingFacePanel(tk.Frame):
         card = RoundedFrame(self, padding=(18, 14), radius=16)
         card.pack(fill='x', pady=5)
         body = card.body
-        self._wrap(body, text='在 Hugging Face 搜索公开模型，查看 GGUF 文件大小。需要登录或授权的文件无法在这里下载。').pack(fill='x')
-
-        search = tk.Frame(body, bg=C['surface'])
-        search.pack(fill='x', pady=(10, 4))
-        label(search, '模型名称', size=11).pack(side='left', padx=(0, 8))
-        self.search_button = FlatButton(search, '搜索', self.search, icon='search', variant='primary', width=70, height=34, font_size=11)
+        self.search_message.set('输入模型名称或仓库名，例如 Qwen、DeepSeek 或 Gemma。')
+        field = RoundedFrame(body, bg=C['input'], border=C['line'], radius=14, padding=(10, 5))
+        field.pack(fill='x', pady=(0, 8))
+        search = field.body
+        Icon(search, 'search', size=18, color=C['muted']).pack(side='left', padx=(2, 8))
+        self.search_button = FlatButton(search, '搜索', self.search, variant='primary',
+                                       width=72, height=34, font_size=11)
         self.search_button.pack(side='right', padx=(8, 0))
-        self.entry = ttk.Entry(search, textvariable=self.query, width=12)
-        self.entry.pack(side='left', fill='x', expand=True)
+        self.entry = tk.Entry(search, textvariable=self.query, width=10, font=ui_font(self, 13),
+                              bg=C['input'], fg=C['text'], insertbackground=C['focus'],
+                              selectbackground=C['selection_bg'], selectforeground=C['selection_fg'],
+                              bd=0, highlightthickness=0)
+        self.entry.pack(side='left', fill='x', expand=True, ipady=5)
         self.entry.bind('<Return>', self.search)
+        self.entry.bind('<KP_Enter>', self.search)
+        self.entry.bind('<FocusIn>', lambda _: self._set_search_border(field, C['focus']))
+        self.entry.bind('<FocusOut>', lambda _: self._set_search_border(field, C['line']))
         self._wrap(body, textvariable=self.search_message).pack(fill='x', pady=(0, 6))
 
         self.repository_area = tk.Frame(body, bg=C['surface'])
-        self.repository_tree = self._table(self.repository_area, height=4, columns=(
-            ('repository', '模型仓库', 240, True),
+        self.repository_tree = self._table(self.repository_area, height=7, columns=(
+            ('repository', 'Hugging Face 仓库', 260, True),
+            ('downloads', '下载量', 88, False),
         ))
         self.repository_tree.bind('<<TreeviewSelect>>', self._select_repository)
 
@@ -70,6 +78,11 @@ class HuggingFacePanel(tk.Frame):
                                           variant='primary', width=132, height=34, font_size=11)
         self.download_button.pack(anchor='e', pady=(5, 0))
         self.sync_busy()
+
+    @staticmethod
+    def _set_search_border(field, color):
+        field.border = color
+        field.draw()
 
     @staticmethod
     def _wrap(parent, **kwargs):
@@ -150,10 +163,11 @@ class HuggingFacePanel(tk.Frame):
             for repository in repositories:
                 repo_id = repository['repo_id']
                 self._repositories[repo_id] = repository
-                self.repository_tree.insert('', 'end', iid=repo_id, values=(repo_id,))
-            self.repository_tree.configure(height=min(4, len(repositories)))
+                downloads = repository.get('downloads', 0)
+                self.repository_tree.insert('', 'end', iid=repo_id, values=(repo_id, f'{downloads:,}'))
+            self.repository_tree.configure(height=min(7, len(repositories)))
             self.repository_area.pack(fill='x')
-            self.search_message.set(f'找到 {len(repositories)} 个仓库。选择仓库可查看文件。')
+            self.search_message.set(f'「{query}」找到 {len(repositories)} 个仓库。选中一项可查看文件大小和许可。')
 
         self._submit('正在搜索 Hugging Face 模型', lambda: hf_models.search_models(query), show,
                      '暂时无法搜索 Hugging Face，请检查网络连接后重试。')
@@ -246,11 +260,11 @@ class HuggingFacePanel(tk.Frame):
                 return
             identity, ready = result
             if ready:
-                self.download_message.set('文件已下载，可在“聊天模型”中点击“使用”。')
+                self.download_message.set('文件已下载，可在对话的本机模型菜单中选用。')
             elif self.app.downloading:
                 self.download_message.set('模型已添加。当前下载结束后，可在“聊天模型”中下载它。')
             else:
                 self.app.start_download(identity)
-                self.download_message.set('已提交下载。下载完成后，可在“聊天模型”中点击“使用”。')
+                self.download_message.set('已提交下载。完成后可在对话的本机模型菜单中选用。')
 
         self._submit('正在添加 Hugging Face 模型', add, finish, '暂时无法添加模型，请重试。')

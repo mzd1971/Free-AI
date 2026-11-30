@@ -8,6 +8,7 @@ from tkinter import ttk
 from memory_retrieval_panel import MemoryRetrievalPanel
 from ui_controls import SwitchRow
 from ui_kit import COLORS as C, FlatButton, RoundedFrame, ScrollArea, label, ui_font
+from ui_motion import show_page
 
 KINDS = {'偏好': 'preference', '事实': 'fact', '做法': 'procedure', '备忘': 'note', '共同经历': 'experience'}
 SCOPES = {'这个助手': 'agent', '所有助手': 'global', '当前项目': 'project'}
@@ -61,7 +62,7 @@ class MemoryPanel:
         views = tk.Frame(self.frame.body, bg=C['surface'])
         views.pack(fill='both', expand=True)
         self.management = tk.Frame(views, bg=C['surface'])
-        self.management.pack(fill='both', expand=True)
+        show_page(self.management)
         self.settings = ScrollArea(views, bg=C['surface'], scrollbar=True)
         settings_host = self.settings.body
         self._wrapped(settings_host, textvariable=self.mode_state).pack(fill='x', pady=(0, 5))
@@ -249,12 +250,15 @@ class MemoryPanel:
         self.notice.set('长期记忆设置已保存。')
 
     def show(self):
+        was_open = self.opened
         self.opened = True
         self.app.select_page(0)
         if self.app.pages[0].winfo_width() < 900 and self.app.sidebar.winfo_manager():
             self.app.sidebar.pack_forget()
         self.refresh()
         self.app.layout_chat()
+        if not was_open:
+            self.app.animate_chat_panel(self.frame)
 
     def show_settings(self):
         self.show()
@@ -266,6 +270,7 @@ class MemoryPanel:
             self.retrieval.reset()
             self._switch_view('manage')
             self.app.layout_chat()
+            self.app.animate_chat_panel(self.frame)
         else:
             self.show()
 
@@ -283,8 +288,7 @@ class MemoryPanel:
             self.delete_button.configure(text='删除')
             self.notice.set('')
         if hidden is not shown:
-            hidden.pack_forget()
-            shown.pack(fill='both', expand=True)
+            show_page(shown, hidden, dy=-8 if hidden is self._views['retrieval'] else 8)
         self.manage_tab.configure(variant='selected' if view == 'manage' else 'ghost')
         self.experiences_tab.configure(variant='selected' if view == 'experiences' else 'ghost')
         self.settings_tab.configure(variant='selected' if view in self._views else 'ghost')
@@ -511,12 +515,14 @@ class MemoryPanel:
     def toggle_source(self):
         if self._source_mode == 'source':
             self.close_source()
+            self.area.settle(dy=-6)
         elif self._source_evidence:
             self._show_source_view('source')
 
     def toggle_history(self):
         if self._source_mode == 'history':
             self.close_source()
+            self.area.settle(dy=-6)
         elif self.identity:
             try:
                 revisions = self.app.personal_memory.revisions(
@@ -537,6 +543,7 @@ class MemoryPanel:
         self._source_mode = mode
         self._write_source()
         self.source_frame.pack(fill='x', after=self.source_actions, pady=(0, 6))
+        self.area.settle(dy=6)
         if mode == 'history':
             self.history_button.configure(text='收起历史')
             self.source_copy_button.configure(text='复制历史')

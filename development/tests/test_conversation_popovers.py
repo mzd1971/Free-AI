@@ -55,15 +55,15 @@ class NativeConversationPopovers(unittest.TestCase):
         self.assertEqual(self.app.session_id, self.identity)
         self.assertEqual(self.app.input.get('1.0', 'end-1c'), text)
 
-    def test_model_search_selects_ready_model_and_routes_missing_model_to_catalog(self):
+    def test_model_picker_lists_only_downloaded_and_forwards_search_terms(self):
         app = self.app
         with (patch.object(app.manager, 'ready', side_effect=lambda identity, **_: identity == 'text-default'),
               patch.object(app.manager, 'install', side_effect=AssertionError('选择模型不能开始下载')) as install,
               patch('qwen_chat.shutdown')):
             panel = self.open(app.model_button)
-            self.assertEqual(panel.rows['text-default'].option.status, '已下载')
-            self.assertEqual(panel.rows['text-qwen3-0-6b'].option.status, '未下载')
-            self.assertEqual(panel.rows['api'].option.title, '联网 API')
+            self.assertEqual(panel.rows['text-default'].option.status, '')
+            self.assertEqual(list(panel.rows), ['text-default'])
+            self.assertEqual(set(panel.footer_buttons), {'online-search', 'api-settings'})
             self.assertFalse(panel.rows['text-default'].option.selected)
             panel.search_entry.insert('end', ' aBcXYZ ')
             self.assertEqual(panel.rows, {})
@@ -81,15 +81,94 @@ class NativeConversationPopovers(unittest.TestCase):
 
             panel = self.open(app.model_button)
             self.assertTrue(panel.rows['text-default'].option.selected)
-            panel.query.set('0.6b')
+            panel.query.set('DeepSeek')
             self.settle()
-            panel.rows['text-qwen3-0-6b'].invoke()
-            self.settle()
+            self.assertEqual(panel.rows, {})
+            self.assertTrue(panel.footer_buttons['online-search'].winfo_viewable())
+            repo = {'repo_id': 'fixture/DeepSeek-GGUF', 'downloads': 1234}
+            with (patch('hf_model_panel.hf_models.search_models', return_value=[repo]) as search,
+                  patch.object(app, 'submit', side_effect=lambda _, work, done: done(work()))):
+                panel.footer_buttons['online-search'].invoke()
+                self.settle()
+                search.assert_called_once_with('DeepSeek')
             self.assertFalse(panel.opened)
             self.assertEqual(app.current_page, 1)
-            self.assertEqual(app.cap_section, 'models')
+            self.assertEqual(app.cap_section, 'hf-models')
+            self.assertEqual(app.hf_model_panel.repository_tree.item(repo['repo_id'], 'values'),
+                             (repo['repo_id'], '1,234'))
             self.assertEqual(app.selected_model, 'text-default')
             install.assert_not_called()
+        self.assert_draft()
+
+    def test_model_setup_and_missing_model_leave_current_conversation_open(self):
+        app = self.app
+        self.assertIs(app.ai_button.master, app.memory_button.master)
+        self.assertEqual(app.ai_button.cget('text'), 'Free AI')
+        self.assertEqual(app.send_button.cget('state'), 'disabled')
+        self.assertFalse(app.hint_label.winfo_viewable())
+
+        for mode, automatic in ((False, False), (False, True), (True, True)):
+            app.project.set_mode(mode)
+            app.project.assistant_enabled.set(automatic)
+            app.project.workspace.set(str(app.sessions.path.parent))
+            app.input.focus_force()
+            app.input.event_generate('<Return>')
+            self.settle()
+            self.assertEqual(app.current_page, 0)
+            self.assertIn('草稿已保留', app.hint_label.cget('text'))
+            self.assert_draft()
+
+        app.project.set_mode(False)
+        picker = self.open(app.model_button)
+        setup = picker.footer_buttons['api-settings'].invoke()
+        self.settle()
+        self.assertTrue(setup.opened)
+        self.assertEqual(app.current_page, 0)
+        provider = setup.form.provider_picker
+        provider.focus_force()
+        self.root.tk.call('ttk::combobox::Post', str(provider))
+        self.settle()
+        self.assertTrue(setup.opened)
+        self.root.tk.call('ttk::combobox::Unpost', str(provider))
+        provider.focus_force()
+        provider.current(1)
+        provider.event_generate('<<ComboboxSelected>>')
+        setup.form.base_url.set('http://127.0.0.1:1/v1')
+        setup.form.model.set('fixture-chat')
+        self.settle()
+        setup.form.enable()
+        self.settle()
+        self.assertTrue(setup.opened)
+        self.assertIn('API 密钥', setup.form.notice.get())
+        setup.form.key.set('offline-test-key')
+        setup.form.remember.set(False)
+        with (patch('qwen_chat.shutdown'), patch('urllib.request.urlopen',
+                                                side_effect=AssertionError('配置时不应请求网络')) as network):
+            setup.form.enable()
+            network.assert_not_called()
+        self.settle()
+        self.assertFalse(setup.opened)
+        self.assertEqual(app.backend, 'api')
+        self.assertEqual(app.api_settings.public()['provider'], 'custom')
+        self.assertEqual(app.api_panel.model.get(), 'fixture-chat')
+        self.assertEqual(app.current_page, 0)
+        self.assertEqual(app.send_button.cget('state'), 'normal')
+        self.assert_draft()
+
+    def test_empty_model_picker_opens_search_without_an_implicit_network_request(self):
+        app = self.app
+        self.assertFalse(app.download_panel.winfo_manager())
+        with (patch.object(app.manager, 'ready', return_value=False),
+              patch('hf_model_panel.hf_models.search_models') as search):
+            panel = self.open(app.model_button)
+            self.assertEqual(panel.rows, {})
+            search.assert_not_called()
+            panel.footer_buttons['online-search'].invoke()
+            self.settle()
+            self.assertEqual(app.current_page, 1)
+            self.assertEqual(app.cap_section, 'hf-models')
+            self.assertEqual(self.root.focus_get(), app.hf_model_panel.entry)
+            search.assert_not_called()
         self.assert_draft()
 
     def test_more_options_navigate_to_skill_and_context_and_use_answer_callbacks(self):
@@ -146,15 +225,16 @@ class NativeConversationPopovers(unittest.TestCase):
         self.assertEqual(app.skill_file, str(fixture))
         self.assertEqual(app.skill.get(), 'csv_summary')
         panel = self.open(app.add_button)
-        self.assertIn(fixture.name, panel.rows['clear'].option.description)
+        self.assertNotIn('clear', panel.rows)
+        self.assertIn(fixture.name, app.attachment_label.cget('text'))
+        self.assertTrue(app.clear_attachments_button.winfo_viewable())
         app.image_path = str(fixture.with_suffix('.png'))
         panel.close()
         panel = self.open(app.add_button)
         panel.rows['remove-image_path'].invoke()
         self.assertIsNone(app.image_path)
         self.assertEqual(app.skill_file, str(fixture))
-        panel = self.open(app.add_button)
-        panel.rows['clear'].invoke()
+        app.clear_attachments_button.invoke()
         self.assertIsNone(app.skill_file)
         self.assert_draft()
 
@@ -184,6 +264,7 @@ class NativeConversationPopovers(unittest.TestCase):
 
         panel = self.open(app.more_button)
         app.last_answer = '先前的回答'
+        app.last_episode = app.knowledge.record('先前的问题', app.last_answer)
         with patch('client_app.threading.Thread') as worker:
             app.submit('测试任务', lambda: None, lambda _: None)
             worker.return_value.start.assert_called_once()

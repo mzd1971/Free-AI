@@ -5,14 +5,15 @@ from urllib.parse import urlsplit
 
 from remote_api import APIClient, normalize_base_url
 from ui_controls import SwitchRow
-from ui_kit import COLORS as C, FONT, FlatButton, RoundedFrame, label, ui_font
+from ui_kit import COLORS as C, FlatButton, RoundedFrame, label, ui_font
+from ui_popover import Popover
 
 
 class APISettingsPanel:
     PROVIDERS = {'DeepSeek': 'deepseek', '自定义兼容接口': 'custom'}
 
-    def __init__(self, app, parent):
-        self.app = app
+    def __init__(self, app, parent, *, compact=False):
+        self.app, self.compact = app, compact
         config = app.api_settings.public()
         self.provider = tk.StringVar(value='DeepSeek' if config['provider'] == 'deepseek' else '自定义兼容接口')
         self.base_url = tk.StringVar(value=config['base_url'])
@@ -23,11 +24,16 @@ class APISettingsPanel:
         self.thinking = tk.BooleanVar(value=config.get('thinking', False))
         self.max_tokens = tk.StringVar(value=str(config['max_output_tokens']))
         self.notice = tk.StringVar()
-        card = RoundedFrame(parent, padding=22, radius=16)
-        card.pack(fill='x', pady=(0, 14))
-        self.body = card.body
-        label(self.body, '连接在线模型', size=14, bold=True).pack(anchor='w')
-        intro = label(self.body, '聊天会发送到你填写的服务地址，费用由该服务商计算。保存和打开应用都不会自动发起请求。',
+        self.body = parent
+        if not compact:
+            card = RoundedFrame(parent, padding=22, radius=16)
+            card.pack(fill='x', pady=(0, 14))
+            self.body = card.body
+            label(self.body, '连接在线模型', size=14, bold=True).pack(anchor='w')
+        details = '发送消息时，对话将交给这个服务商，可能产生费用。'
+        if compact and config['include_memory']:
+            details += ' 已开启参考本地经验，相关经验也会随请求发送。'
+        intro = label(self.body, details,
                       size=11, color=C['muted'], justify='left', anchor='w')
         intro.pack(fill='x', pady=(8, 14))
         fields = tk.Frame(self.body, bg=C['surface'])
@@ -35,9 +41,10 @@ class APISettingsPanel:
         fields.columnconfigure(1, weight=1)
         for index, title in enumerate(('服务商', '服务地址', '模型名', 'API 密钥')):
             label(fields, title, size=11).grid(row=index, column=0, sticky='w', padx=(0, 18), pady=7)
-        provider = ttk.Combobox(fields, textvariable=self.provider, values=list(self.PROVIDERS), state='readonly', font=ui_font(self.app.root, 11))
-        provider.grid(row=0, column=1, sticky='ew', pady=7)
-        provider.bind('<<ComboboxSelected>>', self.provider_changed)
+        self.provider_picker = ttk.Combobox(fields, textvariable=self.provider, values=list(self.PROVIDERS),
+                                            state='readonly', font=ui_font(self.app.root, 11))
+        self.provider_picker.grid(row=0, column=1, sticky='ew', pady=7)
+        self.provider_picker.bind('<<ComboboxSelected>>', self.provider_changed)
         ttk.Entry(fields, textvariable=self.base_url, font=ui_font(self.app.root, 11)).grid(row=1, column=1, sticky='ew', pady=7)
         self.model_picker = ttk.Combobox(fields, textvariable=self.model, values=['deepseek-flash', 'deepseek-v4-pro'], font=ui_font(self.app.root, 11))
         self.model_picker.grid(row=2, column=1, sticky='ew', pady=7)
@@ -49,6 +56,20 @@ class APISettingsPanel:
         self.remember_switch = SwitchRow(self.body, '记住密钥', self.remember,
             description='仅在这台电脑加密保存，换电脑需重新填写。', font_size=11)
         self.remember_switch.pack(fill='x', pady=3)
+        self.thinking_check = None
+        if compact:
+            FlatButton(self.body, '保存并使用', self.enable, icon='check',
+                       variant='primary', height=34, font_size=11).pack(anchor='e', pady=(3, 4))
+        else:
+            self._build_full_controls()
+        notice = label(self.body, textvariable=self.notice, size=10, color=C['muted'], justify='left', anchor='w')
+        notice.pack(fill='x', pady=(7, 0))
+        for hint in (intro, key_hint, notice):
+            hint.bind('<Configure>', lambda event: event.widget.configure(wraplength=min(740, event.width)))
+        self.refresh_notice()
+
+    def _build_full_controls(self):
+        app = self.app
         self.memory_switch = SwitchRow(self.body, '参考本地经验', self.include_memory,
             description='相关经验会随请求发送给你选择的服务商。', font_size=11)
         self.memory_switch.pack(fill='x', pady=3)
@@ -76,11 +97,6 @@ class APISettingsPanel:
         clear = FlatButton(self.body, '清除已存密钥', self.clear_key, icon='trash', variant='ghost', width=125, height=30, font_size=10)
         clear.pack(anchor='w')
         app.buttons.append(clear)
-        notice = label(self.body, textvariable=self.notice, size=10, color=C['muted'], justify='left', anchor='w')
-        notice.pack(fill='x', pady=(7, 0))
-        for hint in (intro, key_hint, notice):
-            hint.bind('<Configure>', lambda event: event.widget.configure(wraplength=min(740, event.width)))
-        self.refresh_notice()
 
     def layout_buttons(self, columns):
         for index, button in enumerate(self.connection_buttons):
@@ -93,7 +109,8 @@ class APISettingsPanel:
             self.model_picker.configure(values=['deepseek-flash', 'deepseek-v4-pro'])
         else:
             self.model_picker.configure(values=[])
-        self.thinking_check.configure(state='normal' if self.provider.get() == 'DeepSeek' else 'disabled')
+        if self.thinking_check is not None:
+            self.thinking_check.configure(state='normal' if self.provider.get() == 'DeepSeek' else 'disabled')
         self.notice.set('修改尚未保存。自定义接口需支持 Chat Completions；请填写完整的接口根地址。')
 
     def form(self):
@@ -103,7 +120,8 @@ class APISettingsPanel:
 
     def refresh_notice(self):
         config = self.app.api_settings.public()
-        self.thinking_check.configure(state='normal' if self.provider.get() == 'DeepSeek' else 'disabled')
+        if self.thinking_check is not None:
+            self.thinking_check.configure(state='normal' if self.provider.get() == 'DeepSeek' else 'disabled')
         self.notice.set(config.get('key_notice') or ('密钥可用。连接测试只读取模型列表，不会发送对话。' if config['key_available']
                         else '尚未填写密钥。先在服务商处开通 API，再将密钥填在此处。'))
 
@@ -150,7 +168,20 @@ class APISettingsPanel:
         self.app.submit('正在测试 API 连接', client.test_connection, done)
 
     def enable(self):
-        if self.save():
+        if not self.save():
+            return
+        if self.compact:
+            settings = self.app.api_panel
+            settings.provider.set(self.provider.get())
+            settings.base_url.set(self.base_url.get())
+            settings.model.set(self.model.get())
+            settings.remember.set(self.remember.get())
+            settings.key.set('')
+            settings.model_picker.configure(values=self.model_picker.cget('values'))
+            settings.refresh_notice()
+            if not self.app.enable_api(from_composer=True):
+                self.notice.set('请填写此服务的 API 密钥，草稿已保留。')
+        else:
             self.app.enable_api()
 
     def clear_key(self):
@@ -164,3 +195,14 @@ class APISettingsPanel:
             self.app.status.set('API 密钥已清除，服务地址和模型名仍保留。')
         except Exception:
             self.notice.set('无法清除密钥，请检查数据目录是否可写。')
+
+
+class ComposerAPISettings(Popover):
+    def __init__(self, app):
+        super().__init__(app.root, '连接在线模型', '保存后可直接在这段对话中使用', icon='globe', width=460)
+        self.form = APISettingsPanel(app, self.body, compact=True)
+        self.finish()
+
+    def close(self, restore_focus=False, *, fade=False):
+        self.form.key.set('')
+        return super().close(restore_focus, fade=fade)

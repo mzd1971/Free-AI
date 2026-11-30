@@ -48,7 +48,9 @@ class PackagingTests(unittest.TestCase):
                      'office_documents.py', 'office_runtime.py', 'office_panel.py', 'office_preview.py',
                      'third_party/office/office-win-amd64-cp311.tar.xz',
                      'third_party/office/THIRD_PARTY_NOTICES.txt',
-                     'assets/free-ai.ico', 'assets/free-ai-ui.png',
+                     'assets/free-ai.ico', 'assets/free-ai-ui.png', 'assets/free-ai.svg',
+                     'assets/interface-icons.svg', 'assets/lucide-LICENSE',
+                     'third_party/tksvg/libtksvg.dll', 'third_party/tksvg/LICENSE.md', 'ui_vectors.py',
                      'runtime/python/Lib/venv/__init__.py', 'runtime/python/Lib/ensurepip/__init__.py'):
             self.assertTrue((stage / name).is_file(), name)
         forbidden = {'models', 'portable_data', 'development', 'site-packages', '__pycache__',

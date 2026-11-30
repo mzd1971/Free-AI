@@ -34,12 +34,16 @@ class ControlRow(tk.Frame):
     """Keep related controls together and wrap them when the available width changes."""
     def __init__(self, parent):
         super().__init__(parent, bg=background(parent))
+        self.hidden = set()
         self.bind('<Configure>', self.reflow)
 
     def reflow(self, event=None):
         x = y = line_height = 0
         width = self.winfo_width()
         for widget in self.winfo_children():
+            if widget in self.hidden:
+                widget.place_forget()
+                continue
             requested = min(widget.winfo_reqwidth(), width)
             if x and x + requested > width:
                 x, y, line_height = 0, y + line_height + 5, 0
@@ -49,6 +53,12 @@ class ControlRow(tk.Frame):
         height = y + line_height + 5
         if int(self.cget('height')) != height:
             self.configure(height=height)
+
+    def hide_controls(self, *widgets):
+        hidden = set(widgets)
+        if hidden != self.hidden:
+            self.hidden = hidden
+            self.reflow()
 
 
 def training_runs(directory=RUNS_ROOT):
@@ -249,7 +259,7 @@ class TrainerApp:
         self.nav = []
         selected_model = self.settings.get('trainer_model', '')
         self.trainer_model = tk.StringVar(root, value=selected_model if selected_model == 'legacy-training-model' else '')
-        self.status = tk.StringVar(root, value='先选择训练模型，再检查练习题。')
+        self.status = tk.StringVar(root)
         if self.embedded:
             try:
                 extension.prepare_starter_data()
@@ -270,13 +280,16 @@ class TrainerApp:
         self.phase = tk.StringVar(root, value='等待开始')
         self.data_notice = tk.StringVar(root, value='练习题和检查题分开保存。')
         self.preparation_notice = tk.StringVar(root)
-        self.result_notice = tk.StringVar(root, value='完成后可查看验收结论与回答对比。')
         self.result = None
         self.run_rows = {}
         self.finetune_details = None
         self.training_details = None
         self.last_episode = None
         self._build()
+        self.trace_write(self.status, self._sync_footer)
+        if self.embedded:
+            self.trace_write(self.client.status, self._sync_footer)
+            self.trace_write(self.client.download_status, self._sync_footer)
         self.trace_write(self.dataset, self._dataset_changed)
         self.trace_write(self.phase, lambda *_: self.refresh_studio())
         if not self.embedded:
@@ -390,10 +403,6 @@ class TrainerApp:
         widget.bind('<Configure>', lambda event: widget.configure(wraplength=max(1, event.width - 4)))
         return widget
 
-    def heading(self, page, title, subtitle):
-        self.wrap_label(page, title, size=26, bold=True).pack(fill='x')
-        self.wrap_label(page, subtitle, size=11, color=self.colors['muted']).pack(fill='x', pady=(5, 18))
-
     def card(self, parent, title, *, icon):
         container = RoundedFrame(parent, bg=self.colors['surface'], radius=14,
                                  padding=(20, 16), border=self.colors['card_border'])
@@ -453,6 +462,11 @@ class TrainerApp:
         widget.see('end')
         widget.configure(state='disabled')
 
+    def write_log(self, value, append=False):
+        self.write(self.log, value, append)
+        if not self.log_card.winfo_manager():
+            self.log_card.pack(fill='x', pady=(0, 10))
+
     def _training_page(self, page):
         from trainer_studio import build_training_page
         build_training_page(self, page)
@@ -468,6 +482,7 @@ class TrainerApp:
             self.train_scroll.bind_wheel(self.dataset_panel)
         from trainer_studio import arrange_studio
         arrange_studio(self)
+        self.train_scroll.settle(dy=6 if self.dataset_panel.winfo_manager() else -6)
 
     def imported_dataset(self, result):
         directory = Path(result['path'])
@@ -477,11 +492,10 @@ class TrainerApp:
         self.settings.set('trainer_dataset', str(directory))
         self.data_notice.set('已导入并检查：' + ' · '.join(f'{DATA_NAMES[name]} {count} 条' for name, count in counts.items()))
         self.status.set('训练数据已准备好。核对内容后，再点击“开始训练”。')
-        self.write(self.log, '\n在线数据保存位置：' + str(directory) + '\n来源与导入记录：' + str(result['report']) + '\n', True)
+        self.write_log('\n在线数据保存位置：' + str(directory) + '\n来源与导入记录：' + str(result['report']) + '\n', True)
         self.refresh_studio()
 
     def _records_page(self, page):
-        self.heading(page, '训练记录', '查看验收依据与回答对比。')
         self.record_totals = {name: tk.StringVar(value='0') for name in ('all', 'passed', 'review', 'failed')}
         self.record_stats = self.frame(page)
         self.record_stats.pack(fill='x', pady=(0, 12))
@@ -510,7 +524,6 @@ class TrainerApp:
             font=ui_font(self.root, 11), style='Studio.TCombobox')
         self.record_filter_picker.bind('<<ComboboxSelected>>', lambda event: self.refresh_runs())
         self.button(toolbar, '刷新', self.refresh_runs, icon='refresh', variant='ghost')
-        self.button(toolbar, '查看文件', self.open_selected_run, icon='folder', variant='ghost')
         self.button(toolbar, '验收说明', self.acceptance_help, icon='info', variant='ghost')
         self.run_tree = self.tree(library, columns=('status', 'name'), show='headings', height=5)
         self.run_tree.heading('status', text='验收状态')
@@ -521,24 +534,22 @@ class TrainerApp:
         self.records_empty = self.frame(library, self.colors['surface'])
         self.records_empty_caption = tk.StringVar(value='还没有训练记录')
         self.wrap_label(self.records_empty, textvariable=self.records_empty_caption, size=16, bold=True).pack(fill='x', pady=(20, 6))
-        self.wrap_label(self.records_empty, '完成一次训练后，结果会自动保存在这里。', size=11,
-                        color=self.colors['muted']).pack(fill='x', pady=(0, 18))
-        empty_actions = self.button_row(self.records_empty)
-        empty_actions.pack(fill='x', pady=(0, 18))
-        self.button(empty_actions, '前往训练工作室', lambda: self.select_page(0), icon='grid', variant='accent')
-        self.button(empty_actions, '显示全部记录', self.clear_record_filter, icon='copy', variant='ghost')
+        self.clear_filter_button = FlatButton(self.records_empty, '显示全部记录', self.clear_record_filter,
+                                             icon='copy', variant='ghost', height=34)
         self.result_area = self.frame(page)
         summary_card = self.card(self.result_area, '验收结果', icon='checklist')
         self.record_summary = tk.StringVar(value='选择一条训练记录，查看验收依据。')
         self.wrap_label(summary_card, textvariable=self.record_summary, size=11).pack(fill='x', pady=(2, 10))
-        result_tools = self.button_row(summary_card)
+        result_tools = self.result_tools = self.button_row(summary_card)
         result_tools.pack(fill='x')
         self.publish_button = self.button(result_tools, '加入客户端模型', self.publish_result,
                                           icon='plus', variant='primary')
         self.publish_button.configure(state='disabled')
-        self.button(result_tools, '详细检查结果', lambda: self.show_details('训练详细记录', self.finetune_details),
-                    icon='checklist', variant='ghost')
+        self.run_details_button = self.button(result_tools, '详细检查结果',
+            lambda: self.show_details('训练详细记录', self.finetune_details), icon='checklist', variant='ghost')
+        self.button(result_tools, '查看文件', self.open_selected_run, icon='folder', variant='ghost')
         answers = self.card(self.result_area, '回答对比', icon='sidebar')
+        self.answer_comparison_card = answers.container
         self.question = tk.StringVar()
         self.question_picker = ttk.Combobox(answers, textvariable=self.question, state='readonly',
                                             font=ui_font(self.root, 11), style='Studio.TCombobox')
@@ -581,7 +592,6 @@ class TrainerApp:
                               padx=(7 if wide else 0, 0), pady=(0 if wide else 8, 0))
 
     def _knowledge_page(self, page):
-        self.heading(page, '经验库', '保存实际结果，核对依据，把一次纠错变成可复用的做法。')
         self.knowledge_panel = TrainingKnowledgePanel(self, page)
         self.knowledge_panel.notice.set('训练结果与客户端的使用记录会保存在同一个经验库中。选择记录后即可纠错。')
         from memory_algorithm_panel import MemoryAlgorithmPanel
@@ -600,14 +610,17 @@ class TrainerApp:
                 widget.pack(fill='x', pady=padding, before=panel.notebook)
         if scoring:
             self.memory_algorithm.on_show()
+        if event is not None and self.knowledge_scroll.winfo_viewable():
+            self.knowledge_scroll.settle(dy=6)
 
     def select_page(self, index):
         from trainer_studio import PAGE_TITLES
+        from ui_motion import show_page
         if not 0 <= index < len(self.pages):
             raise ValueError('未知页面')
-        for page in self.pages:
-            page.pack_forget()
-        self.pages[index].pack(fill='both', expand=True)
+        previous_index = getattr(self, 'page_index', None)
+        previous = None if previous_index is None else self.pages[previous_index]
+        show_page(self.pages[index], previous)
         for number, button in enumerate(self.nav):
             button.configure(variant='selected' if number == index else 'ghost')
         self.page_index = index
@@ -664,6 +677,7 @@ class TrainerApp:
         else:
             self.parameters.pack(fill='x')
             self.parameters_button.configure(text='收起设置')
+        self.train_scroll.settle(dy=6 if self.parameters.winfo_manager() else -6)
 
     def choose_data(self):
         if self.busy:
@@ -690,14 +704,19 @@ class TrainerApp:
         tools_ready = extension.training_python() is not None
         model_ready = self.model_ready()
         selected = self.trainer_model.get() == 'legacy-training-model'
-        self.preparation_notice.set('本地微调 · 模型约 1.5 GB' +
-                                    (' · 训练工具需另行下载数 GB' if not tools_ready else ''))
-        self.tools_button.configure(text='训练工具已就绪' if tools_ready else '准备训练工具')
+        notice = ' · '.join(part for needed, part in ((not model_ready, '模型约 1.5 GB'),
+                                                    (not tools_ready, '训练工具需下载数 GB')) if needed)
+        self.preparation_notice.set(notice)
+        if notice:
+            self.setup_notice.pack(fill='x', pady=(3, 10), before=self.setup_actions)
+        else:
+            self.setup_notice.pack_forget()
         working = self.busy or self.host_busy
-        self.model_button.configure(text='模型已下载' if model_ready else '下载模型',
-                                    state='disabled' if model_ready or working else 'normal')
-        self.use_model_button.configure(text='已选用' if selected else '选用模型',
-                                       state='normal' if model_ready and not selected and not working else 'disabled')
+        self.model_button.configure(state='disabled' if working else 'normal')
+        self.use_model_button.configure(state='disabled' if working else 'normal')
+        self.setup_actions.hide_controls(*(button for hide, button in (
+            (tools_ready, self.tools_button), (model_ready, self.model_button),
+            (not model_ready or selected, self.use_model_button)) if hide))
         self._queue_reflow()
         self.refresh_studio(tools_ready=tools_ready, model_ready=model_ready)
 
@@ -711,14 +730,14 @@ class TrainerApp:
         self.settings.set('trainer_model', 'legacy-training-model')
         self.trainer_model.set('legacy-training-model')
         self.refresh_setup()
-        self.status.set('已选择 Qwen3-0.6B。现在没有加载权重，点击“开始训练”后才会使用。')
+        self.status.set('')
 
     def model_ready(self):
         return (ROOT / 'models/Qwen3-0.6B/model.safetensors').is_file() or self.manager.ready('legacy-training-model')
 
     def prepare_tools(self):
         def emit(text):
-            self.events.put(('update', lambda value: self.write(self.log, value + '\n', True), text))
+            self.events.put(('update', lambda value: self.write_log(value + '\n', True), text))
         self.submit('正在准备训练工具', lambda: extension.install_training(emit, self.cancel_event),
                     lambda _: self.refresh_setup(), cancellable=True)
 
@@ -747,7 +766,7 @@ class TrainerApp:
             self.checked_dataset = directory
             self.settings.set('trainer_dataset', directory)
             self.data_notice.set('检查通过 · ' + ' · '.join(f'{DATA_NAMES[name]} {count} 道' for name, count in counts.items()))
-            self.write(self.log, '文件格式、空内容和重复项检查通过。教学内容仍需你核实，检查题不会用于训练。')
+            self.write_log('文件格式、空内容和重复项检查通过。教学内容仍需你核实，检查题不会用于训练。')
         self.submit('正在检查练习题', lambda: bridge.inspect_data(directory), done)
 
     def finetune(self):
@@ -779,7 +798,7 @@ class TrainerApp:
         from trainer_studio import set_log_visible
         set_log_visible(self, True)
         self.phase.set('等待开始')
-        self.write(self.log, '开始检查教学数据并准备训练。原始模型与以前的成果都会保留。\n')
+        self.write_log('开始检查教学数据并准备训练。原始模型与以前的成果都会保留。\n')
         def work():
             try:
                 command = bridge.training_command(*settings)
@@ -806,14 +825,11 @@ class TrainerApp:
             if result.get('cancelled'):
                 self.phase.set('已安全停止')
                 self.status.set('训练已安全停止，本次任务未完成。')
-                self.result_notice.set('已安全停止。可在训练记录中查看本次运行。')
             else:
                 path = Path(result['run_dir'])
                 loaded = load_result(path)
                 self.phase.set('训练已结束 · ' + acceptance_label(loaded['acceptance']))
-                self.status.set(self.phase.get())
-                self.result_notice.set('结果已保存 · ' + acceptance_label(loaded['acceptance']))
-                self.refresh_runs()
+            self.refresh_runs()
         self.submit('正在训练，显卡暂由训练工作台使用', work, done, kind='training', cancellable=True)
 
     @staticmethod
@@ -856,7 +872,7 @@ class TrainerApp:
             return
         if kind != 'log':
             self.phase.set(text)
-        self.write(self.log, text + '\n', True)
+        self.write_log(text + '\n', True)
 
     def stop_training(self):
         if not self.busy:
@@ -890,11 +906,29 @@ class TrainerApp:
     def _set_stop(self, state):
         for button in self.stop_buttons:
             button.configure(state=state)
+            if state == 'normal' and not button.winfo_manager():
+                button.pack(side='right', padx=(8, 4))
+            elif state == 'disabled':
+                button.pack_forget()
+        self._sync_footer()
+
+    def _sync_footer(self, *_):
+        if self._footer_source.get() or self.stop_button.winfo_manager():
+            if not self.footer.winfo_manager():
+                self.footer.pack(side='bottom', fill='x', before=self.page_holder)
+        else:
+            self.footer.pack_forget()
 
     def refresh_runs(self):
         selected = self.run_tree.selection()
         selected_path = self.run_rows.get(selected[0], {}).get('path') if selected else None
         rows = training_runs()
+        hidden = [] if any(row['completed'] for row in rows) else [self.latest_result_button]
+        self.result_actions.hide_controls(*hidden)
+        if rows:
+            self.results_card.pack(fill='x', pady=(0, 14))
+        else:
+            self.results_card.pack_forget()
         statuses = [acceptance_label(row.get('acceptance', {})) if row['completed'] else '未完成' for row in rows]
         counts = {'all': len(rows), 'passed': statuses.count('验收通过'),
                   'review': statuses.count('需要核实'),
@@ -916,6 +950,10 @@ class TrainerApp:
         else:
             self.run_tree.master.pack_forget()
             self.records_empty_caption.set('还没有训练记录' if counts['all'] == 0 else '没有符合条件的记录')
+            if counts['all']:
+                self.clear_filter_button.pack(anchor='w', pady=(0, 12))
+            else:
+                self.clear_filter_button.pack_forget()
             self.records_empty.pack(fill='x')
         identity = next((key for key, row in self.run_rows.items() if row['path'] == selected_path), None)
         if identity is not None:
@@ -951,11 +989,7 @@ class TrainerApp:
             self.result = None
             self._refresh_publish_button()
             self.record_summary.set('这次训练未完成全部检查，不能据此判断是否进步。可打开文件夹查看保留的记录。')
-            self.question_picker.configure(values=())
-            self.question.set('')
-            self.write(self.before_answer, '')
-            self.write(self.after_answer, '')
-            self.reference.set('未完成的实验不会被当成可用成果。')
+            self.answer_comparison_card.pack_forget()
             return
         try:
             self.result = load_result(row['path'])
@@ -964,28 +998,24 @@ class TrainerApp:
             values = [f"{index + 1}. {item.get('prompt', '')[:90]}" for index, item in enumerate(self.result['comparisons'])]
             self.question_picker.configure(values=values)
             if values:
+                self.answer_comparison_card.pack(fill='x', pady=(0, 14))
                 self.question_picker.current(0)
                 self.select_question()
             else:
-                self.question.set('没有保存逐题回答对比')
-                self.write(self.before_answer, '')
-                self.write(self.after_answer, '')
+                self.answer_comparison_card.pack_forget()
         except Exception as exc:
             self.result = None
-            self.status.set('无法读取这次结果：' + str(exc))
-            self.record_summary.set('结果文件无法读取，请打开文件夹检查原始记录。')
-            self.question_picker.configure(values=())
-            self.question.set('')
-            self.reference.set('当前记录无法用于验收。')
-            self.write(self.before_answer, '')
-            self.write(self.after_answer, '')
+            self.record_summary.set('无法读取这次结果：' + str(exc))
+            self.answer_comparison_card.pack_forget()
         self._refresh_publish_button()
 
     def _refresh_publish_button(self):
         if hasattr(self, 'publish_button'):
-            eligible = (not (self.busy or getattr(self, 'host_busy', False)) and self.result is not None
-                        and self.result.get('acceptance', {}).get('status') == 'passed')
+            passed = self.result is not None and self.result.get('acceptance', {}).get('status') == 'passed'
+            eligible = passed and not (self.busy or self.host_busy)
             self.publish_button.configure(state='normal' if eligible else 'disabled')
+            self.result_tools.hide_controls(*(button for hide, button in (
+                (not passed, self.publish_button), (not self.finetune_details, self.run_details_button)) if hide))
 
     def publish_result(self):
         if self.busy:
@@ -1000,7 +1030,7 @@ class TrainerApp:
         def done(identity):
             self.status.set('已加入客户端模型：' + self.manager.catalog[identity]['title'] +
                             '。在客户端输入框的模型菜单中选择使用。')
-            self.write(self.log, '\n' + self.status.get() + '\n', True)
+            self.write_log('\n' + self.status.get() + '\n', True)
             self._refresh_publish_button()
         self.submit('正在复查并转换训练成果',
                     lambda: publish_run(self.manager, directory, progress=progress, cancel_event=self.cancel_event),
@@ -1053,12 +1083,17 @@ class TrainerApp:
             os.startfile(self.run_rows[selected[0]]['path'])
 
     def show_details(self, title, value):
+        from ui_motion import dismiss_dialog, show_dialog
         window = tk.Toplevel(self.body)
+        window.withdraw()
         window.title(title)
         window.geometry('900x620')
         window.configure(bg=self.colors['bg'])
         text = self.text(window, height=20)
         self.write(text, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2, default=str))
+        window.protocol('WM_DELETE_WINDOW', lambda: dismiss_dialog(window, window.destroy))
+        window.bind('<Escape>', lambda event: dismiss_dialog(window, window.destroy))
+        show_dialog(window)
 
     @property
     def host_busy(self):
@@ -1084,7 +1119,9 @@ class TrainerApp:
             if self.host_busy and not self.busy:
                 name = 'status' if self.client.busy else 'download_status'
                 status = getattr(self.client, name, status)
+            self._footer_source = status
             self.footer_status.configure(textvariable=status)
+            self._sync_footer()
         self.dataset_panel.sync_busy()
 
         if hasattr(self, 'memory_algorithm'):
@@ -1134,14 +1171,14 @@ class TrainerApp:
         self.current_job = None
         self.stop_path = None
         try:
-            self.status.set(str(value) if kind == 'error' else '本次操作已完成。')
+            self.status.set(str(value) if kind == 'error' else '')
         finally:
             # Some completions submit another step, such as dataset preview.
             self._notify_host()
         self.sync_host_busy()
         if kind == 'error':
             self.phase.set('已停止' if self.cancel_event.is_set() else '本次任务未完成')
-            self.write(self.log, '\n' + str(value) + '\n', True)
+            self.write_log('\n' + str(value) + '\n', True)
             from trainer_studio import set_log_visible
             set_log_visible(self, True)
         else:

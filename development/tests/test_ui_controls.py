@@ -17,6 +17,12 @@ class SwitchRowTests(unittest.TestCase):
         self.root.geometry('360x580+9000+9000')
         self.root.deiconify()
 
+    def assert_pixel(self, row, x, y, color):
+        photo = row._track.itemcget('switch', 'image')
+        pixel = tuple(self.root.tk.call(photo, 'get', x, y))
+        expected = tuple(value >> 8 for value in self.root.winfo_rgb(color))
+        self.assertEqual(pixel, expected)
+
     def test_external_variable_updates_and_destruction(self):
         initial = tk.BooleanVar(self.root, False)
         calls = []
@@ -25,13 +31,12 @@ class SwitchRowTests(unittest.TestCase):
         self.root.update()
 
         self.assertEqual(row.cget('variable'), str(initial))
-        self.assertEqual(row._track.itemcget('track', 'fill'), '#b6c1d0')
-        thumb_off = row._track.coords('thumb')
+        self.assert_pixel(row, 15, 15, '#ffffff')
+        self.assert_pixel(row, 35, 15, '#b6c1d0')
         initial.set(True)
         self.assertEqual(calls, [])
-        self.assertEqual(row._track.itemcget('track', 'fill'), COLORS['primary_bg'])
-        self.assertGreater(row._track.coords('thumb')[0], thumb_off[0])
-        self.assertEqual(row._track.itemcget('thumb', 'fill'), '#ffffff')
+        self.assert_pixel(row, 15, 15, COLORS['primary_bg'])
+        self.assert_pixel(row, 35, 15, '#ffffff')
         row.invoke()
         self.assertEqual(calls, [False])
 
@@ -62,10 +67,10 @@ class SwitchRowTests(unittest.TestCase):
         row.pack(fill='x')
         self.root.update()
 
-        self.assertEqual(row._track.itemcget('track', 'fill'), '#626b79')
+        self.assert_pixel(row, 35, 15, '#626b79')
         variable.set(True)
-        self.assertEqual(row._track.itemcget('track', 'fill'), '#4778c6')
-        self.assertEqual(row._track.itemcget('thumb', 'fill'), '#ffffff')
+        self.assert_pixel(row, 15, 15, '#4778c6')
+        self.assert_pixel(row, 35, 15, '#ffffff')
 
     def test_mouse_keyboard_focus_and_disabled_state(self):
         before = tk.Entry(self.root)
@@ -83,7 +88,8 @@ class SwitchRowTests(unittest.TestCase):
         self.root.update()
 
         self.assertIs(self.root.focus_get(), row)
-        self.assertEqual(row._track.itemcget('focus', 'outline'), COLORS['focus'])
+        focus_photo = row._track.itemcget('switch', 'image')
+        self.assertFalse(self.root.tk.getboolean(self.root.tk.call(focus_photo, 'transparency', 'get', 25, 1)))
         for _ in range(4):
             row.event_generate('<KeyPress-space>')
         self.assertFalse(variable.get())
@@ -105,14 +111,15 @@ class SwitchRowTests(unittest.TestCase):
         self.assertEqual(row.cget('state'), 'disabled')
         self.assertTrue(row.instate(['disabled']))
         self.assertFalse(row.instate(['!disabled']))
-        self.assertFalse(row._track.find_withtag('focus'))
+        disabled_photo = row._track.itemcget('switch', 'image')
+        self.assertTrue(self.root.tk.getboolean(self.root.tk.call(disabled_photo, 'transparency', 'get', 25, 1)))
         row.invoke()
         row._track.event_generate('<ButtonPress-1>', x=8, y=8)
         row._track.event_generate('<ButtonRelease-1>', x=8, y=8)
         self.assertEqual(len(calls), 5)
         self.assertTrue(variable.get())
         variable.set(False)
-        self.assertEqual(row._track.itemcget('track', 'fill'), COLORS['disabled_bg'])
+        self.assert_pixel(row, 35, 15, COLORS['disabled_bg'])
         self.assertEqual(len(calls), 5)
 
         before.focus_force()

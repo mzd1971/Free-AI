@@ -119,7 +119,7 @@ class HuggingFacePanelTests(unittest.TestCase):
         self.app.complete_task()
         self.add_model.assert_called_once_with(self.app.manager, AVAILABLE)
         self.app.start_download.assert_called_once_with('hf-example')
-        self.assertIn('聊天模型', self.panel.download_message.get())
+        self.assertIn('本机模型', self.panel.download_message.get())
 
     def test_changed_query_ignores_stale_results_and_allows_retry(self):
         self.panel.query.set('older')

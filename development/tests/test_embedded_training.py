@@ -90,7 +90,6 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
             release.set()
 
     def test_navigation_shares_root_and_preserves_both_pages(self):
-        from conversation_popovers import toolbox_options
         from paths import RUNS_ROOT
         from trainer_studio import PAGE_TITLES
         from ui_kit import COLORS
@@ -113,9 +112,10 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         callback = root.report_callback_exception
         palette = dict(COLORS)
 
-        self.assertTrue(app.toolbox_button.winfo_viewable())
-        options = {option.key: option for _, items in toolbox_options(app) for option in items}
-        options['training'].command()
+        self.assertTrue(app.plugins_button.winfo_viewable())
+        app.plugins_button.invoke()
+        self.assertEqual(app.current_page, 4)
+        app.open_plugin_action('training')
         root.update()
         self.assertEqual(app.current_page, 3)
         trainer = app.trainer
@@ -216,8 +216,10 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
             app.input.insert('end', '，并保留草稿')
             app.send_chat()
             self.assertEqual(app.input.get('1.0', 'end-1c'), '训练期间继续编辑，并保留草稿')
-            self.assertTrue(app.stop_task_button.winfo_viewable())
-            app.stop_task_button.invoke()
+            self.assertFalse(app.stop_task_button.winfo_viewable())
+            self.assertTrue(app.send_button.winfo_viewable())
+            self.assertEqual(app.send_button.cget('icon'), 'stop')
+            app.send_button.invoke()
             self.assertTrue(trainer.cancel_event.is_set())
             self.assertFalse(app.generation_cancel.is_set())
             self.assertTrue(app.busy)

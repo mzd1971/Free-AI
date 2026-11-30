@@ -4,11 +4,11 @@ import tkinter as tk
 from tkinter import ttk
 
 from hf_dataset_panel import HuggingFaceDatasetPanel
-from paths import ROOT
 import training_extension as extension
 from ui_controls import SwitchRow
 from ui_kit import FlatButton, Icon, RoundedFrame, ScrollArea, display_scale, label, ui_font
 from ui_preferences import TEXT_SIZES
+from ui_vectors import brand_image
 
 
 PAGE_TITLES = ('训练工作室', '训练记录', '经验库')
@@ -43,15 +43,14 @@ def build_shell(app):
     content_width, gutters = round(TRAINER_CONTENT_WIDTH * scale), round(28 * scale)
     viewport.bind('<Configure>', lambda event: app.main.place_configure(
         width=max(1, min(content_width, event.width - gutters))))
-    footer = app.frame(app.main)
-    footer.pack(side='bottom', fill='x')
+    footer = app.footer = app.frame(app.main)
     app.frame(footer, c['line'], height=1).pack(fill='x')
     footer_body = app.frame(footer, pady=5)
     footer_body.pack(fill='x')
     app.stop_button = FlatButton(footer_body, '停止任务', app.stop_training, icon='stop',
                                  variant='ghost', height=32, radius=8, font_size=10, state='disabled')
-    app.stop_button.pack(side='right', padx=(8, 4))
     app.stop_buttons.append(app.stop_button)
+    app._footer_source = app.status
     app.footer_status = app.wrap_label(footer_body, textvariable=app.status, size=10, color=c['muted'])
     app.footer_status.pack(side='left', fill='x', expand=True, padx=(5, 0))
     if not app.embedded:
@@ -75,11 +74,8 @@ def _build_standalone_navigation(app):
     side.pack_propagate(False)
     brand = app.frame(side, c['side'])
     brand.pack(fill='x', padx=18, pady=(20, 27))
-    try:
-        app.brand_image = tk.PhotoImage(file=str(ROOT / 'assets/free-ai-ui.png')).subsample(2)
-        tk.Label(brand, image=app.brand_image, bg=c['side'], bd=0).pack(side='left', padx=(0, 8))
-    except tk.TclError:
-        pass
+    logo = brand_image(brand, round(32 * display_scale(brand)))
+    tk.Label(brand, image=logo, bg=c['side'], bd=0).pack(side='left', padx=(0, 8))
     app.brand_label = label(brand, 'Free AI', size=25, bold=True, color=c.get('brand', c['text']))
     app.brand_label.pack(side='left')
 
@@ -90,10 +86,6 @@ def _build_standalone_navigation(app):
         button.pack(fill='x', padx=12, pady=2)
         app.nav.append(button)
 
-    side_info = app.frame(side, c['side'])
-    side_info.pack(side='bottom', fill='x', padx=16, pady=16)
-    app.frame(side_info, c['line'], height=1).pack(fill='x', pady=(0, 10))
-    app.wrap_label(side_info, '日常对话请使用 Free AI 客户端。', size=10, color=c['muted']).pack(fill='x')
     resize_sidebar(app)
 
     right = app.frame(body)
@@ -160,8 +152,6 @@ def _style_fields(app):
 
 def build_training_page(app, page):
     c = app.colors
-    app.heading(page, '训练工作室', '用练习题微调模型，通过留出题检验效果。')
-
     step_strip = RoundedFrame(page, bg=c['surface'], border=c['card_border'], radius=11, padding=4)
     step_strip.pack(fill='x', pady=(0, 14))
     app.studio_steps = []
@@ -183,14 +173,12 @@ def build_training_page(app, page):
     overview.bind('<Configure>', lambda event: app.studio_overview.configure(height=event.height))
     app.setup_card = model = app.card(form, '训练模型', icon='memory')
     label(model, 'Qwen3-0.6B', size=16, bold=True).pack(anchor='w')
-    app.wrap_label(model, textvariable=app.preparation_notice, size=11, color=c['muted']).pack(
-        fill='x', pady=(3, 10))
-    row = app.button_row(model)
+    app.setup_notice = app.wrap_label(model, textvariable=app.preparation_notice, size=11, color=c['muted'])
+    row = app.setup_actions = app.button_row(model)
     row.pack(fill='x')
     app.tools_button = app.button(row, '准备训练工具', app.prepare_tools, icon='settings', width=155)
     app.model_button = app.button(row, '下载模型', app.prepare_model, icon='download', width=150)
     app.use_model_button = app.button(row, '选用模型', app.use_training_model, icon='check', variant='accent', width=150)
-    app.wrap_label(model, f'模型目录  {app.manager.root}', size=10, color=c['muted']).pack(fill='x', pady=(5, 0))
 
     app.data_card = data = app.card(form, '练习数据', icon='folder')
     label(data, '数据文件夹', size=10, color=c['muted']).pack(anchor='w', pady=(0, 4))
@@ -220,8 +208,7 @@ def build_training_page(app, page):
     app.studio_step_index = 0
     app.studio_steps[0].configure(variant='selected')
 
-    logs = RoundedFrame(page, bg=c['surface'], border=c['card_border'], radius=12, padding=(18, 8))
-    logs.pack(fill='x', pady=(0, 10))
+    logs = app.log_card = RoundedFrame(page, bg=c['surface'], border=c['card_border'], radius=12, padding=(18, 8))
     log_header = app.frame(logs.body, c['surface'])
     log_header.pack(fill='x')
     Icon(log_header, 'terminal', color=c['accent']).pack(side='left', padx=(0, 8))
@@ -232,7 +219,6 @@ def build_training_page(app, page):
     app.log_wrapper = app.frame(logs.body, c['surface'])
     app.log = app.text(app.log_wrapper, height=8)
     app.log.configure(bg=c['bg'])
-    app.write(app.log, '暂无运行日志。')
     columns.bind('<Configure>', lambda event: arrange_studio(app, event))
     app.bind_root('<FocusIn>', lambda event: _keep_training_focus_visible(app, event.widget))
     arrange_studio(app)
@@ -293,13 +279,14 @@ def _build_overview(app, overview):
         app.studio_checks[key] = value
         app.studio_check_icons[key] = icon
     app.start_button = app.button(summary, '开始训练', app.finetune, icon='play', variant='primary')
-    app.start_button.pack_configure(side='top', fill='x', pady=(14, 0), padx=0)
+    app.start_button.pack_forget()
 
     results = app.card(overview, '训练成果', icon='copy')
-    app.wrap_label(results, textvariable=app.result_notice, size=10, color=c['muted']).pack(fill='x')
-    row = app.button_row(results)
-    row.pack(fill='x', pady=(7, 0))
-    app.button(row, '最近结果', app.latest_result, icon='clock', variant='ghost')
+    app.results_card = results.container
+    app.results_card.pack_forget()
+    row = app.result_actions = app.button_row(results)
+    row.pack(fill='x')
+    app.latest_result_button = app.button(row, '最近结果', app.latest_result, icon='clock', variant='ghost')
     app.button(row, '成果文件夹', app.open_outputs, icon='folder', variant='ghost')
 
 
@@ -312,9 +299,11 @@ def _scroll_to_step(app, index):
     canvas.update_idletasks()
     offset = card.winfo_rooty() - app.train_scroll.body.winfo_rooty()
     canvas.yview_moveto(max(0, offset - 10) / max(1, app.train_scroll.body.winfo_reqheight()))
-    control = (app.tools_button, app.dataset_field, app.parameters_button)[index]
-    if control.cget('state') != 'disabled':
-        control.focus_set()
+    controls = ((app.tools_button, app.model_button, app.use_model_button), (app.dataset_field,), (app.parameters_button,))
+    for control in controls[index]:
+        if control.winfo_viewable() and control.cget('state') != 'disabled':
+            control.focus_set()
+            break
 
 
 def _keep_training_focus_visible(app, widget):
@@ -380,6 +369,10 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
     model = app.studio_model_ready
     selected = model and app.trainer_model.get() == 'legacy-training-model'
     checked = bool(app.checked_dataset and app.dataset.get() == app.checked_dataset)
+    if tools and selected and not (app.busy or app.host_busy):
+        app.start_button.pack(side='top', fill='x', pady=(14, 0))
+    else:
+        app.start_button.pack_forget()
     for key, ready, text in (('tools', tools, '已就绪' if tools else '待安装'),
                              ('model', selected, '已选择' if selected else '待选择' if model else '待下载'),
                              ('data', checked, '已检查' if checked else '待检查')):
@@ -390,14 +383,14 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
     phase = app.phase.get()
     if app.busy:
         if app.cancel_event.is_set():
-            state, detail = '正在停止', app.status.get()
+            state, detail = '正在停止', ''
             icon = 'stop'
         elif app.current_job == 'training':
             state = '训练中'
             detail = '正在检查数据并准备模型。' if phase == '等待开始' else phase
             icon = 'play'
         else:
-            state, detail = '任务进行中', app.status.get()
+            state, detail = '任务进行中', ''
             icon = 'clock'
         color = c['accent']
     elif phase.startswith('训练已结束'):
@@ -409,7 +402,7 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
         icon = 'stop'
     elif tools and selected:
         state = '可开始训练'
-        detail = '训练前会核对练习题和检查题。' if not checked else ''
+        detail = ''
         color = c['success']
         icon = 'check'
     else:
@@ -426,6 +419,7 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
 
 def set_log_visible(app, visible):
     if visible:
+        app.log_card.pack(fill='x', pady=(0, 10))
         app.log_wrapper.pack(fill='x')
         app.log.see('end')
     else:

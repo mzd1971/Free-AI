@@ -78,8 +78,8 @@ class NativeUnifiedChatScenario(unittest.TestCase):
         self.assertEqual(project.chat_button.cget('text'), '聊天')
         self.assertTrue(project.assistant_enabled.get())
         self.assertFalse(project.allow_web.get())
-        for control in (controls.mode_buttons['automatic'], controls.switches['write'],
-                        controls.actions['editor'], controls.actions['terminal'], controls.actions['check']):
+        self.assertFalse(controls.mode_buttons['automatic'].option.enabled)
+        for control in (controls.switches['write'], controls.actions['editor'], controls.actions['terminal'], controls.actions['check']):
             self.assertEqual(control.cget('state'), 'disabled')
         with self.assertRaises(ValueError):
             assistant_workspace('../workspace', create=True)
@@ -90,12 +90,16 @@ class NativeUnifiedChatScenario(unittest.TestCase):
         draft('先保留这条聊天草稿')
         with patch.object(app.manager, 'ready', return_value=False), patch.object(app, 'show_capabilities') as picker:
             app.send_chat()
-            picker.assert_called_once_with('models')
+            picker.assert_not_called()
+            self.assertEqual(app.current_page, 0)
+            self.assertIn('文字模型', app.chat_hint.get())
         app.backend = 'api'
         with patch.object(app, 'make_api_client', side_effect=ValueError('test config')), patch.object(
                 app, 'show_api_settings') as settings:
             app.send_chat()
-            settings.assert_called_once_with()
+            settings.assert_not_called()
+            self.assertEqual(app.current_page, 0)
+            self.assertIn('API 配置', app.chat_hint.get())
         app.backend = 'local'
         self.assertFalse(app.busy)
         self.assertIsNone(app.session_id)
