@@ -378,6 +378,11 @@ class ClientApp(ExistingActions):
             self.memories.show_settings()
         elif key in ('models', 'skills', 'media'):
             self.show_capabilities('extensions' if key == 'media' else key)
+        elif key == 'comfy-media':
+            from media_panel import show_media
+
+            self._close_active_popover()
+            return show_media(self)
         elif key == 'training':
             self.open_training()
         elif key == 'office-authoring':
@@ -1781,7 +1786,7 @@ class ClientApp(ExistingActions):
 
     def draw_image(self):
         if not self.manager.ready('image-model'):
-            self.select_page(1)
+            self.show_capabilities('extensions')
             self.status.set('先在能力中心准备画图功能。')
             return
         prompt = simpledialog.askstring('画一张图', '描述想画的内容（英文更合适）。\n当前使用处理器画图，可随时停止。', parent=self.root)

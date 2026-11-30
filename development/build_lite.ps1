@@ -22,6 +22,7 @@ $taskRequired += @('office_documents.py', 'office_runtime.py', 'office_panel.py'
 $taskRequired += @('project_snapshot.py','project_verification.py','project_checks.py')
 $taskRequired += @('project_long_task.py','task_usage.py','project_team.py','project_deliverables.py','deliverables_panel.py')
 $taskRequired += @('mcp_probe.py','plugin_index.py','plugin_tools_panel.py')
+$taskRequired += @('comfy_media.py','media_panel.py')
 $taskRequired += @('agent_web.py')
 $taskRequired += @('clock_context.py')
 $taskRequired += @('unified_tools.py')

@@ -338,8 +338,8 @@ def attachment_options(app):
     media = (
         ActionOption('audio', '录音转成文字', '选择 WAV 文件，将识别出的文字加入草稿。', 'microphone',
                      app.attach_audio, status='可选扩展', enabled=idle),
-        ActionOption('generate-image', '画一张图', '输入描述，在本机生成并保存图片。', 'image',
-                     app.draw_image, status='可选扩展', enabled=idle),
+        ActionOption('generate-image', '生成图像或视频', '使用本机画图或 ComfyUI 工作流。', 'image',
+                     lambda: app.open_plugin_action('comfy-media'), status='可选扩展', enabled=idle),
     )
     files = [(key, title, Path(path).name) for key, title, path in
              (('image_path', '图片', app.image_path), ('skill_file', 'CSV', app.skill_file)) if path]

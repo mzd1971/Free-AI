@@ -45,10 +45,12 @@ _MODELS = _Plugin('models', '聊天模型', '查找并下载可在本机使用�
                   'memory', '浏览模型', '本机 本地 Hugging Face LLM 下载')
 _MEDIA = _Plugin('media', '媒体扩展', '按需添加看图、语音识别和图片生成组件。',
                  'image', '浏览媒体扩展', '语音 转文字 图片 音频 多模态 下载')
+_COMFY_MEDIA = _Plugin('comfy-media', '图像与视频', '本机画图，或连接 ComfyUI 运行 H3 等图像与视频工作流。',
+                       'image', '打开生成面板', '画图 图片 视频 H3 MiniMax ComfyUI 图生视频')
 _OFFICE_PREVIEW = _Plugin('office-preview', 'Office 预览与转换', '生成 PDF 预览或转换格式，也可重新计算 Excel 公式。',
                          'file', '下载插件', 'office 文档 表格 预览 转换 pdf 重算')
 _DISCOVERY = (
-    ('可选扩展', (_HARNESS, _MODELS, _MEDIA, _OFFICE_PREVIEW)),
+    ('可选扩展', (_HARNESS, _MODELS, _MEDIA, _COMFY_MEDIA, _OFFICE_PREVIEW)),
     ('DeepSeek Harness 官方资源', (
         _Plugin('official_plugins', 'DeepSeek Harness 插件指南', '在浏览器查看 DSH 的插件索引和安装说明。',
                 'globe', '查看官方指南', 'dsh 原生 第三方 市场 marketplace'),
