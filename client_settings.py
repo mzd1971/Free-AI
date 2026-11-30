@@ -180,13 +180,15 @@ class SettingsPanel(tk.Frame):
             self.app.project.permission_mode.trace_remove('write', self._permission_trace)
             self.app.project.allow_write.trace_remove('write', self._file_permission_trace)
 
-    def select_category(self, category):
+    def select_category(self, category, *, plugin_tab='installed'):
         changed = category != self.category or bool(self.query.get())
         self.category = category
         if self.query.get():
             self.query.set('')
         else:
             self.render()
+        if category == 'plugins':
+            self.app.plugins_panel.show_tab(plugin_tab, reset_search=plugin_tab == 'installed')
         if changed and self._content_page is self.app.settings_area:
             self.app.settings_area.settle()
 

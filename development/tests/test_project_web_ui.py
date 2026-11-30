@@ -45,6 +45,8 @@ class NativeProjectWebScenario(unittest.TestCase):
             open_controls.assert_called_once_with(project.permissions_button)
         web_switch = project.controls.switches['web']
         self.assertEqual(web_switch.cget('state'), 'normal')
+        self.assertTrue(project.allow_web.get())
+        web_switch.invoke()
         self.assertFalse(project.allow_web.get())
 
         def send(task):
@@ -87,9 +89,13 @@ class NativeProjectWebScenario(unittest.TestCase):
             self.assertIs(app.sessions.project_settings(first)['allow_web'], True)
             self.assertIn('允许联网查资料', app.chat_hint.get())
             app.load_conversation(second)
+            self.assertTrue(project.allow_web.get())
+            self.assertTrue(project.menu_allow_web.get())
+            web_switch.invoke()
+            app.sessions = Sessions(scratch)
+            app.load_conversation(second)
             self.assertFalse(project.allow_web.get())
             self.assertFalse(project.menu_allow_web.get())
-            app.sessions = Sessions(scratch)
             app.load_conversation(first)
             self.assertTrue(project.allow_web.get())
             self.assertTrue(project.menu_allow_web.get())
@@ -155,7 +161,7 @@ class NativeProjectWebScenario(unittest.TestCase):
                 self.assertIn(content, body)
             self.assertNotIn('此网页正文仅供模型参考', body)
             app.new_conversation()
-            self.assertFalse(project.allow_web.get())
+            self.assertTrue(project.allow_web.get())
             app.load_conversation(first)
             restored = project.cards[-1]
             self.assertEqual(restored.result['web_sources'], card.result['web_sources'])

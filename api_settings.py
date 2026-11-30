@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import ipaddress
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
 import threading
+from urllib.parse import urlsplit
 
 
 DEFAULTS = {
@@ -27,6 +29,8 @@ DEFAULTS = {
 }
 MAX_FILE_BYTES = 128 * 1024
 MAX_KEY_BYTES = 8 * 1024
+LM_STUDIO_URL = 'http://127.0.0.1:1234/v1'
+LM_STUDIO_LOCAL_KEY = 'lm-studio'
 
 
 class APISettingsError(RuntimeError):
@@ -93,12 +97,14 @@ def _safe_path(path):
 
 def _preferences(values):
     from remote_api import normalize_base_url
-    if values.get('provider') not in ('deepseek', 'custom'):
-        raise APISettingsError('请选择 DeepSeek 或自定义接口。')
+    if values.get('provider') not in ('deepseek', 'custom', 'lmstudio'):
+        raise APISettingsError('请选择有效的 API 服务商。')
     try:
         base_url = normalize_base_url(values.get('base_url'))
     except Exception:
         raise APISettingsError('接口地址无效：请填写 HTTPS 地址，或本机 HTTP 地址；不能包含密钥、查询参数或账号。') from None
+    if values['provider'] == 'lmstudio':
+        lmstudio_url(base_url)
     model = values.get('model')
     if not isinstance(model, str) or not model.strip() or len(model) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in model):
         raise APISettingsError('请填写有效的模型名称。')
@@ -109,6 +115,23 @@ def _preferences(values):
         if type(values.get(name)) is not bool:
             raise APISettingsError('API 选项格式不正确，请重新保存。')
     return {**{name: values[name] for name in DEFAULTS}, 'base_url': base_url, 'model': model.strip()}
+
+
+def is_local_service(address):
+    host = urlsplit(address).hostname
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == 'localhost'
+
+
+def lmstudio_url(value):
+    from remote_api import normalize_base_url
+
+    address = normalize_base_url(value)
+    if not is_local_service(address) or urlsplit(address).path != '/v1':
+        raise APISettingsError('LM Studio 插件需要本机地址，且地址以 /v1 结尾。')
+    return address
 
 
 def _valid_key(value):
@@ -182,15 +205,19 @@ class APISettings:
         with self._lock:
             config, protected, notice = self._read()
             available = False
+            local_without_key = False
             try:
                 available = bool(self._key(config, protected, notice))
+                local_without_key = config['provider'] == 'lmstudio' and not available
             except APISettingsError as exc:
                 notice = str(exc)
             if not notice:
                 notice = ('密钥已由当前 Windows 账户加密保存。' if protected and available else
                           '密钥仅保留在当前窗口，关闭后需要重新填写。' if available else
+                          '已配置 LM Studio 本机接口。开启服务器认证时请填写令牌。' if local_without_key else
                           '尚未填写密钥。')
-            return {**config, 'key_saved': bool(protected), 'key_available': available, 'key_notice': notice}
+            return {**config, 'key_saved': bool(protected), 'key_notice': notice,
+                    'key_available': available or local_without_key}
 
     def get_key(self):
         with self._lock:
@@ -200,7 +227,8 @@ class APISettings:
         """Take one settings snapshot so a key never pairs with another URL."""
         with self._lock:
             config, protected, notice = self._read()
-            return dict(config), self._key(config, protected, notice)
+            key = self._key(config, protected, notice)
+            return dict(config), key or (LM_STUDIO_LOCAL_KEY if config['provider'] == 'lmstudio' else '')
 
     def _write(self, document):
         temporary = None

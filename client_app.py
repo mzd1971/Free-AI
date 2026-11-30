@@ -17,7 +17,7 @@ from capability_manager import PackageManager
 from composer_recall import ComposerRecall
 from model_catalog import RECOMMENDED_CHAT_MODEL_ID, chat_models, is_chat_model, model_name
 from app_skills import skill_catalog, get_skill, execute_skill
-from api_settings import APISettings
+from api_settings import APISettings, is_local_service
 from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopover, ConversationSearchPopover,
                                    ProjectFilePopover, attachment_options, capability_options,
                                    context_options, model_options, project_workspace_options, quick_action_options,
@@ -365,14 +365,12 @@ class ClientApp(ExistingActions):
         if not self.sidebar.activity_view:
             self.sidebar.toggle_activity()
 
-    def show_plugins(self, tab=None):
+    def show_plugins(self, tab='installed'):
         if self.current_page != 2:
             self.select_page(2)
-        self.settings_panel.select_category('plugins')
-        if tab:
-            self.plugins_panel.show_tab(tab)
+        self.settings_panel.select_category('plugins', plugin_tab=tab)
 
-    def open_plugin_action(self, key):
+    def open_plugin_action(self, key, *, anchor=None):
         if key == 'web':
             self.show_plugins('network')
         elif key in ('execution', 'harness'):
@@ -395,6 +393,15 @@ class ClientApp(ExistingActions):
             return show_media(self)
         elif key == 'training':
             self.open_training()
+        elif key == 'local-model-services':
+            from local_model_plugins import open_local_model_plugins
+
+            return open_local_model_plugins(self, anchor or self.plugins_button)
+        elif key == 'ai-migration':
+            if self.can_change_ai():
+                from ai_migration_panel import AIMigrationDialog
+
+                return AIMigrationDialog(self)
         elif key == 'office-authoring':
             self.attach_office()
         elif key == 'office-preview':
@@ -1742,8 +1749,10 @@ class ClientApp(ExistingActions):
         if self.backend == 'api':
             profile = self.api_settings.public()
             self._model_available = profile['key_available']
-            title = '在线 · ' + profile['model'] if self._model_available else 'API 待配置'
-            state = '联网 API · ' + profile['model'] if self._model_available else title
+            local = is_local_service(profile['base_url'])
+            provider = 'LM Studio' if profile['provider'] == 'lmstudio' else '本机 API' if local else '在线'
+            title = provider + ' · ' + profile['model'] if self._model_available else 'API 待配置'
+            state = title if local or not self._model_available else '联网 API · ' + profile['model']
         else:
             known = is_chat_model(self.manager.catalog, self.selected_model)
             self._model_available = known and self.manager.ready(self.selected_model)
@@ -1833,10 +1842,12 @@ class ClientApp(ExistingActions):
         self.refresh_capabilities()
         self.select_page(0)
         from urllib.parse import urlsplit
-        host = urlsplit(self.api_settings.public()['base_url']).netloc
+        profile = self.api_settings.public()
+        host = urlsplit(profile['base_url']).netloc
         if not self.project.enabled.get():
             self.chat_hint.set(shortcut_hint(self.send_key))
-        self.status.set('已选择联网 API。发送消息时，当前对话会发往 ' + host + '，服务商可能计费。')
+        self.status.set('发送时通过本机服务生成回答。' if is_local_service(profile['base_url'])
+                        else '已选择联网 API。发送消息时，当前对话会发往 ' + host + '，服务商可能计费。')
         return True
 
     def use_local_mode(self):

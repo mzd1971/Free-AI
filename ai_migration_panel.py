@@ -4,9 +4,10 @@ import os
 from pathlib import Path
 import sqlite3
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, scrolledtext
 
 import ai_migration
+from ui_controls import SwitchRow
 from ui_kit import COLORS as C, FlatButton, Icon, RoundedFrame, ScrollArea, display_scale, label
 from ui_motion import dismiss_dialog, show_dialog
 from ui_popover import _absolute_geometry, _monitor_work_area
@@ -33,6 +34,7 @@ class AIMigrationDialog(tk.Toplevel):
         self.project_folders = {}
         self.scale = display_scale(self)
         self.notice = tk.StringVar(self)
+        self.include_checks = tk.BooleanVar(self, False)
 
         content = tk.Frame(self, bg=C['surface'])
         content.pack(fill='both', expand=True, padx=self.px(22), pady=self.px(16))
@@ -95,7 +97,8 @@ class AIMigrationDialog(tk.Toplevel):
         self.import_mode.configure(variant='ghost')
         self.action.configure(text='保存迁移包…', command=self.save_export, state='disabled')
         try:
-            bundle = ai_migration.collect_bundle(self.app.sessions, self.app.personal_memory, self.export_ai)
+            bundle = ai_migration.collect_bundle(self.app.sessions, self.app.personal_memory, self.export_ai,
+                                                 include_checks=self.include_checks.get())
             summary = ai_migration.bundle_summary(bundle)
         except STORAGE_ERRORS as error:
             self.notice.set(f'无法预览导出内容。{error}')
@@ -110,8 +113,27 @@ class AIMigrationDialog(tk.Toplevel):
                   color=C['text'], bold=True).pack(fill='x', pady=(self.px(14), self.px(5)))
         self.wrap(self.body, '导出范围为当前 AI 的身份、已保存的文字对话、专属记忆、共同经历及记忆修订历史。'
                   '所有助手共享的记忆、训练记录、模型、API 配置和密钥、附件及项目文件留在本机。').pack(fill='x')
+        SwitchRow(self.body, '附带项目验收证据', self.include_checks, self.show_export,
+                  description='只带走已记为经验的验收命令、退出码和部分输出。', bg=C['surface']).pack(
+                      fill='x', pady=(self.px(8), 0))
+        if self.include_checks.get():
+            self.show_checks(self.body, bundle)
         self.scroll.bind_wheel(self.body)
         self.action.configure(state='normal')
+
+    def show_checks(self, parent, bundle):
+        checks = bundle.get('project_checks', ())
+        if not checks:
+            self.wrap(parent, '没有找到可导出的验收证据。').pack(fill='x')
+            return
+        self.wrap(parent, f'{len(checks)} 条历史验收证据', color=C['text'], bold=True).pack(fill='x', pady=(7, 4))
+        preview = scrolledtext.ScrolledText(parent, height=6, wrap='char', borderwidth=0,
+                                           bg=C['input'], fg=C['text'])
+        preview.insert('1.0', '\n\n'.join(
+            f'命令 {check["command"]}\n退出码 {check["returncode"]}' +
+            (f'\n{check["output"]}' if check['output'] else '') for check in checks))
+        preview.configure(state='disabled')
+        preview.pack(fill='x')
 
     def show_summary(self, parent, summary):
         self.wrap(parent, summary['name'], size=14, color=C['text'], bold=True).pack(fill='x')
@@ -196,6 +218,8 @@ class AIMigrationDialog(tk.Toplevel):
             return
         self.bundle = bundle
         self.show_summary(self.preview, summary)
+        if bundle.get('project_checks'):
+            self.show_checks(self.preview, bundle)
         if existing is not None:
             self.wrap(self.preview, '这份迁移包已导入，可打开本机的 AI。').pack(fill='x', pady=(self.px(10), 0))
             self.action.configure(text='打开已导入的 AI', state='normal')

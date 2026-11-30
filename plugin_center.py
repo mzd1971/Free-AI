@@ -23,26 +23,28 @@ class _Plugin:
 _MAIN_TABS = {'installed': ('本机能力', 'grid'), 'connectors': ('MCP', 'code'), 'network': ('联网权限', 'globe')}
 _TOOLS_TABS = ('connectors', 'network', 'indexes')
 _SEARCH_LABELS = {'installed': '搜索本机能力', 'discover': '搜索目录', 'connectors': '搜索连接器'}
-_BUILT_INS = (
-    ('对话工具', (
-        _Plugin('web', '网页搜索与阅读', '搜索公开网页，并读取页面内容作为回答参考。',
-                'globe', '管理联网权限', '联网 浏览器 网站 web'),
-        _Plugin('skills', '技能与本机工具', '浏览写作、翻译、代码审查等技能，以及计算、JSON 检查和 CSV 统计工具。',
-                'sparkle', '查看技能', '任务 skill'),
-        _Plugin('office-authoring', 'Office 文件', '读取 Word、Excel 和 PowerPoint 文件。回答可另存为 Office 文件。',
-                'file', '添加 Office 文件', 'office 文档 表格 演示 docx xlsx pptx'),
-    )),
-    ('项目与训练', (
-        _Plugin('execution', '项目执行工具', '配置项目助手使用的执行方式、编辑器和终端。',
-                'terminal', '打开编程工具', '项目 文件 命令 执行 引擎 代码 code'),
-        _Plugin('training', '训练工作台', '准备训练数据、训练模型并查看训练记录和验收结果。',
-                'grid', '打开工作台', '数据集 微调 经验 training'),
-    )),
+_CHAT_TOOLS = (
+    _Plugin('web', '网页搜索与阅读', '搜索公开网页，并读取页面内容作为回答参考。联网权限随对话保存。',
+            'globe', '管理联网权限', '联网 浏览器 网站 web'),
+    _Plugin('skills', '技能库', '查看写作、翻译和代码审查技能，以及计算、JSON 检查和 CSV 统计工具。',
+            'sparkle', '打开技能库', '任务 方法 Agent Skills skill'),
+    _Plugin('office-authoring', 'Office 文件', '读取 Word、Excel 和 PowerPoint 文件。回答可另存为 Office 文件。',
+            'file', '添加 Office 文件', 'office 文档 表格 演示 docx xlsx pptx'),
+)
+_PROJECT_TOOLS = (
+    _Plugin('execution', '项目执行工具', '配置项目助手使用的执行方式、编辑器和终端。',
+            'terminal', '打开编程工具', '项目 文件 命令 执行 引擎 代码 code'),
+    _Plugin('ai-migration', 'AI 迁移与项目证据', '预览和导出当前 AI，也可选择带走项目验收证据。',
+            'file', '打开迁移', '导入 导出 备份 记忆 经验 Hermes'),
+    _Plugin('training', '训练工作台', '准备训练数据、训练模型并查看训练记录和验收结果。',
+            'grid', '打开工作台', '数据集 微调 经验 training'),
 )
 _HARNESS = _Plugin('harness', 'DeepSeek Harness', '为项目助手安装和配置可选的 DeepSeek Harness 执行组件。',
                    'terminal', '管理执行组件', 'dsh 项目 执行 审查 编程 代码 安装')
 _MODELS = _Plugin('models', '聊天模型', '查找并下载可在本机使用的聊天模型。',
                   'memory', '浏览模型', '本机 本地 Hugging Face LLM 下载')
+_LOCAL_MODELS = _Plugin('local-model-services', '本机模型服务', '连接 LM Studio、Ollama 或 Jan，读取可用模型。',
+                        'memory', '配置本机连接', '本机 本地 模型 推理 localhost LM Studio Ollama Jan')
 _MEDIA = _Plugin('media', '媒体扩展', '按需添加看图、语音识别和图片生成组件。',
                  'image', '浏览媒体扩展', '语音 转文字 图片 音频 多模态 下载')
 _COMFY_MEDIA = _Plugin('comfy-media', '图像与视频', '本机画图，或连接 ComfyUI 运行 H3 等图像与视频工作流。',
@@ -161,7 +163,7 @@ class PluginCenter(tk.Frame):
         if event.widget is self:
             self.query.trace_remove('write', self._trace)
 
-    def show_tab(self, tab):
+    def show_tab(self, tab, *, reset_search=False):
         if tab not in self.tabs:
             raise ValueError(f'未知插件标签页 {tab}')
         if tab == 'connectors' and self.connectors is None:
@@ -199,11 +201,15 @@ class PluginCenter(tk.Frame):
         else:
             self.search.pack_forget()
         show_page(shown, previous if previous.winfo_manager() else None)
-        if changed:
+        if reset_search:
+            self.query.set('')
+        elif changed:
             self.query.set(self._queries.get(tab, ''))
         else:
             self._apply_search()
         self.refresh()
+        if reset_search:
+            self.area.canvas.yview_moveto(0)
         if previous is shown and changed:
             self.area.settle()
 
@@ -247,7 +253,8 @@ class PluginCenter(tk.Frame):
         if media:
             downloaded.append(_Plugin('media', _MEDIA.title, f'已下载 {media}。',
                                       _MEDIA.icon, '管理媒体扩展', _MEDIA.keywords))
-        groups = (*_BUILT_INS, ('模型管理', (models,)))
+        groups = (('常用', (models, *_CHAT_TOOLS)), ('项目与训练', _PROJECT_TOOLS),
+                  ('按需连接', (_LOCAL_MODELS,)))
         return (*groups, ('已下载的扩展', tuple(downloaded))) if downloaded else groups
 
     def _render_catalog(self, *_):
@@ -291,7 +298,7 @@ class PluginCenter(tk.Frame):
         mark = RoundedFrame(content, bg=C['tint'], border=C['tint'], radius=9, padding=(8, 8))
         mark.pack(side='left', padx=(0, round(12 * scale)))
         Icon(mark.body, plugin.icon, size=21).pack()
-        action = FlatButton(content, plugin.action, lambda: self.app.open_plugin_action(plugin.key),
+        action = FlatButton(content, plugin.action, lambda: self.app.open_plugin_action(plugin.key, anchor=action),
                             icon='chevron_right', icon_side='right', variant='ghost',
                             height=32, font_size=10, radius=8)
         action.pack(side='right', padx=(round(10 * scale), 0))

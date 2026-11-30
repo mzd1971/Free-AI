@@ -438,22 +438,28 @@ class MemoryPanel:
         citation = experience_source(row)
         session = citation['session'] if citation else None
         task_source = citation and citation['mode'] == PROJECT_EXPERIENCE_MODE and row['source'] == 'user'
+        imported_check = None
         if session and row['agent_id'] == self.app.ai_id:
             try:
                 if self.app.sessions.session_agent(session) == self.app.ai_id:
                     self._source_session = session
                     if task_source:
                         self._source_task_reply = int(citation['reply'])
+                        imported_check = self.app.sessions.imported_project_check(session, self._source_task_reply, self.app.ai_id)
             except ValueError:
                 pass
         if self._source_session:
-            self.conversation_button.configure(text='回到原任务' if task_source else '回到原对话')
+            self.conversation_button.configure(text='回到原任务' if task_source and not imported_check else '回到原对话')
             self.conversation_button.pack(anchor='w', pady=(0, 5))
         else:
             self.conversation_button.pack_forget()
         source = ('你定义的记忆' if row['source'] == 'user'
                   else 'AI 记下 · 已核实' if row['verified'] else 'AI 记下 · 尚未核实')
         evidence = row['evidence']
+        if imported_check:
+            evidence += '\n\n导入的历史验收证据 · 退出码 0\n命令 ' + imported_check['command']
+            if imported_check['output']:
+                evidence += '\n\n输出摘录\n' + imported_check['output']
         self._source_evidence = evidence
         self.source_button.configure(state='normal' if evidence else 'disabled')
         if evidence:
@@ -466,7 +472,8 @@ class MemoryPanel:
                 self._write_source()
             else:
                 self.close_source()
-        origin = ('原项目任务的验收记录' if task_source else '聊天对话' if evidence.startswith(('对话', '用户原话')) else
+        origin = ('导入的历史验收证据' if imported_check else '原项目任务的验收记录' if task_source else
+                  '聊天对话' if evidence.startswith(('对话', '用户原话')) else
                   '项目任务' if evidence.startswith('项目运行') else evidence[:60])
         state = '\n已归档，暂不参与自动检索。' if row['archived'] else ''
         self.provenance.configure(text=source + ('\n来源：' + origin if origin else '') + state)

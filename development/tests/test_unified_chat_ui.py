@@ -81,7 +81,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             open_controls.assert_called_once_with(project.permissions_button)
         self.assertEqual(app.sidebar.mode_button.cget('text'), 'Free AI')
         self.assertTrue(project.assistant_enabled.get())
-        self.assertFalse(project.allow_web.get())
+        self.assertTrue(project.allow_web.get())
         self.assertFalse(controls.mode_buttons['automatic'].option.enabled)
         for control in (controls.switches['write'], controls.actions['editor'], controls.actions['terminal'], controls.actions['check']):
             self.assertEqual(control.cget('state'), 'disabled')
@@ -120,6 +120,8 @@ class NativeUnifiedChatScenario(unittest.TestCase):
         app.load_conversation(first_plain_session)
         self.assertFalse(project.assistant_enabled.get())
         app.new_conversation()
+        web_switch.invoke()
+        self.assertFalse(project.allow_web.get())
         workspace = ARTIFACTS / 'sample_project'
         workspace.mkdir()
         project_file = workspace / 'value.txt'
@@ -272,7 +274,7 @@ class NativeUnifiedChatScenario(unittest.TestCase):
             tool_switch.invoke()
             app.new_conversation()
             self.assertTrue(project.assistant_enabled.get())
-            self.assertFalse(project.allow_web.get())
+            self.assertTrue(project.allow_web.get())
             app.sessions = Sessions(ARTIFACTS)
             app.load_conversation(identity)
             self.assertFalse(project.assistant_enabled.get())

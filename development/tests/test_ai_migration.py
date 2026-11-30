@@ -1,6 +1,7 @@
 """Single-AI bundle migration with disposable conversations and memory databases."""
 
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -58,6 +59,44 @@ class AIMigrationTests(unittest.TestCase):
 
     def collect(self):
         return collect_bundle(self.source_sessions, self.source_memory, self.agent_id)
+
+    def test_optional_project_check_survives_migration_as_historical_evidence(self):
+        source_folder = self.root / 'Source Project'
+        target_folder = self.root / 'Target Project'
+        source_folder.mkdir()
+        target_folder.mkdir()
+        chat = self.source_sessions.create(self.agent_id)
+        self.source_sessions.append(chat, 'user', '修复计算结果并运行检查')
+        check = {'status': 'passed', 'returncode': 0, 'current': True, 'argv': ['python', '-m', 'unittest'],
+                 'fingerprint_before': 'same', 'fingerprint_after': 'same', 'output': 'Ran 2 tests\nOK'}
+        index = self.source_sessions.append_project_reply(
+            chat, dict(answer='检查已通过。', run_dir=str(source_folder / 'run'), acceptance=check), str(source_folder), '')
+        reply = self.source_sessions.project_experience_source(chat, index, self.agent_id)['reply_id']
+        experience, _ = self.source_memory.save_project_experience(
+            '复查方法', '做法：运行单元测试。', agent_id=self.agent_id, workspace=str(source_folder),
+            session_id=chat, reply_id=reply)
+        self.assertNotIn('project_checks', self.collect())
+
+        bundle = collect_bundle(self.source_sessions, self.source_memory, self.agent_id, include_checks=True)
+        self.assertEqual(bundle['project_checks'], [dict(session=chat, reply=str(reply), command='python -m unittest',
+                                                        returncode=0, output='Ran 2 tests\nOK')])
+        path = self.root / 'with-evidence.freeai.json'
+        write_bundle(path, bundle)
+        bundle = read_bundle(path)
+        bad = deepcopy(bundle)
+        bad['project_checks'][0]['reply'] = str(reply + 1)
+        with self.assertRaises(ValueError):
+            import_bundle(self.target_sessions, self.target_memory, bad)
+        imported = import_bundle(self.target_sessions, self.target_memory, bundle,
+                                 project_folders={experience['workspace']: str(target_folder)})
+        restored_chat, restored_ai = imported['session_id'], imported['ai_id']
+        reexport = collect_bundle(self.target_sessions, self.target_memory, restored_ai, include_checks=True)
+        receipt, = reexport['project_checks']
+        self.assertEqual(receipt['session'], restored_chat)
+        self.assertEqual(self.target_sessions.imported_project_check(restored_chat, int(receipt['reply']), restored_ai),
+                         {'command': 'python -m unittest', 'output': 'Ran 2 tests\nOK'})
+        self.assertIsNone(self.target_sessions.imported_project_check(restored_chat, int(receipt['reply']), DEFAULT_AI_ID))
+        self.assertEqual(self.target_sessions.project_runs(restored_chat), [])
 
     def test_renamed_archived_chat_still_travels_with_identity(self):
         original = self.source_sessions.create(self.agent_id)

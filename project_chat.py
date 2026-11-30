@@ -943,8 +943,8 @@ class ProjectConversation:
         self.permission_mode = tk.StringVar(value='standard')
         self.menu_permission_mode = tk.StringVar(value='standard')
         self.allow_write = tk.BooleanVar(value=True)
-        self.allow_web = tk.BooleanVar(value=False)
-        self.menu_allow_web = tk.BooleanVar(value=False)
+        self.allow_web = tk.BooleanVar(value=True)
+        self.menu_allow_web = tk.BooleanVar(value=True)
         self.assistant_enabled = tk.BooleanVar(value=True)
         self.menu_assistant_enabled = tk.BooleanVar(value=True)
         self.use_memory = tk.BooleanVar(value=False)
@@ -1197,7 +1197,7 @@ class ProjectConversation:
         if not isinstance(mode, str) or mode not in PROJECT_PERMISSION_MODES:
             mode = 'standard' if allow_write else 'readonly'
         self.apply_permission(mode, allow_write)
-        self.allow_web.set(settings.get('allow_web') is True)
+        self.allow_web.set(settings.get('allow_web', True) is True)
         self.menu_allow_web.set(self.allow_web.get())
         self.assistant_enabled.set(settings.get('assistant_enabled', True) is not False)
         self.menu_assistant_enabled.set(self.assistant_enabled.get())

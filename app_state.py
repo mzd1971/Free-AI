@@ -100,6 +100,9 @@ class Sessions:
                 CREATE TABLE IF NOT EXISTS messages_memory_notices(
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                     text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS imported_project_checks(
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    command TEXT NOT NULL, output TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
                 CREATE TABLE IF NOT EXISTS conversation_drafts(
                     draft_key TEXT PRIMARY KEY NOT NULL,
@@ -754,6 +757,14 @@ class Sessions:
                 FROM messages WHERE id=? AND session_id=? AND role='assistant'
             ''', (session_id, message_id, session_id)).fetchone()
         return row[0] if row is not None else None
+
+    def imported_project_check(self, session_id, message_id, agent_id):
+        with self.connect() as db:
+            row = db.execute('''SELECT receipt.command,receipt.output FROM imported_project_checks receipt
+                JOIN messages m ON m.id=receipt.message_id JOIN session_identity i ON i.session_id=m.session_id
+                WHERE m.session_id=? AND m.id=? AND m.role='assistant' AND i.agent_id=?''',
+                (session_id, message_id, agent_id)).fetchone()
+        return dict(command=row[0], output=row[1]) if row is not None else None
 
     def get(self, key, default=None):
         with self.connect() as db:

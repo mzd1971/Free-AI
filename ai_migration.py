@@ -12,20 +12,24 @@ import tempfile
 import unicodedata
 from uuid import uuid4
 
-from agent_memory import (AgentMemoryStore, EXPERIENCE_KIND, KINDS, SHARED_EXPERIENCE_ORIGIN,
+from agent_memory import (AgentMemoryStore, EXPERIENCE_KIND, KINDS, PROJECT_EXPERIENCE_MODE, SHARED_EXPERIENCE_ORIGIN,
                           STATUSES, _text, _workspace)
 from app_state import _profile_details
 from memory_correction import CORRECTION_EVIDENCE_PREFIX
-from shared_experience import _SOURCE, experience_session_id, experience_source
+from shared_experience import _SOURCE, _has_credentials, experience_session_id, experience_source
 
 
 FORMAT = 'free-ai-identity'
 VERSION = 1
+CHECKS_VERSION = 2
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 _ROOT = ('format', 'version', 'profile', 'active_session', 'chats', 'memories')
 _PROFILE = ('id', 'name', 'description', 'created', 'updated')
 _CHAT = ('id', 'title', 'updated', 'messages')
 _MESSAGE = ('id', 'role', 'content')
+_CHECK = ('session', 'reply', 'command', 'returncode', 'output')
+_COMMAND_LIMIT = 320
+_OUTPUT_LIMIT = 1200
 _MEMORY = ('title', 'content', 'kind', 'scope', 'workspace', 'source', 'status', 'created', 'updated',
            'evidence', 'verified', 'pinned', 'importance', 'archived', 'access_count', 'last_access',
            'retention_state', 'origin')
@@ -95,8 +99,11 @@ def _memory_experience_source(row):
 
 
 def _validate(bundle):
-    _object(bundle, _ROOT)
-    if bundle['format'] != FORMAT or type(bundle['version']) is not int or bundle['version'] != VERSION:
+    version = bundle.get('version') if isinstance(bundle, dict) else None
+    if type(version) is not int or version not in (VERSION, CHECKS_VERSION):
+        raise ValueError('不支持这个迁移包版本。请检查应用版本和文件格式。')
+    _object(bundle, (*_ROOT, 'project_checks') if version == CHECKS_VERSION else _ROOT)
+    if bundle['format'] != FORMAT:
         raise ValueError('不支持这个迁移包版本。请检查应用版本和文件格式。')
     profile = bundle['profile']
     _object(profile, _PROFILE)
@@ -108,6 +115,7 @@ def _validate(bundle):
     _stamp(profile['updated'])
     chat_ids = set()
     message_ids = set()
+    assistant_replies = set()
     for chat in _array(bundle['chats']):
         _object(chat, _CHAT)
         if not _ID.fullmatch(_plain(chat['id'], 100)) or chat['id'] in chat_ids:
@@ -122,12 +130,15 @@ def _validate(bundle):
                     or not 1 <= message_id < 2**63 or message_id in message_ids):
                 raise _invalid()
             message_ids.add(message_id)
+            if version == CHECKS_VERSION and message['role'] == 'assistant':
+                assistant_replies.add((chat['id'], str(message_id)))
             _plain(message['content'], MAX_BUNDLE_BYTES)
     active = bundle['active_session']
     if active is not None and _plain(active, 100) not in chat_ids:
         raise _invalid()
 
     keys = set()
+    project_sources = set()
     for row in _array(bundle['memories']):
         _object(row, (*_MEMORY, 'revisions'))
         _memory_text(row)
@@ -156,12 +167,68 @@ def _validate(bundle):
         elif row['origin'] != '' or _title_key(row['title']).startswith('@experience:'):
             raise _invalid()
         source = _memory_experience_source(row)
+        if source and source['mode'] == PROJECT_EXPERIENCE_MODE and row['scope'] == 'project':
+            project_sources.add((source['session'], source['reply']))
         key = (('experience', source['session'], source['reply']) if source
                else (row['scope'], workspace, _title_key(row['title'])))
         if key in keys:
             raise _invalid()
         keys.add(key)
+    if version == CHECKS_VERSION:
+        _validate_checks(bundle['project_checks'], assistant_replies & project_sources)
     return bundle
+
+
+def _validate_checks(checks, valid_sources):
+    seen = set()
+    for check in _array(checks):
+        _object(check, _CHECK)
+        source = (_plain(check['session'], 100), _plain(check['reply'], 19))
+        command = _plain(check['command'], _COMMAND_LIMIT)
+        output = _plain(check['output'], _OUTPUT_LIMIT)
+        if (source not in valid_sources or source in seen or type(check['returncode']) is not int
+                or check['returncode'] != 0 or not command.strip() or _has_credentials(command + '\n' + output)):
+            raise _invalid()
+        seen.add(source)
+
+
+def _collect_checks(db, chats, memories):
+    from project_experience import passed_check
+
+    sources = {}
+    for row in memories:
+        source = _memory_experience_source(row)
+        if row['scope'] == 'project' and source and source['mode'] == PROJECT_EXPERIENCE_MODE:
+            sources[(source['session'], source['reply'])] = row['workspace']
+    receipts = []
+    for session in dict.fromkeys(session for session, _reply in sources):
+        if session not in chats:
+            continue
+        messages = chats[session]['messages']
+        runs = {row['assistant_index']: row for row in db.execute('''SELECT assistant_index,result_json,workspace
+            FROM session_project_runs WHERE session_id=?''', (session,))}
+        imported = {row['message_id']: row for row in db.execute('''SELECT receipt.* FROM imported_project_checks receipt
+            JOIN messages m ON m.id=receipt.message_id WHERE m.session_id=?''', (session,))}
+        for index, message in enumerate(messages):
+            reply = str(message['id'])
+            workspace = sources.get((session, reply))
+            if not workspace or message['role'] != 'assistant':
+                continue
+            run = runs.get(index)
+            check = passed_check(json.loads(run['result_json'])) if run and _workspace(run['workspace']) == workspace else None
+            if check:
+                argv = check['argv']
+                full_command = ' '.join(argv)
+                command = ('项目检查（命令含敏感内容）' if _has_credentials(full_command) else
+                           ' '.join([Path(argv[0]).name, *argv[1:]])[:_COMMAND_LIMIT])
+                output = str(check.get('output') or '')
+                output = ('（输出含敏感内容）' if _has_credentials(output) else output[:_OUTPUT_LIMIT])
+            elif (receipt := imported.get(message['id'])) is not None:
+                command, output = receipt['command'], receipt['output']
+            else:
+                continue
+            receipts.append(dict(session=session, reply=reply, command=command, returncode=0, output=output))
+    return receipts
 
 
 def _encode(bundle):
@@ -190,7 +257,7 @@ def _connected(sessions, store, *, write=False):
         yield db
 
 
-def collect_bundle(sessions, memory_store, agent_id):
+def collect_bundle(sessions, memory_store, agent_id, *, include_checks=False):
     """Snapshot only this AI's visible data from the two local stores."""
     with _connected(sessions, memory_store) as db:
         profile = sessions._ai_profile(db, agent_id)
@@ -214,9 +281,12 @@ def collect_bundle(sessions, memory_store, agent_id):
                 AND m.workspace=r.workspace
             WHERE m.agent_id=? AND m.scope IN ('agent','project') AND m.origin!='training' ORDER BY r.id''', (agent_id,)):
             memories[row['memory_id']]['revisions'].append({field: row[field] for field in _REVISION})
+        checks = _collect_checks(db, chats, memories.values()) if include_checks else []
     bundle = {'format': FORMAT, 'version': VERSION, 'profile': profile,
               'active_session': active if isinstance(active, str) and active in chats else next(iter(chats), None),
               'chats': list(chats.values()), 'memories': list(memories.values())}
+    if checks:
+        bundle.update(version=CHECKS_VERSION, project_checks=checks)
     return _validate(bundle)
 
 
@@ -354,6 +424,9 @@ def import_bundle(sessions, memory_store, bundle, *, project_folders=None):
                     reply_ids[(chat['id'], str(msg['id']))] = str(cursor.lastrowid)
         for row in bundle['memories']:
             _insert_memory(db, row, agent_id, chat_ids, reply_ids, folders)
+        db.executemany('INSERT INTO imported_project_checks(message_id,command,output) VALUES(?,?,?)',
+                       ((int(reply_ids[(check['session'], check['reply'])]), check['command'], check['output'])
+                        for check in bundle.get('project_checks', ())))
         active = chat_ids.get(bundle['active_session'])
         if active:
             db.execute('INSERT INTO settings(key,value) VALUES(?,?)', ('client_ai_session:' + agent_id, json.dumps(active)))
