@@ -63,7 +63,7 @@ def progress():
         return
     if not app.busy and not panel._pending:
         target=args.target if args.mode=='fuzzy' else 'yahma/alpaca-cleaned'
-        if phase=='search' and target in panel._repositories and panel.search_message.get().startswith('找到'):
+        if phase=='search' and not panel._showing_recommendations and target in panel._repositories:
             phase='preview'
             panel.repository_tree.selection_set(target)
             panel.repository_tree.event_generate('<<TreeviewSelect>>')
@@ -97,7 +97,7 @@ def start():
     if args.mode=='theme':
         ready()
         return
-    app.toggle_online_data()
+    app.select_training_data_source('online')
     if args.mode=='links':
         from unittest.mock import patch
         panel=app.dataset_panel

@@ -44,6 +44,10 @@ _CATALOG = (
 )
 RECOMMENDED_DATASETS = tuple((entry.title, entry.repository, entry.description) for entry in _CATALOG)
 _RECOMMENDATIONS_BY_ID = {entry.repository.casefold(): entry for entry in _CATALOG}
+DATASET_CATEGORIES = {
+    'all': '全部', 'chinese': '中文', 'english': '英文',
+    'chat': '对话', 'code': '代码', 'math': '数学',
+}
 
 _ALIASES = {
     'chinese': ('中文', '汉语', '简体中文', '简体', 'chinese', 'zh', 'cn'),
@@ -184,14 +188,16 @@ def dataset_match(query, terms, repository, tags=()):
     return 30 + sum(scores) / len(scores)
 
 
-def recommend_datasets(query='', *, limit=20):
+def recommend_datasets(query='', *, category='all', limit=20):
     """Return matching curated suggestions without making network requests."""
+    if category not in DATASET_CATEGORIES:
+        raise ValueError('未知的推荐数据集分类。')
     terms = query_terms(query)
     if query.strip() and not terms:
         return []
     ranked = [
         (dataset_match(query, terms, entry.repository), entry)
-        for entry in _CATALOG
+        for entry in _CATALOG if category == 'all' or category in entry.topics
     ]
     ranked.sort(key=lambda match: match[0], reverse=True)
     return [

@@ -5,8 +5,10 @@ from threading import Event
 import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import hf_datasets
+from hf_dataset_catalog import DATASET_CATEGORIES, recommend_datasets
 from hf_dataset_panel import DATASET_HOME, RECOMMENDED_DATASETS, HuggingFaceDatasetPanel
 from ui_kit import ScrollArea, set_text_size, setup_theme
 
@@ -68,6 +70,21 @@ class TrainerFixture:
             callback(value)
         self.busy = False
         done(result)
+
+
+class DatasetCategoryTests(unittest.TestCase):
+    def test_categories_group_curated_recommendations_and_intersect_with_search(self):
+        self.assertEqual(tuple(DATASET_CATEGORIES), ('all', 'chinese', 'english', 'chat', 'code', 'math'))
+        chinese = {item['id'] for item in recommend_datasets(category='chinese')}
+        conversation = {item['id'] for item in recommend_datasets(category='chat')}
+        self.assertIn('opencsg/smoltalk-chinese', chinese & conversation)
+        self.assertIn('HuggingFaceH4/no_robots', conversation - chinese)
+        self.assertEqual([item['id'] for item in recommend_datasets('alpca', category='code')],
+                         ['sahil2801/CodeAlpaca-20k'])
+        self.assertEqual([item['id'] for item in recommend_datasets(category='math')], ['openai/gsm8k'])
+        self.assertEqual(recommend_datasets('代码', category='math'), [])
+        with self.assertRaisesRegex(ValueError, '分类'):
+            recommend_datasets(category='unknown')
 
 
 class DatasetPanelTests(unittest.TestCase):
@@ -209,6 +226,33 @@ class DatasetPanelTests(unittest.TestCase):
         self.preview.assert_not_called()
         self.import_data.assert_not_called()
         self.assertFalse(self.app.tasks)
+
+    def test_category_updates_local_recommendations_and_invalidates_old_search(self):
+        panel = self.panel
+        panel.category_buttons['chinese'].invoke()
+        self.assertEqual(panel.category, 'chinese')
+        self.assertEqual(panel.category_buttons['chinese'].variant, 'selected')
+        self.assertEqual(set(panel.repository_tree.get_children()),
+                         {item['id'] for item in recommend_datasets(category='chinese')})
+        self.assertFalse(self.app.tasks)
+        with patch('hf_dataset_panel.webbrowser.open') as opened:
+            panel.website_button.invoke()
+            self.assertEqual(parse_qs(urlsplit(opened.call_args.args[0]).query), {'language': ['language:zh']})
+        panel.search_button.invoke()
+        panel.category_buttons['math'].invoke()
+        self.app.complete()
+        self.search_data.assert_called_once_with('中文', cancel=self.app.cancel_event)
+        self.assertEqual(panel.repository_tree.get_children(), ('openai/gsm8k',))
+        self.assertIn('分类已切换', panel.search_message.get())
+        self.splits.assert_not_called()
+
+    def test_explicit_hub_search_uses_curated_repository_name_as_online_query(self):
+        _, repo_id, _ = RECOMMENDED_DATASETS[0]
+        self.panel.query.set(repo_id)
+        self.panel.search_button.invoke()
+        self.app.complete()
+        self.search_data.assert_called_once_with(repo_id, cancel=self.app.cancel_event)
+        self.splits.assert_not_called()
 
     def test_nontraining_split_can_preview_but_cannot_import(self):
         self._preview_train()

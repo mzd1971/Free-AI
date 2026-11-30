@@ -3,12 +3,13 @@ import json
 import logging
 import tkinter as tk
 from tkinter import ttk
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 import webbrowser
 
 import hf_datasets
-from hf_dataset_catalog import RECOMMENDED_DATASETS, recommend_datasets
-from ui_kit import COLORS as C, FlatButton, background, label, ui_font
+from hf_dataset_catalog import DATASET_CATEGORIES, RECOMMENDED_DATASETS, recommend_datasets
+from keyboard_shortcuts import is_ime_event
+from ui_kit import COLORS as C, FlatButton, background, display_scale, label, ui_font
 
 
 DATASET_HOME = 'https://huggingface.co/datasets'
@@ -41,26 +42,31 @@ class HuggingFaceDatasetPanel(tk.Frame):
         self._pending = False
         self._query_version = 0
         self._traces = []
+        self.category = 'all'
+        self._showing_recommendations = True
+        self._selected_query = None
 
         header = tk.Frame(self, bg=background(self))
         header.pack(fill='x')
-        heading = label(header, 'Hugging Face 训练数据', size=12, bold=True, anchor='w')
+        heading = label(header, '数据集', size=12, bold=True, anchor='w')
         website = tk.Frame(header, bg=background(self))
-        self.website_button = FlatButton(website, '数据集官网', lambda: webbrowser.open(DATASET_HOME), icon='globe',
+        self.website_button = FlatButton(website, '在浏览器打开', self._open_website, icon='globe',
                                          variant='ghost', font_size=10, height=30)
         self.website_button.pack(side='right')
         self._responsive_row(header, heading, website)
-        self._wrap(self, text='可搜“中文”“代码”“数学”，也支持部分名称和近似拼写。选择数据集后自动预览。').pack(fill='x')
+        self._wrap(self, text='输入关键词、仓库名或 Hugging Face 数据集链接。').pack(fill='x')
         search = tk.Frame(self, bg=background(self))
         search.pack(fill='x', pady=(6, 4))
-        label(search, '数据集', size=11).pack(side='left', padx=(0, 8))
-        self.search_button = FlatButton(search, '搜索', self.search, icon='search', variant='primary', height=32, font_size=11)
-        self.search_button.pack(side='right', padx=(8, 0))
-        self.query_entry = ttk.Combobox(search, textvariable=self.query, width=12,
+        search_action = tk.Frame(search, bg=background(self))
+        self.search_button = FlatButton(search_action, '搜索 Hugging Face', self.search, icon='search',
+                                        variant='primary', height=32, font_size=10)
+        self.search_button.pack(anchor='e')
+        self.query_entry = ttk.Combobox(search, textvariable=self.query, width=14,
                                         values=tuple(f'{title} · {repository}' for title, repository, _ in RECOMMENDED_DATASETS))
-        self.query_entry.pack(side='left', fill='x', expand=True)
         self.query_entry.bind('<Return>', self.search)
         self.query_entry.bind('<<ComboboxSelected>>', self._choose_recommendation)
+        self._responsive_row(search, self.query_entry, search_action, stretch=0)
+        self._build_categories()
         self._wrap(self, textvariable=self.search_message).pack(fill='x')
 
         self.result_area = tk.Frame(self, bg=background(self))
@@ -78,8 +84,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
                      (self.split_name, self._split_changed), (self.import_count, self._mapping_changed)]
         callbacks.extend((variable, self._mapping_changed) for variable in self.fields.values())
         self._traces.extend((variable, variable.trace_add('write', callback)) for variable, callback in callbacks)
-        self._show_repositories(list(self._recommendation_records.values()))
-        self.search_message.set('下面是推荐数据集。可直接选择，也可搜索更多。')
+        self._show_recommendations()
         self.sync_busy()
 
     def destroy(self):
@@ -95,7 +100,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
         return widget
 
     @staticmethod
-    def _responsive_row(frame, *widgets):
+    def _responsive_row(frame, *widgets, stretch=None):
         layout = None
 
         def reflow(event=None):
@@ -105,7 +110,8 @@ class HuggingFaceDatasetPanel(tk.Frame):
                 return
             layout = horizontal
             for index, widget in enumerate(widgets):
-                frame.columnconfigure(index, weight=int(horizontal or index == 0))
+                weight = int(stretch is None or index == stretch) if horizontal else int(index == 0)
+                frame.columnconfigure(index, weight=weight)
                 widget.grid(row=0 if horizontal else index, column=index if horizontal else 0,
                             sticky='ew', padx=(0, 6) if horizontal and index < len(widgets) - 1 else 0,
                             pady=(0, 4) if not horizontal else 0)
@@ -120,6 +126,68 @@ class HuggingFaceDatasetPanel(tk.Frame):
         box = ttk.Combobox(frame, textvariable=variable, width=9, state='readonly')
         box.pack(side='left', fill='x', expand=True)
         return frame, box
+
+    def _build_categories(self):
+        container = tk.Frame(self, bg=background(self))
+        container.pack(fill='x', pady=(1, 4))
+        label(container, '推荐分类', size=9, color=C['muted'], anchor='w').pack(fill='x')
+        chips = tk.Frame(container, bg=background(self))
+        chips.pack(fill='x', pady=(2, 0))
+        buttons = self.category_buttons = {}
+        gap = max(2, round(5 * display_scale(self)))
+        for key, title in DATASET_CATEGORIES.items():
+            buttons[key] = FlatButton(chips, title, lambda key=key: self.select_category(key),
+                                      variant='selected' if key == self.category else 'ghost',
+                                      width=48, height=28, font_size=10, radius=8)
+
+        columns = 0
+
+        def reflow(event=None):
+            nonlocal columns
+            unit = max(button.winfo_reqwidth() for button in buttons.values()) + gap
+            available = chips.winfo_width()
+            count = max(1, min((available + gap) // unit, len(buttons))) if available > 1 else 3
+            if count == columns:
+                return
+            columns = count
+            for index, button in enumerate(buttons.values()):
+                button.grid(row=index // count, column=index % count, sticky='w', padx=(0, gap), pady=(0, 2))
+
+        chips.bind('<Configure>', reflow)
+        reflow()
+
+    def select_category(self, category):
+        if category not in DATASET_CATEGORIES:
+            raise ValueError('未知的推荐数据集分类。')
+        previous = self.category
+        if category == previous and self._showing_recommendations and not self._pending:
+            return
+        if category != previous:
+            self.category_buttons[previous].configure(variant='ghost')
+            self.category_buttons[category].configure(variant='selected')
+        self.category = category
+        self._query_version += 1
+        self._showing_recommendations = True
+        if self._selected_query:
+            self._set_repository_query('')
+        self._show_recommendations()
+        self.sync_busy()
+
+    def _show_recommendations(self):
+        suggestions = self._update_suggestions()
+        self._show_repositories(suggestions)
+        if suggestions:
+            group = DATASET_CATEGORIES[self.category]
+            self.search_message.set(f'{group} · {len(suggestions)} 个推荐数据集')
+        else:
+            self.search_message.set('没有符合当前分类和关键词的推荐。')
+
+    def _update_suggestions(self):
+        suggestions = recommend_datasets(self.query.get(), category=self.category, limit=12)
+        values = tuple(f"{item['title']} · {item['id']}" for item in suggestions)
+        if values != self.query_entry.cget('values'):
+            self.query_entry.configure(values=values)
+        return suggestions
 
     def _build_results(self):
         tree = ttk.Treeview(self.result_area, columns=('repo', 'license'), show='headings',
@@ -194,11 +262,17 @@ class HuggingFaceDatasetPanel(tk.Frame):
         self._responsive_row(controls, count, action)
 
     def _query_changed(self, *_):
-        self._query_version += 1
-        suggestions = recommend_datasets(self.query.get(), limit=12)
-        self.query_entry.configure(values=tuple(f"{item['title']} · {item['id']}" for item in suggestions))
-        if self._repositories and not self._pending:
-            self.search_message.set('下拉框显示相近推荐；点击“搜索”可联网查找更多。')
+        query = self.query.get()
+        selecting = query == self._selected_query
+        if not selecting:
+            self._selected_query = None
+            self._query_version += 1
+            if not query.strip():
+                self._showing_recommendations = True
+        if self._showing_recommendations and not selecting and not self._pending:
+            self._show_recommendations()
+        else:
+            self._update_suggestions()
         self.sync_busy()
 
     def _mapping_changed(self, *_):
@@ -237,7 +311,8 @@ class HuggingFaceDatasetPanel(tk.Frame):
     def sync_busy(self):
         working = self._working()
         selection = self._selection()
-        self.search_button.configure(state='normal' if self.query.get().strip() and not working else 'disabled')
+        can_search = bool(self.query.get().strip()) or self.category != 'all'
+        self.search_button.configure(state='normal' if can_search and not working else 'disabled')
         self.reload_button.configure(state='normal' if self._source and not working else 'disabled')
         self.preview_button.configure(state='normal' if selection and not working else 'disabled')
         self.open_button.configure(state='normal' if self._source else 'disabled')
@@ -298,7 +373,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
         if not recommendation or self._working():
             return
         title, repo_id, description = recommendation
-        self.query.set(repo_id)
+        self._set_repository_query(repo_id)
         self.search_message.set(f'{title} · {description}')
         if repo_id in self._repositories:
             self.repository_tree.selection_set(repo_id)
@@ -307,24 +382,28 @@ class HuggingFaceDatasetPanel(tk.Frame):
         self._activate_repository(self._repositories.get(repo_id, self._recommendation_records[repo_id]))
 
     def search(self, event=None):
-        query = self.query.get().strip()
+        if event is not None and is_ime_event(event):
+            return None
+        query = self.query.get().strip() or (DATASET_CATEGORIES[self.category] if self.category != 'all' else '')
         if self._working() or not query:
             return 'break'
         if query.casefold() in self._recommendations:
-            self._choose_recommendation()
-            return 'break'
+            query = self._recommendations[query.casefold()][1]
         version = self._query_version
-        self.search_message.set('正在查找名称或用途相近的数据集…')
+        self.search_message.set('正在搜索 Hugging Face 数据集…')
         self.status.set('')
 
         def show(repositories, error):
             if version != self._query_version:
-                message = '关键词已改动，点击“搜索”查看匹配结果。'
+                if self._showing_recommendations:
+                    self._show_recommendations()
+                message = '关键词已改动或分类已切换，可重新搜索 Hugging Face。'
             elif error:
                 message = error
             else:
+                self._showing_recommendations = False
                 self._show_repositories(repositories)
-                message = (f'找到 {len(repositories)} 个相关数据集，按匹配程度排列。选择一项查看样本。'
+                message = (f'Hugging Face · 找到 {len(repositories)} 个数据集。选择一项查看样本。'
                            if repositories else '没有找到匹配的公开数据集。')
             self.search_message.set(message)
             self.app.status.set(message)
@@ -336,6 +415,8 @@ class HuggingFaceDatasetPanel(tk.Frame):
         return 'break'
 
     def _show_repositories(self, repositories):
+        if repositories == list(self._repositories.values()):
+            return
         self._repositories = {repo['id']: repo for repo in repositories}
         tree = self.repository_tree
         tree.delete(*tree.get_children())
@@ -368,7 +449,7 @@ class HuggingFaceDatasetPanel(tk.Frame):
     def _select_repository(self, event):
         selection = self.repository_tree.selection()
         source_id = self._source['id'] if self._source else None
-        if not selection or selection[0] == source_id:
+        if not selection or selection[0] == source_id or selection[0] not in self._repositories:
             return
         if self._working():
             if source_id in self._repositories:
@@ -376,9 +457,29 @@ class HuggingFaceDatasetPanel(tk.Frame):
             else:
                 self.repository_tree.selection_remove(*selection)
             return
-        self.query.set(selection[0])
+        self._set_repository_query(selection[0])
         self.search_message.set('')
         self._activate_repository(self._repositories[selection[0]])
+
+    def _set_repository_query(self, repo_id):
+        self._selected_query = repo_id
+        self.query.set(repo_id)
+
+    def _open_website(self):
+        query = '' if self._selected_query else self.query.get().strip()
+        recommendation = self._recommendations.get(query.casefold())
+        if recommendation:
+            query = recommendation[1]
+        try:
+            language = {'chinese': 'zh', 'english': 'en'}.get(self.category)
+            category_query = self.category if not language and self.category != 'all' else ''
+            url = hf_datasets.dataset_search_url(query or category_query)
+            if language and (url == DATASET_HOME or url.startswith(DATASET_HOME + '?')):
+                url += ('&' if '?' in url else '?') + urlencode({'language': f'language:{language}'})
+        except (ValueError, hf_datasets.DatasetError) as error:
+            self.search_message.set(str(error))
+            return
+        return webbrowser.open(url)
 
     def _activate_repository(self, repository):
         if self._source and self._source['id'] == repository['id']:

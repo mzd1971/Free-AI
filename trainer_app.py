@@ -564,18 +564,20 @@ class TrainerApp:
         from trainer_studio import build_training_page
         build_training_page(self, page)
 
-    def toggle_online_data(self):
-        if self.dataset_panel.winfo_manager():
-            self.dataset_panel.pack_forget()
-            self.online_data_button.configure(text='查找在线数据')
-        else:
-            self.dataset_panel.pack(fill='x', pady=(12, 4))
-            self.online_data_button.configure(text='收起在线数据')
-            self.dataset_panel.sync_busy()
-            self.train_scroll.bind_wheel(self.dataset_panel)
+    def select_training_data_source(self, source, *, animate=True):
+        panels = {'online': self.dataset_panel, 'local': self.local_data}
+        panel = panels[source]
+        if panel.winfo_manager():
+            return
+        for key, other in panels.items():
+            if key != source:
+                other.pack_forget()
+            self.data_source_buttons[key].configure(variant='selected' if key == source else 'ghost')
+        panel.pack(fill='x', pady=(0, 6), before=self.data_notice_label)
         from trainer_studio import arrange_studio
         arrange_studio(self)
-        self.train_scroll.settle(dy=6 if self.dataset_panel.winfo_manager() else -6)
+        if animate:
+            self.train_scroll.settle(dy=6)
 
     def imported_dataset(self, result):
         directory = Path(result['path'])

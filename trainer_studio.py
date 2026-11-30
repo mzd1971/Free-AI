@@ -2,6 +2,7 @@
 
 import tkinter as tk
 from tkinter import ttk
+import webbrowser
 
 from hf_dataset_panel import HuggingFaceDatasetPanel
 import training_extension as extension
@@ -165,7 +166,7 @@ def build_training_page(app, page):
     step_strip = RoundedFrame(page, bg=c['surface'], border=c['card_border'], radius=11, padding=4)
     step_strip.pack(fill='x', pady=(0, 14))
     app.studio_steps = []
-    sections = (('训练模型', 'memory'), ('练习数据', 'folder'), ('训练配置', 'settings'))
+    sections = (('训练资源', 'folder'), ('训练模型', 'memory'), ('训练配置', 'settings'))
     for index, (title, icon) in enumerate(sections):
         step = FlatButton(step_strip.body, title, lambda i=index: _scroll_to_step(app, i),
                           icon=icon, variant='ghost', radius=8, height=34, font_size=11)
@@ -181,28 +182,42 @@ def build_training_page(app, page):
     # Measure the height at the assigned width without letting wrapped text resize the columns.
     overview.place(relwidth=1)
     overview.bind('<Configure>', lambda event: app.studio_overview.configure(height=event.height))
+
+    app.data_card = data = app.card(form, '训练资源', icon='folder')
+    sources = app.button_row(data)
+    sources.pack(fill='x', pady=(0, 8))
+    app.data_source_buttons = {
+        source: app.button(sources, caption, lambda key=source: app.select_training_data_source(key),
+                           icon=icon, variant='ghost')
+        for source, caption, icon in (('online', 'Hugging Face', 'globe'), ('local', '本地文件夹', 'folder'))
+    }
+    app.dataset_panel = HuggingFaceDatasetPanel(app, data, app.imported_dataset)
+    app.local_data = local = app.frame(data, c['surface'])
+    label(local, '数据文件夹', size=10, color=c['muted']).pack(anchor='w', pady=(0, 4))
+    app.dataset_field = ttk.Entry(local, textvariable=app.dataset, font=ui_font(local), style='Studio.TEntry')
+    app.dataset_field.pack(fill='x', pady=(0, 8))
+    row = app.button_row(local)
+    row.pack(fill='x')
+    app.button(row, '选择文件夹', app.choose_data, icon='folder')
+    app.button(row, '检查数据', app.check_data, icon='checklist', variant='accent')
+    app.button(row, '数据格式', app.data_help, icon='info', variant='ghost')
+    app.data_notice_label = app.wrap_label(data, textvariable=app.data_notice, size=11, color=c['muted'])
+    app.data_notice_label.pack(fill='x', pady=(3, 0))
+    app.training_chat = TrainingChatPanel(app, data)
+
     app.setup_card = model = app.card(form, '训练模型', icon='memory')
-    label(model, 'Qwen3-0.6B', size=16, bold=True).pack(anchor='w')
+    model_title = app.button_row(model)
+    model_title.pack(fill='x')
+    label(model_title, 'Qwen3-0.6B', size=16, bold=True)
+    source = app.manager.catalog.get('legacy-training-model', {}).get('source')
+    if source:
+        app.button(model_title, '模型仓库', lambda: webbrowser.open(source), icon='globe', variant='ghost')
     app.setup_notice = app.wrap_label(model, textvariable=app.preparation_notice, size=11, color=c['muted'])
     row = app.setup_actions = app.button_row(model)
     row.pack(fill='x')
     app.tools_button = app.button(row, '准备训练工具', app.prepare_tools, icon='settings', width=155)
     app.model_button = app.button(row, '下载模型', app.prepare_model, icon='download', width=150)
     app.use_model_button = app.button(row, '选用模型', app.use_training_model, icon='check', variant='accent', width=150)
-
-    app.data_card = data = app.card(form, '练习数据', icon='folder')
-    label(data, '数据文件夹', size=10, color=c['muted']).pack(anchor='w', pady=(0, 4))
-    app.dataset_field = ttk.Entry(data, textvariable=app.dataset, font=ui_font(data), style='Studio.TEntry')
-    app.dataset_field.pack(fill='x', pady=(0, 8))
-    row = app.button_row(data)
-    row.pack(fill='x')
-    app.button(row, '选择文件夹', app.choose_data, icon='folder')
-    app.button(row, '检查数据', app.check_data, icon='checklist', variant='accent')
-    app.online_data_button = app.button(row, '查找在线数据', app.toggle_online_data, icon='globe', variant='ghost')
-    app.button(row, '数据格式', app.data_help, icon='info', variant='ghost')
-    app.wrap_label(data, textvariable=app.data_notice, size=11, color=c['muted']).pack(fill='x', pady=(3, 0))
-    app.dataset_panel = HuggingFaceDatasetPanel(app, data, app.imported_dataset)
-    app.training_chat = TrainingChatPanel(app, data)
 
     app.configuration_card = config = app.card(form, '训练配置', icon='settings')
     app.configuration_summary = tk.StringVar(app.root)
@@ -234,7 +249,7 @@ def build_training_page(app, page):
     app.log.configure(bg=c['bg'])
     columns.bind('<Configure>', lambda event: arrange_studio(app, event))
     app.bind_root('<FocusIn>', lambda event: _keep_training_focus_visible(app, event.widget))
-    arrange_studio(app)
+    app.select_training_data_source('online', animate=False)
 
 
 def _update_configuration(app):
@@ -304,7 +319,7 @@ def _build_overview(app, overview):
 
 
 def _scroll_to_step(app, index):
-    card = (app.setup_card, app.data_card, app.configuration_card)[index].container
+    card = (app.data_card, app.setup_card, app.configuration_card)[index].container
     app.studio_steps[app.studio_step_index].configure(variant='ghost')
     app.studio_step_index = index
     app.studio_steps[index].configure(variant='selected')
@@ -312,7 +327,8 @@ def _scroll_to_step(app, index):
     canvas.update_idletasks()
     offset = card.winfo_rooty() - app.train_scroll.body.winfo_rooty()
     canvas.yview_moveto(max(0, offset - 10) / max(1, app.train_scroll.body.winfo_reqheight()))
-    controls = ((app.tools_button, app.model_button, app.use_model_button), (app.dataset_field,), (app.parameters_button,))
+    controls = ((app.dataset_panel.query_entry, app.dataset_field), (app.tools_button, app.model_button, app.use_model_button),
+                (app.parameters_button,))
     for control in controls[index]:
         if control.winfo_viewable() and control.cget('state') != 'disabled':
             control.focus_set()

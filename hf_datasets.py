@@ -11,7 +11,7 @@ import unicodedata
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
@@ -133,13 +133,46 @@ def _counter(value):
     return value if type(value) is int and 0 <= value <= 10**12 else None
 
 
-def search_datasets(query, *, limit=20, cancel=None):
-    """Search the Hub for public datasets and rank by relevance to the query."""
+def _search_target(query):
     if not isinstance(query, str) or len(query) > 200:
         raise DatasetError('请输入不超过 200 字的数据集搜索词。')
+    query = query.strip()
+    if query.casefold().startswith('huggingface.co/'):
+        query = 'https://' + query
+    if '://' in query:
+        try:
+            url = urlsplit(query)
+            parts = unquote(url.path).strip('/').split('/')
+        except ValueError:
+            raise DatasetError('请输入有效的 Hugging Face 数据集链接。') from None
+        repo = '/'.join(parts[1:3])
+        if (url.scheme != 'https' or url.netloc.casefold() != 'huggingface.co' or len(parts) < 2
+                or parts[0] != 'datasets' or not _valid_repo(repo)
+                or (len(parts) > 3 and parts[3] not in ('viewer', 'tree', 'blob', 'resolve', 'commits', 'discussions'))):
+            raise DatasetError('请输入有效的 Hugging Face 数据集链接。')
+        return '', repo
+    return ('', query) if '/' in query and _valid_repo(query) else (query, '')
+
+
+def dataset_search_url(query):
+    """Open the same search or dataset on the Hub in the user's browser."""
+    query, repository = _search_target(query)
+    index = f'{_HUB}/datasets'
+    if repository:
+        return f'{index}/{_repo_path(repository)}'
+    return f'{index}?{urlencode({"search": query})}' if query else index
+
+
+def search_datasets(query, *, limit=20, cancel=None):
+    """Open an exact repository or rank public Hub results by relevance."""
+    query, repository = _search_target(query)
     if type(limit) is not int or not 1 <= limit <= 50:
         raise DatasetError('一次可搜索 1 至 50 个数据集。')
     _check_cancel(cancel)
+    if repository:
+        item = _repo_info(repository, cancel)
+        return [{'id': item['id'], 'license': item['license'], 'downloads': 0, 'likes': 0,
+                 **recommendation_details(item['id'])}]
     terms = query_terms(query)
     candidates = {}
     for params in hub_search_parameters(query, terms):

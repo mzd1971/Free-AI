@@ -40,12 +40,15 @@ for name in ('标准','特大'):
     assert app.brand_label.winfo_x()+app.brand_label.winfo_width() <= app.sidebar.winfo_width()
     glyph=app.text_size_picker.bbox(0)
     assert glyph and glyph[2]>0 and glyph[3]>0, glyph
+assert app.dataset_panel.winfo_manager()
+assert not app.local_data.winfo_manager()
+app.data_source_buttons['local'].invoke()
+root.update()
 assert not app.dataset_panel.winfo_manager()
-app.toggle_online_data()
+assert app.local_data.winfo_manager()
+app.data_source_buttons['online'].invoke()
 root.update()
 assert app.dataset_panel.winfo_manager()
-app.toggle_online_data()
-assert not app.dataset_panel.winfo_manager()
 app.epochs.set('3')
 body = app.body
 original_fields = ttk.Style(root).lookup('Studio.TEntry', 'fieldbackground')

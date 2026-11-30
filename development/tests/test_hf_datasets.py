@@ -76,6 +76,22 @@ class HuggingFaceDatasetsTests(unittest.TestCase):
             [(hf._HUB, '/api/datasets', 'TextDataset &', 10), (hf._HUB, '/api/datasets', 'textdataset', 10)],
         )
 
+    def test_dataset_link_and_exact_name_resolve_only_the_repository(self):
+        url = f'https://huggingface.co/datasets/{REPO}'
+        for value in (REPO, url, f'{url}/viewer/default/train', f'huggingface.co/datasets/{REPO}?foo=bar'):
+            with self.subTest(value=value), patch.object(hf, '_get_json', return_value=REPO_INFO) as request:
+                self.assertEqual(hf.search_datasets(value), [{'id': REPO, 'license': 'mit', 'downloads': 0, 'likes': 0}])
+                self.assertEqual(request.call_args.args[:2], (hf._HUB, f'/api/datasets/{REPO}'))
+                self.assertEqual(hf.dataset_search_url(value), url)
+        self.assertEqual(hf.dataset_search_url('task & code'), 'https://huggingface.co/datasets?search=task+%26+code')
+        with patch.object(hf, '_get_json') as request:
+            for value in ('https://example.org/datasets/sample/TextDataset',
+                          'https://huggingface.co/models/Qwen/Qwen3-0.6B',
+                          'https://huggingface.co/datasets/sample/%2e%2e'):
+                with self.subTest(value=value), self.assertRaises(hf.DatasetError):
+                    hf.search_datasets(value)
+            request.assert_not_called()
+
     def test_search_corrects_typo_ranks_matches_and_queries_beyond_recommendations(self):
         known = 'sahil2801/CodeAlpaca-20k'
         exact = 'community/CodeAlpaca'
