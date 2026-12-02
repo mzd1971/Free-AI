@@ -6,6 +6,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+from secrets import randbits
 import tempfile
 from time import monotonic
 from urllib.error import HTTPError, URLError
@@ -21,12 +22,47 @@ _GRAPH_LIMIT = 2 * 1024 * 1024
 _MEDIA_LIMIT = 512 * 1024 * 1024
 _MEDIA_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.mp4', '.webm', '.mov'}
 _IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp'}
+_VIDEO_SUFFIXES = {'.mp4', '.webm', '.mov'}
 _PROMPT_ID = re.compile(r'[a-zA-Z0-9_-]{1,128}')
 _NODE_ID = re.compile(r'[0-9]+(?::[0-9]+)*')
+VIDEO_GUIDE = 'https://docs.comfy.org/tutorials/video/wan/wan-video'
+VIDEO_SIZES = {'横屏 16:9': (512, 288), '竖屏 9:16': (288, 512), '方形 1:1': (384, 384)}
+VIDEO_DURATIONS = (2, 3, 4)
+_WAN_MODELS = {
+    '37': ('UNETLoader', 'unet_name', 'wan2.1_t2v_1.3B_fp16.safetensors'),
+    '38': ('CLIPLoader', 'clip_name', 'umt5_xxl_fp8_e4m3fn_scaled.safetensors'),
+    '39': ('VAELoader', 'vae_name', 'wan_2.1_vae.safetensors'),
+}
+_VIDEO_PROMPT = ('6', 'text')
 
 
 class MediaError(ValueError):
     """An error suitable for the media panel."""
+
+
+def _wan_video_graph(size, seconds):
+    if size not in VIDEO_SIZES or type(seconds) is not int or seconds not in VIDEO_DURATIONS:
+        raise MediaError('请选择支持的视频比例和时长。')
+    width, height = VIDEO_SIZES[size]
+
+    # ComfyUI's native Wan 2.1 text-to-video template, encoded as a prompt graph.
+    def node(class_type, **inputs):
+        return {'class_type': class_type, 'inputs': inputs}
+
+    return {
+        '37': node('UNETLoader', unet_name=_WAN_MODELS['37'][2], weight_dtype='default'),
+        '38': node('CLIPLoader', clip_name=_WAN_MODELS['38'][2], type='wan', device='default'),
+        '39': node('VAELoader', vae_name=_WAN_MODELS['39'][2]),
+        '6': node('CLIPTextEncode', text='', clip=['38', 0]),
+        '7': node('CLIPTextEncode', text='画面静止，字幕，过曝，模糊，低质量，画面闪烁', clip=['38', 0]),
+        '40': node('EmptyHunyuanLatentVideo', width=width, height=height, length=16 * seconds + 1, batch_size=1),
+        '48': node('ModelSamplingSD3', model=['37', 0], shift=8.0),
+        '3': node('KSampler', model=['48', 0], positive=['6', 0], negative=['7', 0], latent_image=['40', 0],
+                  seed=randbits(64), steps=30, cfg=6.0, sampler_name='uni_pc', scheduler='simple', denoise=1.0),
+        '8': node('VAEDecode', samples=['3', 0], vae=['39', 0]),
+        '49': node('CreateVideo', images=['8', 0], fps=16.0),
+        '50': node('SaveVideo', video=['49', 0], filename_prefix='video/FreeAI', format='mp4', codec='auto'),
+    }
 
 
 def local_address(address):
@@ -136,6 +172,46 @@ class ComfyMedia:
         if not isinstance(self._json('/system_stats').get('system'), dict):
             raise MediaError('该端口没有返回 ComfyUI 的系统信息。')
 
+    def _node_info(self, class_type):
+        info = self._json('/object_info/' + class_type).get(class_type)
+        if not isinstance(info, dict):
+            raise MediaError(f'本机 ComfyUI 缺少 {class_type} 节点，请更新 ComfyUI 后重试。')
+        return info
+
+    def probe_video(self, cancel=None):
+        """Read the filenames that ComfyUI actually offers its Wan loaders."""
+        names, missing = {}, []
+        for key, (class_type, field, expected) in _WAN_MODELS.items():
+            if cancel is not None and cancel.is_set():
+                raise MediaError('已停止检查。')
+            definition = self._node_info(class_type).get('input')
+            required = definition.get('required') if isinstance(definition, dict) else None
+            options = required.get(field) if isinstance(required, dict) else None
+            available = options[0] if isinstance(options, list) and options else []
+            if available == 'COMBO' and len(options) > 1 and isinstance(options[1], dict):
+                available = options[1].get('options', [])
+            matches = [name for name in available if isinstance(name, str)
+                       and name.replace('\\', '/').split('/')[-1] == expected] if isinstance(available, list) else []
+            if matches:
+                names[key] = expected if expected in matches else matches[0]
+            else:
+                missing.append(expected)
+        if missing:
+            raise MediaError('ComfyUI 缺少模型：' + '、'.join(missing) + '。请在「视频模型安装」查看放置位置。')
+        for class_type in ('CreateVideo', 'SaveVideo'):
+            if cancel is not None and cancel.is_set():
+                raise MediaError('已停止检查。')
+            self._node_info(class_type)
+        return names
+
+    def generate_video(self, text, folder, *, size, seconds, cancel, queued=None):
+        graph = _wan_video_graph(size, seconds)
+        if not text.strip() or len(text.strip()) > 8000:
+            raise MediaError('提示词需要 1 至 8000 字符。')
+        for key, name in self.probe_video(cancel).items():
+            graph[key]['inputs'][_WAN_MODELS[key][1]] = name
+        return self.generate(graph, _VIDEO_PROMPT, text, folder, cancel=cancel, queued=queued, video_only=True)
+
     def _upload(self, path):
         path = Path(path)
         suffix = path.suffix.casefold()
@@ -156,7 +232,7 @@ class ComfyMedia:
         return name
 
     @staticmethod
-    def _outputs(result):
+    def _outputs(result, suffixes=_MEDIA_SUFFIXES):
         output = result.get('outputs', {})
         if not isinstance(output, dict):
             return []
@@ -172,7 +248,7 @@ class ComfyMedia:
                     name, subfolder = item.get('filename'), item.get('subfolder', '')
                     if (_file_name(name) and isinstance(subfolder, str) and len(subfolder) < 600
                             and (not subfolder or all(_file_name(part) for part in subfolder.split('/')))
-                            and item.get('type') == 'output' and Path(name).suffix.casefold() in _MEDIA_SUFFIXES):
+                            and item.get('type') == 'output' and Path(name).suffix.casefold() in suffixes):
                         asset = (name, subfolder)
                         if asset not in assets:
                             assets.append(asset)
@@ -215,7 +291,8 @@ class ComfyMedia:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def generate(self, graph, text_slot, text, folder, *, cancel, reference=None, image_slot=None, queued=None):
+    def generate(self, graph, text_slot, text, folder, *, cancel, reference=None, image_slot=None, queued=None,
+                 video_only=False):
         job = deepcopy(graph)
         text = text.strip()
         if not text or len(text) > 8000:
@@ -246,8 +323,10 @@ class ComfyMedia:
                     status = item.get('status')
                     if isinstance(status, dict) and status.get('status_str') != 'success':
                         raise MediaError('ComfyUI 未能完成生成，请查看工作流的执行日志。')
-                    assets = self._outputs(item)
+                    assets = self._outputs(item, _VIDEO_SUFFIXES if video_only else _MEDIA_SUFFIXES)
                     if not assets:
+                        if video_only:
+                            raise MediaError('ComfyUI 已完成任务，但没有返回视频文件。请查看该任务的输出。')
                         raise MediaError('工作流已结束，请添加保存图片或保存视频节点以取得结果。')
                     return [self._save(asset, Path(folder), cancel, deadline) for asset in assets]
                 cancel.wait(1)

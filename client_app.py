@@ -29,6 +29,7 @@ from keyboard_shortcuts import (CONTROL, SHIFT, install_shortcuts, key_modifiers
                                 load_shortcut_preferences, save_shortcut_preferences,
                                 shortcut_available, shortcut_hint)
 from memory_route_runtime import routing_configured
+from media_request import parse_media_request
 from memory_cache_usage import MemoryCachePopover, read_memory_cache
 from paths import ROOT, ARTIFACTS
 from sidebar_rail import SidebarRail
@@ -780,6 +781,7 @@ class ClientApp(ExistingActions):
     def _sync_send_button(self):
         draft = self.input.get('1.0', 'end-1c')
         message = draft.strip()
+        media_request = self._draft_media_request(message)
         if self.busy:
             can_stop = self.cancellable and not self.generation_cancel.is_set()
             icon, state = ('stop', 'normal') if can_stop else ('clock', 'disabled')
@@ -796,11 +798,13 @@ class ClientApp(ExistingActions):
 
                 direct = bool(clock_query_kind(message) or parse_correction(message) or brief_reply(message))
             if (message or (not project_mode and skill == 'csv_summary' and self.skill_file)) and (
-                    self._model_available or direct):
+                    self._model_available or direct or media_request is not None):
                 state = 'normal'
         if (self.send_button.cget('icon'), self.send_button.cget('state')) != (icon, state):
             self.send_button.configure(icon=icon, state=state)
-        if message and self._can_queue_followup():
+        if media_request is not None:
+            action = None
+        elif message and self._can_queue_followup():
             action = ('排队发送', 'clock')
         elif message and self._draft_continue_source():
             action = ('带上补充继续', 'play')
@@ -833,7 +837,8 @@ class ClientApp(ExistingActions):
     def _can_queue_followup(self):
         return (self.cancellable and not self.generation_cancel.is_set()
                 and len(self._followups) < FOLLOWUP_LIMIT and self._can_send_followup()
-                and self._conversation_task_running())
+                and self._conversation_task_running()
+                and self._draft_media_request(self.input.get('1.0', 'end-1c')) is None)
 
     def _conversation_task_running(self):
         return (self.busy and self.session_id is not None and
@@ -915,7 +920,7 @@ class ClientApp(ExistingActions):
 
     def _apply_draft_action(self):
         draft = self.input.get('1.0', 'end-1c')
-        if not draft.strip():
+        if not draft.strip() or self._draft_media_request(draft) is not None:
             return
         if self._can_queue_followup():
             if not self.flush_draft():
@@ -1668,9 +1673,28 @@ class ClientApp(ExistingActions):
     def open_quick_actions(self, *, draft_marker=None):
         if self.current_page != 0 or self._closing:
             return False
+        query_sections = None if draft_marker is None else lambda text: self._slash_media_options(text, draft_marker)
         return self._show_conversation_popover(self.input, '快捷操作', quick_action_options,
             build_args=(draft_marker,), search='搜索操作', width=440,
-            empty_message='没有找到该操作', compact=True)
+            empty_message='没有找到该操作', compact=True, query_sections=query_sections)
+
+    def _slash_media_options(self, query, draft_marker):
+        command = '/' + query.strip().removeprefix('/')
+        request = self._draft_media_request(command)
+        if self.busy or request is None:
+            return None
+
+        def send():
+            self.fill_prompt(command)
+            return self.send_chat()
+
+        def invoke():
+            if not self._closing and not self.busy and self._draft_media_request(command) is not None:
+                return self.run_quick_action(send, draft_marker)
+
+        name, icon = ('视频', 'play') if request.kind == 'video' else ('图片', 'image')
+        title = '生成' + name if request.prompt else '打开' + name + '面板'
+        return (('', (ActionOption('media-command', title, request.prompt[:100], icon, invoke),)),)
 
     def run_quick_action(self, command, draft_marker):
         if self.current_page != 0:
@@ -2466,6 +2490,10 @@ class ClientApp(ExistingActions):
         if self.busy:
             self.chat_hint.set(BUSY_DRAFT_HINT)
             return
+        raw_message = self.input.get('1.0', 'end-1c') if followup is None else followup[1]
+        if followup is None and correction_target is None and not review_requested:
+            if request := self._draft_media_request(raw_message):
+                return self._invoke_media_request(request)
         if self.project.enabled.get():
             if followup is not None:
                 return self.project.send(followup=followup)
@@ -2484,7 +2512,6 @@ class ClientApp(ExistingActions):
             self.chat_hint.set('已选 CSV 仍保留。请使用智能助手并开启自动工具、移除图片，'
                                '或选择“表格统计”；不需要表格时可在 + 菜单移除。')
             return
-        raw_message = self.input.get('1.0', 'end-1c') if followup is None else followup[1]
         message = raw_message.strip()
         if skill_id == 'csv_summary':
             if not skill_file:
@@ -2746,18 +2773,33 @@ class ClientApp(ExistingActions):
                 self.status.set(str(exc))
 
     def draw_image(self):
-        if not self.manager.ready('image-model'):
-            self.show_capabilities('extensions')
-            self.status.set('先在能力中心准备画图功能。')
-            return
-        prompt = simpledialog.askstring('画一张图', '描述想画的内容（英文更合适）。\n当前使用处理器画图，可随时停止。', parent=self.root)
-        if prompt:
-            from qwen_chat import runtime
-            self.submit('正在画图', lambda: runtime().generate_image(prompt, cancel_event=self.generation_cancel), self.image_finished, cancellable=True)
+        from media_panel import show_media
 
-    def image_finished(self, path):
-        self.status.set('图片已保存：' + str(path))
-        os.startfile(path)
+        self._close_active_popover()
+        prompt = self.input.get('1.0', 'end-1c') if self.current_page == 0 else None
+        return show_media(self, prompt=prompt)
+
+    def generate_video(self):
+        from media_panel import show_media
+
+        self._close_active_popover()
+        prompt = self.input.get('1.0', 'end-1c') if self.current_page == 0 else None
+        return show_media(self, prompt=prompt, video=True)
+
+    def _draft_media_request(self, text):
+        if self._active_chat_archived or self.image_path or self.skill_file:
+            return None
+        return parse_media_request(text)
+
+    def _invoke_media_request(self, request):
+        from media_panel import show_media
+
+        self._close_active_popover()
+        panel = show_media(self)
+        if panel is None:
+            return False
+        panel.run_text_request(request)
+        return True
 
     def build_capabilities(self, page):
         area = ScrollArea(page, max_width=1100, scrollbar=True)
@@ -2965,14 +3007,15 @@ class ClientApp(ExistingActions):
         except Exception as exc:
             self.status.set(str(exc))
 
-    def start_download(self, identity):
+    def start_download(self, identity, *, show_progress=True):
         if self._training_active:
             self.status.set('训练工作台有任务正在进行，请结束或停止后再下载。')
             return
         if self.downloading:
             self.status.set('已有下载在进行，暂停或完成后可准备其他能力。')
             return
-        self.select_page(1)
+        if show_progress:
+            self.select_page(1)
         self.downloading = identity
         self.status.set('')
         if self.trainer is not None:

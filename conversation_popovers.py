@@ -179,12 +179,13 @@ class ContextUsagePopover(Popover):
 class ActionPopover(Popover):
     def __init__(self, owner, title, sections, *, subtitle='', icon='grid', search='', width=480,
                  empty_message='没有匹配的选项', footer_actions=(), compact=False, confirm_first=False,
-                 placement='auto'):
+                 placement='auto', query_sections=None):
         super().__init__(owner, title, subtitle=subtitle, icon=icon, width=width, compact=compact, placement=placement)
         self.compact = compact
         self.sections = sections
         self.empty_message = empty_message
         self.confirm_first = confirm_first
+        self._query_sections = query_sections
         self.query = self.search_entry = None
         if search:
             self._build_search(search)
@@ -267,8 +268,10 @@ class ActionPopover(Popover):
         for child in self.results.winfo_children():
             child.destroy()
         self.rows.clear()
-        terms = self.query.get().casefold().split() if self.query is not None else ()
-        for heading, options in self.sections:
+        query = self.query.get() if self.query is not None else ''
+        resolved = self._query_sections(query) if query and self._query_sections is not None else None
+        sections, terms = (self.sections, query.casefold().split()) if resolved is None else (resolved, ())
+        for heading, options in sections:
             matches = [option for option in options if self._matches(option, terms)]
             if not matches:
                 continue
@@ -507,8 +510,10 @@ def attachment_options(app):
     media = (
         ActionOption('audio', '录音转成文字', '选择 WAV 文件，将识别出的文字加入草稿。', 'microphone',
                      app.attach_audio, status='可选扩展', enabled=idle),
-        ActionOption('generate-image', '生成图像或视频', '使用本机画图或 ComfyUI 工作流。', 'image',
-                     lambda: app.open_plugin_action('comfy-media'), status='可选扩展', enabled=idle),
+        ActionOption('generate-image', '生成图片', '用本机模型从描述生成图片，也可配置 ComfyUI 工作流。', 'image',
+                     app.draw_image, status='/图片', enabled=idle),
+        ActionOption('generate-video', '生成视频', '用本机 ComfyUI 从文字生成短 MP4。', 'play',
+                     app.generate_video, status='/视频', enabled=idle),
     )
     files = [(key, title, Path(path).name) for key, title, path in
              (('image_path', '图片', app.image_path), ('skill_file', 'CSV', app.skill_file)) if path]
@@ -517,7 +522,7 @@ def attachment_options(app):
               for key, title, name in files] if len(files) > 1 else []
     preview = (ActionOption('sidebar-files', '在侧栏预览文件', '查看本机文件和照片。', 'file',
                             lambda: app.add_sidebar_files()),)
-    return (('添加到草稿', add), ('侧栏', preview), ('音频与图片', media), ('已选文件', remove))
+    return (('添加到草稿', add), ('侧栏', preview), ('媒体', media), ('已选文件', remove))
 
 
 def workspace_mode_options(app):
