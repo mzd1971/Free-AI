@@ -33,6 +33,19 @@ def self_test(trainer=False):
                     return
                 time.sleep(.02)
             raise AssertionError('Interface task did not settle')
+
+        def check_starter_data(training):
+            training.check_data()
+            settle()
+            panel = training.data_check_panel
+            assert not training.busy and not app.busy
+            assert training.checked_dataset == training.dataset.get()
+            assert panel.summary.cget('text') == '数据检查通过', panel.summary.cget('text')
+            expected = {'sft_train.jsonl': '64 道', 'sft_validation.jsonl': '8 道',
+                        'sft_test.jsonl': '10 道', 'sft_general_test.jsonl': '6 道'}
+            actual = {name: count.cget('text') for name, count in panel.split_counts.items()}
+            assert actual == expected, actual
+
         try:
             with patch('socket.create_connection', side_effect=AssertionError('Unexpected startup network')) as startup_connection:
                 app = Application(window)
@@ -63,9 +76,7 @@ def self_test(trainer=False):
                     download.assert_not_called()
                 from training_extension import prepare_starter_data
                 prepare_starter_data()
-                app.check_data()
-                settle()
-                assert '64' in app.data_notice.get(), app.data_notice.get()
+                check_starter_data(app)
                 report['starter_data_inspected'] = True
                 report.update(starts_without_selected_model=True, explicit_model_choice_required=True,
                               choosing_model_does_not_start_training_or_download=True)
@@ -155,10 +166,7 @@ def self_test(trainer=False):
                 app.open_training()
                 assert app.trainer is embedded and embedded.epochs.get() == '3'
                 assert app.input.get('1.0', 'end-1c') == '训练页切换保留的草稿'
-                embedded.check_data()
-                settle()
-                assert not embedded.busy and not app.busy
-                assert '64' in embedded.data_notice.get(), embedded.data_notice.get()
+                check_starter_data(embedded)
                 report.update(embedded_training_same_window=True, training_draft_roundtrip=True,
                               training_opens_without_model_dependencies=True,
                               embedded_starter_data_inspected=True)

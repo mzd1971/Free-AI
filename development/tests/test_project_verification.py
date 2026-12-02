@@ -11,7 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from project_agent import OUTPUT_LIMIT
-from project_verification import format_verification_context, parse_command, run_verification, workspace_fingerprint
+from project_verification import (
+    format_verification_context, format_verification_details, parse_command, run_verification, workspace_fingerprint,
+)
 
 
 DEVELOPMENT = Path(__file__).resolve().parents[1]
@@ -57,6 +59,44 @@ class ProjectVerificationTests(unittest.TestCase):
         self.assertIn('退出码：0', summary)
         self.assertIn('不自动重放', summary)
         self.assertIn('已标为过期', format_verification_context({**passed, 'stale': True}))
+
+    def test_human_check_details_explain_fixed_stale_and_show_separate_output_and_safe_arguments(self):
+        executable = r'C:\Program Files\Python\python.exe'
+        argument = 'literal | > &\nnew line'
+        detailed = format_verification_details({
+            'source': 'fixed', 'status': 'failed', 'current': True, 'stale': True, 'duration': 1.25,
+            'cwd': r'D:\带空格 文件夹', 'argv': [executable, '', argument, '--token', 'fixture-secret',
+                                          '--password=another-fixture-secret'], 'returncode': 5,
+            'message': '断言失败', 'stdout': 'fixture overview', 'stderr': 'fixture diagnostics',
+            'output': 'duplicate combined output', 'output_truncated': True,
+        })
+        self.assertIn('项目固定检查 · 未通过', detailed)
+        self.assertIn('记录已过期', detailed)
+        self.assertIn('用时 · 1.25 秒', detailed)
+        self.assertIn(r'工作目录 · D:\带空格 文件夹', detailed)
+        command = next(line for line in detailed.splitlines() if line.startswith('命令参数 · '))
+        self.assertEqual(json.loads(command.removeprefix('命令参数 · ')), [
+            executable, '', argument, '--token', '[已隐藏凭据]', '--password=[已隐藏凭据]',
+        ])
+        self.assertIn('退出码 · 5', detailed)
+        self.assertIn('断言失败', detailed)
+        self.assertIn('标准输出 (stdout)\nfixture overview\n', detailed)
+        self.assertIn('标准错误 (stderr)\nfixture diagnostics\n', detailed)
+        self.assertIn('已截断', detailed)
+        self.assertNotIn('fixture-secret', detailed)
+        self.assertNotIn('duplicate combined output', detailed)
+
+    def test_human_check_details_support_legacy_output_and_unconfirmed_state(self):
+        details = format_verification_details({'status': 'passed', 'current': True, 'historical': True,
+                                               'output': 'legacy output', 'returncode': 0})
+        self.assertIn('手动检查 · 已通过', details)
+        self.assertIn('历史记录', details)
+        self.assertIn('退出码 · 0', details)
+        self.assertIn('已记录的输出\nlegacy output', details)
+        self.assertNotIn('stdout', details)
+        self.assertNotIn('stderr', details)
+        self.assertNotIn('用时', details)
+        self.assertEqual(format_verification_details(None), '无法读取这条检查记录。')
 
     def test_readonly_prevents_execution_and_missing_executable_fails(self):
         result = run_verification(self.workspace, python("from pathlib import Path; Path('marker.txt').touch()"),

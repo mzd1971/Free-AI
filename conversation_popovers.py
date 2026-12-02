@@ -12,7 +12,7 @@ from typing import Callable
 
 from app_skills import skill_catalog
 from app_state import CONTEXTS, CONVERSATION_QUERY_LIMIT
-from keyboard_shortcuts import is_ime_event
+from keyboard_shortcuts import RECENT_CHAT_SHORTCUTS, dispatch_shortcut, is_ime_event
 from model_catalog import chat_models, model_name
 from ui_kit import COLORS as C, FlatButton, Icon, RoundedFrame, label, ui_font
 from ui_popover import Popover
@@ -411,31 +411,42 @@ class _AsyncSearchPopover(ActionPopover):
 
 
 class ProjectFilePopover(_AsyncSearchPopover):
-    def __init__(self, owner, workspace, choose):
+    def __init__(self, owner, workspace, choose, *, preview=False):
         def lookup(query, cancelled):
             from project_file_picker import find_project_files
 
             return find_project_files(workspace, query, limit=18, cancel_event=cancelled)
 
         def options(paths, _query):
-            return (('', [ActionOption(path, Path(path).name, path if '/' in path else '', 'file',
+            from sidebar_file_preview import preview_file_icon
+
+            return (('', [ActionOption(path, Path(path).name, path.rpartition('/')[0], preview_file_icon(path),
                                        lambda chosen=path: choose(chosen)) for path in paths]),)
 
-        super().__init__(owner, '引用项目文件', lookup=lookup, build_results=options, icon='file',
-                         search='文件名或路径', subtitle='插入路径。发送后，助手按当前项目权限读取文件。',
+        title = '查找项目文件' if preview else '引用项目文件'
+        subtitle = '选择文件，在右侧预览。' if preview else '插入路径。发送后，助手按当前项目权限读取文件。'
+        super().__init__(owner, title, lookup=lookup, build_results=options, icon='search', compact=True, width=460,
+                         search='文件名或路径', subtitle=subtitle,
                          pending='正在找文件…', unavailable='无法读取这个项目文件夹',
                          empty_message='没有找到匹配的项目文件', confirm_first=True)
 
 
 class ConversationSearchPopover(_AsyncSearchPopover):
-    def __init__(self, app):
-        agent, sessions = app.ai_id, app.sessions
+    def __init__(self, app, *, reference=None):
+        agent, sessions, current = app.ai_id, app.sessions, app.session_id
+        reference_mode = reference is not None
 
         def lookup(query, cancelled):
+            if reference_mode:
+                return sessions.search_conversations(agent, query, cancel_event=cancelled, include_message_id=True,
+                                                     include_archived=False, exclude_session_id=current)
             return sessions.search_conversations(agent, query, cancel_event=cancelled)
 
-        def option(identity, title, workspace, *, message_index=None, excerpt='', role='', query='', archived=False):
+        def option(identity, title, workspace, *, message_index=None, message_id=None,
+                   excerpt='', role='', query='', archived=False, shortcut=''):
             def choose():
+                if reference_mode:
+                    return reference(identity, message_id, query)
                 if app.ai_id == agent:
                     return app.choose_session(identity, message_index=message_index, message_query=query)
 
@@ -445,22 +456,141 @@ class ConversationSearchPopover(_AsyncSearchPopover):
                 excerpt = re.sub(r'\*\*(.+?)\*\*|`([^`]+)`', lambda match: match[1] or match[2], excerpt)
                 description = '\n'.join(filter(None, (workspace, f'{who} · {excerpt}')))
             icon = 'archive' if archived else 'folder' if workspace else 'file'
-            return ActionOption(identity, title, description, icon, choose, status='已归档' if archived else '',
+            return ActionOption(identity, title, description, icon, choose, status='已归档' if archived else shortcut,
                                 enabled=not app.busy, selected=identity == app.session_id)
 
-        recent = [option(identity, title, workspace) for identity, title, workspace, _ in app._sidebar_rows[:10]]
+        recent_rows = [row for row in app._sidebar_rows if not reference_mode or row[0] != current]
+        recent_keys = () if reference_mode or app.busy else tuple(
+            app.shortcut_keys[item.name] for item in RECENT_CHAT_SHORTCUTS
+        )
+        recent = [option(identity, title, workspace, shortcut=recent_keys[index] if index < len(recent_keys) else '')
+                  for index, (identity, title, workspace, _) in enumerate(recent_rows[:10])]
 
         def options(rows, query):
             return (('', [option(row['session_id'], row['title'], row['workspace'],
-                                 message_index=row['message_index'], excerpt=row['excerpt'], role=row['role'],
+                                 message_index=row['message_index'], message_id=row.get('message_id'),
+                                 excerpt=row['excerpt'], role=row['role'],
                                  query=query, archived=row['archived']) for row in rows]),)
 
-        super().__init__(app.root, '查找对话', lookup=lookup, build_results=options,
+        super().__init__(app.root, '引用对话' if reference_mode else '查找对话', lookup=lookup, build_results=options,
                          initial_sections=(('最近对话', recent),), width=520, compact=True, icon='search',
                          search='标题、项目或内容', pending='正在查找…', unavailable='暂时无法读取本机对话',
-                         empty_message='没有找到匹配的对话', confirm_first=True)
+                         empty_message='没有可引用的对话' if reference_mode else '没有找到匹配的对话',
+                         confirm_first=True)
+        if not reference_mode:
+            def recent_shortcut(event):
+                return dispatch_shortcut(app, event, self, RECENT_CHAT_SHORTCUTS)
+
+            self.bind('<KeyPress>', recent_shortcut)
+            self.bind('<Escape>', lambda event: recent_shortcut(event) or self.dismiss(event))
         self.search_entry.configure(validate='key', validatecommand=(self.register(
             lambda value: len(value) <= CONVERSATION_QUERY_LIMIT), '%P'))
+
+
+class ConversationExcerptPopover(Popover):
+    def __init__(self, owner, text, insert, *, open_source=None):
+        super().__init__(owner, '引用预览', icon='book', width=520, compact=True, scrollbar=False)
+        if not text:
+            label(self.body, '这段对话没有可引用的消息。', size=10, color=C['muted']).pack(pady=self.px(14))
+            self.finish()
+            return
+
+        viewer = tk.Frame(self.body, bg=C['input'])
+        viewer.pack(fill='x')
+        scrollbar = ttk.Scrollbar(viewer)
+        scrollbar.pack(side='right', fill='y')
+        self.preview = tk.Text(viewer, width=1, height=10, wrap='word', font=ui_font(self, 10),
+                               bg=C['input'], fg=C['text'], bd=0, highlightthickness=0,
+                               padx=self.px(9), pady=self.px(7), yscrollcommand=scrollbar.set)
+        self.preview.pack(side='left', fill='both', expand=True)
+        scrollbar.configure(command=self.preview.yview)
+        self.preview.insert('1.0', text)
+        self.preview.configure(state='disabled')
+        footer = tk.Frame(self.shell.body, bg=C['surface'])
+        footer.pack(side='bottom', fill='x', before=self.scroll, pady=(self.px(8), 0))
+
+        def commit(action):
+            if self.opened:
+                self.close(restore_focus=True)
+                action()
+
+        self.insert_button = FlatButton(footer, '加入草稿', lambda: commit(insert), icon='plus',
+                                        variant='primary', height=33)
+        self.insert_button.pack(side='right')
+        if open_source is not None:
+            self.source_button = FlatButton(footer, '查看原任务', lambda: commit(open_source), icon='external_link',
+                                             variant='ghost', height=33, font_size=10)
+            self.source_button.pack(side='left')
+        self.finish()
+
+class TranscriptMessagePopover(_AsyncSearchPopover):
+    def __init__(self, owner, history, choose, *, title, icon, marked=(), footer_actions=(),
+                 roles=('user', 'assistant'), prompts=None):
+        def snippet(text, match):
+            start = max(0, match.start() - 36) if match is not None else 0
+            end = max(start + 132, match.end()) if match is not None else 132
+            return ('…' if start else '') + ' '.join(text[start:end].split()) + ('…' if end < len(text) else '')
+
+        def lookup(query, cancelled=None):
+            pattern = re.compile(re.escape(query), re.IGNORECASE) if query else None
+            results = []
+            for index in range(len(history) - 1, -1, -1):
+                if cancelled is not None and cancelled.is_set():
+                    break
+                message = history[index]
+                role, content = message['role'], message['content']
+                if role not in roles or not content or content.isspace():
+                    continue
+                prompt = prompts.get(index) if prompts is not None else None
+                if prompts is not None and prompt is None:
+                    continue
+                match = pattern.search(content) if pattern is not None else None
+                prompt_match = pattern.search(prompt) if pattern is not None and prompt else None
+                if pattern is not None and match is None and prompt_match is None:
+                    continue
+                excerpt = snippet(content, match)
+                results.append((index, role, snippet(prompt, prompt_match) if prompt else excerpt,
+                                excerpt if prompt else ''))
+                if len(results) == 12:
+                    break
+            return results
+
+        def options(items, _query):
+            return (('', [ActionOption(str(index), excerpt, detail, icon, lambda target=index: choose(target),
+                                       status=f"第 {index + 1} 条 · {'你' if role == 'user' else 'AI'}",
+                                       selected=index in marked)
+                          for index, role, excerpt, detail in items]),)
+
+        super().__init__(owner, title, lookup=lookup, build_results=options, footer_actions=footer_actions,
+                         initial_sections=options(lookup(''), ''), compact=True, width=540, icon=icon,
+                         search='搜索问题或回答' if prompts is not None else '搜索消息正文',
+                         pending='正在查找…', unavailable='暂时无法读取消息',
+                         empty_message='没有找到匹配的消息', confirm_first=True)
+        self.search_entry.configure(validate='key', validatecommand=(self.register(
+            lambda value: len(value) <= CONVERSATION_QUERY_LIMIT), '%P'))
+
+
+class MessageBookmarksPopover(_AsyncSearchPopover):
+    def __init__(self, owner, lookup, jump, *, mark_chat=None):
+        def options(items, query):
+            rows = []
+            for item in items:
+                identity, index = item['session_id'], item['message_index']
+                speaker = '你' if item['role'] == 'user' else 'AI'
+                description = f"{speaker} · {item['excerpt']}"
+                rows.append(ActionOption(f'{identity}:{index}', item['title'], description, 'bookmark',
+                                         lambda target=item: jump(target, query),
+                                         status='已归档' if item['archived'] else ''))
+            return (('', rows),)
+
+        footer = (('mark', '管理本对话书签', 'bookmark', lambda _query: mark_chat(), True),) if mark_chat else ()
+        super().__init__(owner, '消息书签', lookup=lookup, build_results=options, footer_actions=footer,
+                         compact=True, width=540, icon='bookmark', search='搜索对话标题或书签正文',
+                         pending='正在读取书签…', unavailable='暂时无法读取书签',
+                         empty_message='没有找到书签', confirm_first=True)
+        self.search_entry.configure(validate='key', validatecommand=(self.register(
+            lambda value: len(value) <= CONVERSATION_QUERY_LIMIT), '%P'))
+
 
 def model_options(app):
     app.manager.refresh_trained_models()
@@ -499,6 +629,10 @@ def attachment_options(app):
     add = (
         ActionOption('file', '添加文件', '预览图片、PDF、Office、表格和文字资料。', 'file',
                      app.choose_attachment, enabled=idle),
+        ActionOption('identify-image', '识别图片', '看图、读截图，或提取图片里的文字。', 'image',
+                     app.choose_image, enabled=idle),
+        ActionOption('conversation-reference', '引用对话', '把当前 AI 的旧对话摘录加入草稿。', 'book',
+                     app.open_conversation_reference, enabled=idle),
         ActionOption('csv', '选择 CSV 文件做统计', '在本机查看空白项、数值范围等统计结果。', 'grid',
                      app.choose_skill_file, status='无需模型', enabled=idle),
         ActionOption('assistant-csv', '让助手分析 CSV', '选择表格并输入分析要求，由助手解读统计结果。', 'sparkle',
@@ -506,9 +640,13 @@ def attachment_options(app):
     )
     if app.project.enabled.get() and app.project.workspace.get().strip():
         add = (ActionOption('project-file', '引用项目文件', '按文件名或路径查找。也可以在输入框键入 @。',
-                            'folder', app.open_project_files), *add)
+                            'folder', app.open_project_files),
+               ActionOption('project-experience', '引用项目经验', '搜索本项目验收过的做法，预览后加入草稿。',
+                            'memory', app.open_project_experiences, enabled=idle), *add)
     media = (
-        ActionOption('audio', '录音转成文字', '选择 WAV 文件，将识别出的文字加入草稿。', 'microphone',
+        ActionOption('dictation', '麦克风输入', '录音结束后，在本机识别并加入草稿。', 'microphone',
+                     app.dictation.start, status='可选扩展', enabled=idle),
+        ActionOption('audio', '导入 WAV 录音', '选择 WAV 文件，将识别出的文字加入草稿。', 'file',
                      app.attach_audio, status='可选扩展', enabled=idle),
         ActionOption('generate-image', '生成图片', '用本机模型从描述生成图片，也可配置 ComfyUI 工作流。', 'image',
                      app.draw_image, status='/图片', enabled=idle),
@@ -544,20 +682,28 @@ def project_workspace_options(app, folders):
 
 
 def quick_action_options(app, draft_marker):
-    def option(key, title, description, icon, command):
-        return ActionOption(key, title, description, icon, lambda: app.run_quick_action(command, draft_marker))
+    def option(key, title, description, icon, command, *, shortcut=None):
+        return ActionOption(key, title, description, icon, lambda: app.run_quick_action(command, draft_marker),
+                            status=app.shortcut_keys[shortcut] if shortcut else '')
 
+    in_chat = app.current_page == 0
     chat, project = [], []
+    if not in_chat:
+        chat.append(option('return-chat', '返回当前对话', '', 'arrow_left', app.return_to_chat))
     if app.busy:
         if app.cancellable:
-            chat.append(option('stop', '停止当前任务', '保留正在编辑的下一条消息。', 'stop', app.stop_generation))
+            chat.insert(0, option('stop', '停止当前任务', '保留正在编辑的下一条消息。', 'stop', app.stop_generation,
+                                  shortcut='stop' if app.current_page in (0, 3) else None))
     else:
         chat.extend((
-            option('new', '新对话', '单独开始一段对话，保存当前草稿。', 'plus', app.new_conversation),
-            option('search', '查找对话', '按标题或项目文件夹搜索已有对话。', 'search',
-                   lambda: app.search_sessions(anchor=app.input)),
-            option('model', '选择模型', '选择本机模型或配置 API。', 'grid', app.model_menu),
+            option('new', '新对话', '单独开始一段对话，保存当前草稿。', 'plus', app.new_conversation,
+                   shortcut='new_chat'),
+            option('search', '查找对话', '按标题、项目或消息正文搜索。', 'search',
+                   lambda: app.search_sessions(anchor=app.input if in_chat else app.sidebar_button),
+                   shortcut='find_chat'),
         ))
+    if in_chat and not app.busy:
+        chat.append(option('model', '选择模型', '选择本机模型或配置 API。', 'grid', app.model_menu))
         if not app.project.enabled.get():
             chat.append(option('skill', '选择技能', '选择写作、翻译或本机工具。', 'sparkle', app.skill_menu))
         project.extend((
@@ -565,16 +711,24 @@ def quick_action_options(app, draft_marker):
             option('permissions', '工具权限', '查看当前对话允许的操作。', 'shield', app.project.show_permissions),
         ))
         if app.project.enabled.get() and app.project.workspace.get().strip():
-            project.insert(1, option('files', '引用项目文件', '搜索文件名并插入到草稿。', 'file',
-                                     app.open_project_files))
-    if app.project.enabled.get():
+            project.insert(1, option('files', '查找项目文件', '按文件名或路径搜索，在右侧预览。', 'file',
+                                     lambda: app.open_project_files(preview=True)))
+    if in_chat and app.project.enabled.get():
         project.append(option('overview', '项目概览', '查看当前任务的进度、检查结果和改动。', 'panel',
                               app.toggle_project_details))
-    app_actions = (
-        option('memory', '长期记忆', '查看当前 AI 的记忆和共同经历。', 'memory', app.open_memory),
-        option('plugins', '工具与插件', '管理工具、训练工作台和可选扩展。', 'grid', app.show_plugins),
-        option('settings', '打开设置', '调整外观、快捷键和应用偏好。', 'settings', lambda: app.select_page(2)),
-    )
+    app_actions = [
+        option('memory', '长期记忆', '查看当前 AI 的记忆和共同经历。', 'memory',
+               app.open_memory if in_chat else app.memories.show_management),
+        option('plugins', '工具与插件', '管理本机工具和可选扩展。', 'grid', app.show_plugins),
+    ]
+    if not in_chat and app.current_page != 1:
+        app_actions.append(option('model-library', '模型与扩展', '浏览和管理模型库。', 'download', app.show_capabilities))
+    if app.current_page != 3:
+        app_actions.append(option('training', '训练工作台', '编辑训练样本并查看训练记录。', 'sparkle',
+                                  app.open_training))
+    if app.current_page != 2:
+        app_actions.append(option('settings', '打开设置', '调整外观、快捷键和应用偏好。', 'settings',
+                                  lambda: app.select_page(2), shortcut='settings'))
     return (('对话', chat), ('项目与工具', project), ('应用', app_actions))
 
 
@@ -592,6 +746,16 @@ def answer_options(app):
     if app._session_context_usage.get(app.session_id) is not None:
         selection.append(ActionOption('usage', '上下文用量', '查看当前对话最近一次请求使用的容量。', 'book',
                                       app.show_context_usage))
+    if app.history:
+        selection.append(ActionOption('find-in-chat', '在当前对话中查找', '', 'search', app.open_conversation_find,
+                                      status=app.shortcut_keys.get('find_in_chat', '')))
+        selection.append(ActionOption('export-conversation', '导出对话', '将已发送的问答保存为 Markdown。',
+                                      'save', app.export_conversation, enabled=idle and app.session_id is not None))
+    if idle and app.session_id and app.history:
+        selection.append(ActionOption('fork-conversation', '对话分支', '从旧消息继续，或修改曾经的提问。',
+                                      'branch', app.open_conversation_fork))
+    selection.append(ActionOption('message-bookmarks', '消息书签', '标记值得回看的消息，快速跳回原文。',
+                                  'bookmark', app.open_message_bookmarks, enabled=idle))
     selection.append(ActionOption('deliverables', '交付文件', '查看文件、验证记录和来源对话。', 'file',
                                   lambda: open_recent(app), enabled=idle))
     if not app.project.enabled.get():
@@ -604,6 +768,9 @@ def answer_options(app):
         ('export-office', '导出为 Office 文件', '把回答另存为 Word、Excel 或 PowerPoint。', 'file', app.export_office),
         ('read', '读给我听', '用系统语音朗读最近一次回答。', 'volume', app.read_aloud),
     )] if app.last_answer else []
+    if app.session_id and app.last_answer and any(row['role'] == 'user' for row in app.history):
+        answer.append(ActionOption('training-sample', '转为训练样本', '选一条已发送的问答到训练工作台审核。',
+                                   'edit', app.open_training_sample_picker, enabled=idle and not app.downloading))
     if app.last_answer and app.last_episode:
         answer.append(ActionOption('correct', '纠正这次回答', '为最近一次回答提交本机反馈。',
                                    'edit', app.open_epistemology, enabled=idle))
@@ -640,11 +807,17 @@ def sidebar_task_options(app):
 
 
 def sidebar_more_options(app):
-    navigation = ('应用', (
+    actions = [
+        ActionOption('quick-actions', '快捷操作', '', 'search', app.open_quick_actions,
+                     status=app.shortcut_keys['quick_actions']),
         ActionOption('settings', '设置', '', 'settings', app.show_general_settings),
         ActionOption('models', '模型与扩展', '', 'grid', app.show_capabilities),
         ActionOption('memory', '长期记忆', '', 'memory', app.memories.show_management),
-    ))
+    ]
+    if not app.busy and app.next_unread_session() is not None:
+        actions.insert(0, ActionOption('next-unread', '查看下一条未读', '', 'eye', app.open_next_unread_chat,
+                                       status=app.shortcut_keys['next_unread']))
+    navigation = ('应用', actions)
     return (navigation, *answer_options(app)) if app.current_page == 0 else (navigation,)
 
 

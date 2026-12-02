@@ -1,4 +1,4 @@
-"""A compact jump list in the transcript's left margin."""
+"""A compact jump list in the gutter beside the transcript."""
 
 import tkinter as tk
 
@@ -119,7 +119,7 @@ class ChatOutline:
         if self._closed:
             return
         text_height = self.text.winfo_height()
-        width = min(round(18 * self._scale), self.text.winfo_pixels(str(self.text.cget('padx'))) - 2)
+        width = min(round(16 * self._scale), self.text.winfo_x() - 3)
         margin = round(9 * self._scale)
         capacity = min(48, (text_height - 2 * (margin + self._inset)) // self._step)
         if len(self.marks) < 2 or width < 8 or capacity < 2 or not self.text.winfo_viewable():
@@ -133,7 +133,8 @@ class ChatOutline:
         start = max(0, min(start, len(self.marks) - count))
         self._visible = range(start, start + count)
         height = count * self._step + 2 * self._inset
-        placement = (self.text.winfo_x() + 1, self.text.winfo_y() + (text_height - height) // 2, width, height)
+        x = max(0, self.text.winfo_x() - width - round(2 * self._scale))
+        placement = (x, self.text.winfo_y() + (text_height - height) // 2, width, height)
         if placement != self._placement:
             self._placement = placement
             self.canvas.place(x=placement[0], y=placement[1], width=width, height=height)
@@ -155,8 +156,8 @@ class ChatOutline:
             span = min(width - 4, round((10 if active or focused else 5) * self._scale))
             y = self._tick_y(index)
             self.canvas.create_line((width - span) / 2, y, (width + span) / 2, y, capstyle='round',
-                                    width=max(2, round((3 if active or focused else 2) * self._scale)),
-                                    fill=C['accent'] if active or focused else C['line'], tags='outline-tick')
+                                    width=max(1, round((2 if active or focused else 1) * self._scale)),
+                                    fill=C['accent'] if active or focused else C['card_border'], tags='outline-tick')
         for hidden, y in ((self._visible.start > 0, 2), (self._visible.stop < len(self.marks), height - 2)):
             if hidden:
                 x = width / 2

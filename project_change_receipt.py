@@ -1,45 +1,67 @@
-"""Compact, read-only view of one task's recorded file changes."""
+"""Compact view of a project reply's recorded file changes."""
 import tkinter as tk
 from tkinter import ttk
 
-from ui_kit import COLORS as C, FlatButton, RoundedFrame, label, ui_font
+from ui_kit import COLORS as C, FlatButton, Icon, RoundedFrame, label, ui_font
 
 
 class ProjectChangeReceipt(tk.Frame):
     _PREVIEW_FILES = 3
 
-    def __init__(self, parent, review_all, review_file, on_layout):
+    def __init__(self, parent, review_all, review_file, confirm_undo):
         super().__init__(parent, bg=parent.cget('bg'))
         self._review_file = review_file
-        self._on_layout = on_layout
         self._state = None
         self._files = ()
         self._expanded = False
         self._full_list = None
         self.file_buttons = {}
 
-        card = RoundedFrame(self, radius=11, padding=(9, 5), border=C['card_border'])
+        card = RoundedFrame(self, radius=13, padding=(12, 9), border=C['card_border'])
         card.pack(fill='x')
         heading = tk.Frame(card.body, bg=C['surface'])
         heading.pack(fill='x')
-        self.review_button = FlatButton(heading, '查看差异', review_all, variant='selected',
-                                        height=26, font_size=9)
+        heading.columnconfigure(0, weight=1)
+        self._heading_inline = True
+        self._actions = tk.Frame(heading, bg=C['surface'])
+        self._actions.grid(row=0, column=1, sticky='e', padx=(8, 0))
+        self.review_button = FlatButton(self._actions, '查看变更', review_all, variant='selected',
+                                        height=29, font_size=10)
         self.review_button.pack(side='right', padx=(5, 0))
-        self._title = label(heading, size=10, bold=True, anchor='w', justify='left')
-        self._title.pack(side='left', expand=True, fill='x')
+        self.undo_button = FlatButton(self._actions, '撤回', confirm_undo, variant='ghost', height=29, font_size=10)
+        self.undo_button.pack(side='right')
+        self._heading_summary = tk.Frame(heading, bg=C['surface'])
+        self._heading_summary.grid(row=0, column=0, sticky='ew')
+        Icon(self._heading_summary, 'file', size=21).pack(side='left', padx=(0, 8))
+        title_box = tk.Frame(self._heading_summary, bg=C['surface'])
+        title_box.pack(side='left', expand=True, fill='x')
+        self._title = label(title_box, size=11, bold=True, anchor='w', justify='left')
+        self._title.pack(fill='x')
 
-        self._totals = tk.Frame(card.body, bg=C['surface'])
+        self._totals = tk.Frame(title_box, bg=C['surface'])
         self._added_total = label(self._totals, size=9, color=C['success'])
         self._added_total.pack(side='left', padx=(0, 5))
         self._removed_total = label(self._totals, size=9, color=C['danger'])
         self._removed_total.pack(side='left')
+        heading.bind('<Configure>', self._fit_heading)
+        self._heading_summary.bind('<Configure>', self._fit_heading)
+        self._actions.bind('<Configure>', self._fit_heading)
         self._scope_notice = label(card.body, '仅列出已核实的改动', size=9, color=C['muted'], anchor='w')
+        tk.Frame(card.body, bg=C['line'], height=1).pack(fill='x', pady=(7, 3))
         self._rows = tk.Frame(card.body, bg=C['surface'])
         self._rows.pack(fill='x', pady=(3, 0))
         self._preview = tk.Frame(self._rows, bg=C['surface'])
         self._preview.pack(fill='x')
-        self.list_button = FlatButton(card.body, '展开文件列表', self._toggle_list, variant='ghost',
+        self.list_button = FlatButton(card.body, '', self._toggle_list, variant='ghost',
                                       icon='chevron_down', icon_side='right', height=26, font_size=9)
+
+    def _fit_heading(self, _event):
+        heading = self._actions.master
+        inline = self._heading_summary.winfo_reqwidth() + self._actions.winfo_reqwidth() + 8 <= heading.winfo_width()
+        if inline != self._heading_inline:
+            self._heading_inline = inline
+            self._actions.grid_configure(row=0 if inline else 1, column=1 if inline else 0,
+                                         padx=(8, 0) if inline else 0, pady=0 if inline else (5, 0))
 
     def refresh(self, snapshot):
         counts = snapshot.get('line_counts')
@@ -56,7 +78,7 @@ class ProjectChangeReceipt(tk.Frame):
         if state == self._state:
             return
         self._state, self._files = state, files
-        self._title.configure(text=f'文件改动 · {len(files)}')
+        self._title.configure(text=f'改动 {len(files)} 个文件')
         if partial:
             self._scope_notice.pack(fill='x', before=self._rows)
         else:
@@ -64,7 +86,7 @@ class ProjectChangeReceipt(tk.Frame):
         if files and not partial and all(count is not None for _, count in files):
             self._added_total.configure(text=f'+{sum(count[0] for _, count in files)}')
             self._removed_total.configure(text=f'-{sum(count[1] for _, count in files)}')
-            self._totals.pack(fill='x', before=self._rows)
+            self._totals.pack(fill='x')
         else:
             self._totals.pack_forget()
 
@@ -83,7 +105,7 @@ class ProjectChangeReceipt(tk.Frame):
         self._show_rows()
 
     def set_review_open(self, value):
-        text = '关闭差异' if value else '查看差异'
+        text = '关闭变更' if value else '查看变更'
         if self.review_button.cget('text') != text:
             self.review_button.configure(text=text)
 
@@ -108,15 +130,13 @@ class ProjectChangeReceipt(tk.Frame):
             if self._full_list is None:
                 self._build_list()
                 self._populate_list()
-            self._preview.pack_forget()
             self._full_list.pack(fill='x')
         else:
             if self._full_list is not None:
                 self._full_list.pack_forget()
-            self._preview.pack(fill='x')
-        self.list_button.configure(text='收起文件列表' if self._expanded else '展开文件列表',
+        hidden = len(self._files) - self._PREVIEW_FILES
+        self.list_button.configure(text='收起其余文件' if self._expanded else f'再显示 {hidden} 个文件',
                                    icon='chevron_up' if self._expanded else 'chevron_down')
-        self._on_layout()
 
     def _build_list(self):
         self._full_list = tk.Frame(self._rows, bg=C['surface'])
@@ -138,18 +158,19 @@ class ProjectChangeReceipt(tk.Frame):
 
     def _populate_list(self):
         self._list.delete(0, 'end')
+        remaining = self._files[self._PREVIEW_FILES:]
         self._list.insert('end', *(path if count is None else f'{path}   +{count[0]}  -{count[1]}'
-                                  for path, count in self._files))
-        self._list.configure(height=min(len(self._files), 7) or 1)
+                                  for path, count in remaining))
+        self._list.configure(height=min(len(remaining), 7) or 1)
 
     def _open_clicked(self, event):
         position = self._list.nearest(event.y)
         bounds = self._list.bbox(position)
         if bounds is not None and bounds[1] <= event.y < bounds[1] + bounds[3]:
-            self._review_file(self._files[position][0])
+            self._review_file(self._files[self._PREVIEW_FILES + position][0])
         return 'break'
 
     def _open_selection(self, _event):
         if selection := self._list.curselection():
-            self._review_file(self._files[selection[0]][0])
+            self._review_file(self._files[self._PREVIEW_FILES + selection[0]][0])
         return 'break'

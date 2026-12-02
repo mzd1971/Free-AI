@@ -71,7 +71,8 @@ def exercise_settings(test):
             test.assertIs(cancel_event, app.generation_cancel)
             entered.set()
             release.wait(4)
-            return {'version': '1.2.3', 'resume': True, 'message': '组件可用。'}
+            return {'version': '1.2.3', 'resume': True, 'message': '组件可用。',
+                    'session_list': True, 'http_mcp': True, 'image_prompt': True}
 
         probe.side_effect = fake_probe
         panel.check.invoke()
@@ -85,6 +86,8 @@ def exercise_settings(test):
         settle()
         test.assertIn('1.2.3', panel.notice.get())
         test.assertIn('支持任务续跑', panel.notice.get())
+        test.assertIn('已验证组件能列出测试会话', panel.notice.get())
+        test.assertIn('组件声明支持HTTP MCP 连接器、图片输入', panel.notice.get())
 
         # A failed probe leaves both the field and the previously saved setting intact.
         panel.executable.set(str(scratch / 'missing.exe'))

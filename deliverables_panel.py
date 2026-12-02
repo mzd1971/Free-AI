@@ -9,7 +9,7 @@ from tkinter import messagebox
 from project_deliverables import (DIRECT_OPEN_FORMATS, MAX_FILES, TEXT_PREVIEW_LIMIT, delivered_text,
                                   inspect_file, office_records, recent_deliverables, task_check)
 from project_agent import _path_parts, _workspace
-from ui_kit import COLORS as C, FlatButton, label, display_scale
+from ui_kit import COLORS as C, FlatButton, label, display_scale, editable_text
 from ui_popover import Popover
 
 
@@ -191,12 +191,11 @@ def render_office_deliveries(app, index, records):
     text = app.transcript
     frame = tk.Frame(text, bg=C['bg'], padx=4, pady=4)
     _display(frame, app, records[:3], source_link=False, remaining=len(records) > 3)
-    text.configure(state='normal')
-    text.mark_set(f'office-delivery-{index}', 'end-1c')
-    text.mark_gravity(f'office-delivery-{index}', 'left')
-    text.window_create('end', window=frame)
-    text.insert('end', '\n')
-    text.configure(state='disabled')
+    with editable_text(text):
+        text.mark_set(f'office-delivery-{index}', 'end-1c')
+        text.mark_gravity(f'office-delivery-{index}', 'left')
+        text.window_create('end', window=frame)
+        text.insert('end', '\n')
     app.chat_scroll.changed(content=True)
 
 

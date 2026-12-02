@@ -5,8 +5,10 @@ from tkinter import ttk
 import webbrowser
 
 from hf_dataset_panel import HuggingFaceDatasetPanel
+from local_dataset_panel import LocalDatasetPanel
 import training_extension as extension
 from training_chat_panel import TrainingChatPanel
+from training_data_check_panel import TrainingDataCheckPanel
 from training_options_panel import TrainingOptionsPanel
 from ui_controls import SwitchRow
 from ui_kit import FlatButton, Icon, RoundedFrame, ScrollArea, display_scale, label, ui_font
@@ -162,6 +164,8 @@ def _style_fields(app):
 
 
 def build_training_page(app, page):
+    from trainer_app import DATA_NAMES
+
     c = app.colors
     step_strip = RoundedFrame(page, bg=c['surface'], border=c['card_border'], radius=11, padding=4)
     step_strip.pack(fill='x', pady=(0, 14))
@@ -199,8 +203,17 @@ def build_training_page(app, page):
     row = app.button_row(local)
     row.pack(fill='x')
     app.button(row, '选择文件夹', app.choose_data, icon='folder')
-    app.button(row, '检查数据', app.check_data, icon='checklist', variant='accent')
+    app.check_data_button = app.button(row, '检查数据', app.check_data, icon='checklist', variant='accent')
+    app.local_dataset_preview = LocalDatasetPanel(app, local, row, DATA_NAMES)
+    app.copy_dataset_button = app.button(row, '另存数据集', app.copy_dataset, icon='copy')
     app.button(row, '数据格式', app.data_help, icon='info', variant='ghost')
+    app.dataset_copy_panel = app.frame(local, c['surface'])
+    app.dataset_copy_label = app.wrap_label(app.dataset_copy_panel, size=10, color=c['muted'])
+    app.dataset_copy_label.pack(fill='x', pady=(0, 3))
+    copy_actions = app.button_row(app.dataset_copy_panel)
+    copy_actions.pack(fill='x')
+    app.use_dataset_copy_button = app.button(copy_actions, '使用副本', app.use_dataset_copy, icon='folder')
+    app.data_check_panel = TrainingDataCheckPanel(app, local, row, DATA_NAMES)
     app.data_notice_label = app.wrap_label(data, textvariable=app.data_notice, size=11, color=c['muted'])
     app.data_notice_label.pack(fill='x', pady=(3, 0))
     app.training_chat = TrainingChatPanel(app, data)
@@ -212,6 +225,15 @@ def build_training_page(app, page):
     source = app.manager.catalog.get('legacy-training-model', {}).get('source')
     if source:
         app.button(model_title, '模型仓库', lambda: webbrowser.open(source), icon='globe', variant='ghost')
+    from training_desktop import TRAINING_METHODS
+
+    label(model, '训练方式', size=10, color=c['muted']).pack(anchor='w', pady=(9, 3))
+    methods = app.button_row(model)
+    methods.pack(fill='x')
+    app.training_method_buttons = {
+        key: app.button(methods, name, lambda method=key: app.select_training_method(method), variant='ghost')
+        for key, name in TRAINING_METHODS.items()
+    }
     app.setup_notice = app.wrap_label(model, textvariable=app.preparation_notice, size=11, color=c['muted'])
     row = app.setup_actions = app.button_row(model)
     row.pack(fill='x')

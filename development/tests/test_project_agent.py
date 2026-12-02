@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import project_agent
 from project_agent import FILE_LIMIT, OUTPUT_LIMIT, ProjectAgent, ToolError, rollback_run
@@ -81,6 +81,73 @@ class ProjectAgentTests(unittest.TestCase):
     def results(self, tool):
         return [event['result'] for event in self.events
                 if event['type'] == 'tool_result' and event['tool'] == tool]
+
+    def test_plan_only_inspects_and_reports_a_plan_without_running_or_recording_execution(self):
+        original = self.project / 'file.txt'
+        original.write_text('旧文本', encoding='utf-8')
+        knowledge = Mock()
+        memory = Mock()
+        memory.before_call.return_value = {'memory_ids': ['fixture'], 'context': '作为参考的项目约定'}
+        answer = '修改 file.txt 中的旧文本。预计验收时核对新内容和原有格式。'
+        model = ScriptedModel([
+            ('read_file', {'path': 'file.txt'}),
+            ('write_file', {'path': 'other.txt', 'content': '禁止写入'}),
+            ('replace_text', {'path': 'file.txt', 'old': '旧文本', 'new': '禁止替换'}),
+            ('run_command', {'argv': ['fixture'], 'purpose': 'check'}),
+            ('remember_memory', {'title': '计划建议', 'content': '禁止写入记忆'}),
+            ('update_plan', {'steps': ['等待下次实施']}),
+        ], answer)
+        model.expected_tools = {'list_files', 'search_text', 'read_file'}
+        approve = Mock()
+        agent = ProjectAgent(self.project, model, runs_root=self.runs, on_event=self.events.append,
+                             approve_command=approve, permission_mode='readonly', knowledge=knowledge,
+                             personal_memory=memory)
+        request = '把 file.txt 中的旧文本替换成新文本。\n保持原有编码。'
+        with patch('project_agent._run_process') as process:
+            result = agent.run(request, plan_only=True)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['answer'], answer)
+        self.assertTrue(result['plan_only'])
+        self.assertFalse(result['continuation_available'])
+        self.assertEqual(result['changes'], [])
+        self.assertEqual(result['task_state']['task'], request)
+        self.assertEqual(result['task_state']['verification'], {'status': 'not_run', 'checks': []})
+        self.assertIn('本轮只制定实施计划', model.calls[0][0]['content'])
+        self.assertIn('预计验收方式', model.calls[0][0]['content'])
+        self.assertEqual(model.calls[0][-1], {'role': 'user', 'content': request})
+        self.assertTrue(self.results('read_file')[0]['ok'])
+        for tool in ('write_file', 'replace_text', 'run_command', 'remember_memory', 'update_plan'):
+            self.assertEqual(self.results(tool)[0]['status'], 'unavailable')
+        self.assertEqual(original.read_text(encoding='utf-8'), '旧文本')
+        self.assertFalse((self.project / 'other.txt').exists())
+        approve.assert_not_called()
+        process.assert_not_called()
+        knowledge.record.assert_not_called()
+        memory.remember.assert_not_called()
+        memory.mark_used.assert_not_called()
+
+    def test_plan_only_rejects_other_permissions_and_resume_before_creating_a_run(self):
+        for permission, options in (
+            ('standard', {'plan_only': True}), ('automatic', {'plan_only': True}),
+            ('readonly', {'plan_only': True, 'resume_from': 'fixture'}), ('readonly', {'plan_only': 1}),
+        ):
+            with self.subTest(permission=permission, options=options):
+                model = ScriptedModel('不应调用模型。')
+                agent = ProjectAgent(self.project, model, runs_root=self.runs,
+                                     approve_command=Mock(), permission_mode=permission)
+                with self.assertRaises(ValueError):
+                    agent.run('制定计划', **options)
+                self.assertEqual(model.calls, [])
+                self.assertFalse(self.runs.exists())
+
+        model = ScriptedModel(APIError('不可用'))
+        model.expected_tools = {'list_files', 'search_text', 'read_file'}
+        agent = ProjectAgent(self.project, model, runs_root=self.runs,
+                             approve_command=Mock(), permission_mode='readonly')
+        failed = agent.run('制定计划', plan_only=True)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertTrue(failed['plan_only'])
+        self.assertFalse(failed['continuation_available'])
 
     def test_personal_memory_writes_and_reads_across_runs(self):
         from agent_memory import AgentMemoryStore

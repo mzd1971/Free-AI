@@ -77,6 +77,120 @@ class NativeNavigationScenario(unittest.TestCase):
         self.assertFalse(errors, errors)
 
 
+class NativeWorkspaceShellScenario(unittest.TestCase):
+    def runTest(self):
+        import tkinter as tk
+
+        from client_app import ClientApp
+        from ui_kit import CLIENT_SKINS, RoundedFrame, set_text_size
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = ClientApp(root)
+        self.addCleanup(lambda: root.after_cancel(app.poll_id))
+        errors = []
+        root.report_callback_exception = lambda kind, error, trace: errors.append(error)
+        workspace = Path(os.environ['AI_TRAINING_DATA']) / 'workspace'
+        workspace.mkdir()
+        identity = app.sessions.create()
+        app.sessions.set_project_settings(identity, {'enabled': True, 'workspace': str(workspace)})
+        app.sessions.append(identity, 'user', '检查当前项目的窗口布局')
+        app.sessions.append(identity, 'assistant', '保留原来的工具和草稿。')
+        app.choose_session(identity)
+        draft = '还没发送的窗口布局意见'
+        app.input.insert('1.0', draft)
+        transcript = app.transcript.get('1.0', 'end-1c')
+
+        shell, header, rule, host, editor = (app.workspace_shell, app.header, app.workspace_header_rule,
+                                              app.host, app.input)
+        self.assertIsInstance(shell, RoundedFrame)
+        self.assertIs(shell.master, app.main)
+        for component in (header, rule, host):
+            self.assertIs(component.master, shell.body)
+        self.assertFalse(root.overrideredirect())
+
+        def box(widget):
+            x, y = widget.winfo_rootx(), widget.winfo_rooty()
+            return x, y, x + widget.winfo_width(), y + widget.winfo_height()
+
+        def assert_inside(widget, container):
+            self.assertTrue(widget.winfo_viewable())
+            left, top, right, bottom = box(widget)
+            outer_left, outer_top, outer_right, outer_bottom = box(container)
+            self.assertGreaterEqual(left, outer_left)
+            self.assertGreaterEqual(top, outer_top)
+            self.assertLessEqual(right, outer_right)
+            self.assertLessEqual(bottom, outer_bottom)
+
+        sizes = ((app.px(1440), app.px(900), 'normal'), (*root.minsize(), 'extra_large'))
+        root.deiconify()
+        for width, height, text_size in sizes:
+            with self.subTest(width=width, height=height, text_size=text_size):
+                set_text_size(root, text_size)
+                app.apply_text_layout()
+                root.geometry(f'{width}x{height}+9000+9000')
+                root.update()
+                assert_inside(shell, app.main)
+                left, top, right, bottom = box(shell)
+                outer_left, outer_top, outer_right, outer_bottom = box(app.main)
+                insets = (left - outer_left, top - outer_top, outer_right - right, outer_bottom - bottom)
+                self.assertTrue(all(0 < inset <= app.px(24) for inset in insets), insets)
+                self.assertLessEqual(header.winfo_height(),
+                                     max(app.px(46), app.sidebar_button.winfo_reqheight() + app.px(12)))
+                self.assertLessEqual(box(header)[3], box(rule)[1])
+                self.assertLessEqual(box(rule)[3], box(host)[1])
+                self.assertLessEqual(rule.winfo_height(), app.px(2))
+                for button in (app.sidebar_button, app.details_button):
+                    assert_inside(button, header)
+                assert_inside(editor, host)
+                assert_inside(app.send_button, host)
+
+                sidebar_was_open = bool(app.sidebar.winfo_manager())
+                app.sidebar_button.invoke()
+                root.update()
+                self.assertEqual(bool(app.sidebar.winfo_manager()), not sidebar_was_open)
+                app.sidebar_button.invoke()
+                root.update()
+                self.assertEqual(bool(app.sidebar.winfo_manager()), sidebar_was_open)
+
+                if app.project_summary.winfo_manager():
+                    app.details_button.invoke()
+                    root.update()
+                self.assertFalse(app.project_summary.winfo_viewable())
+                app.details_button.invoke()
+                root.update()
+                self.assertTrue(app.project_summary.winfo_viewable())
+                if app._project_drawer:
+                    self.assertLessEqual(box(app.project_summary)[3], box(app.composer)[1])
+                assert_inside(app.send_button, host)
+
+                app.select_page(2)
+                root.update()
+                assert_inside(app.back_to_chat_button, header)
+                app.back_to_chat_button.invoke()
+                root.update()
+                self.assertEqual(app.current_page, 0)
+                self.assertFalse(app.back_to_chat_button.winfo_manager())
+
+        colors = []
+        for theme in ('light', 'dark'):
+            app.skin_choice.set(next(name for name, key in CLIENT_SKINS.items() if key == theme))
+            app.save_skin()
+            root.update()
+            self.assertEqual(app.theme, theme)
+            self.assertEqual((app.workspace_shell, app.header, app.workspace_header_rule, app.host, app.input),
+                             (shell, header, rule, host, editor))
+            colors.append((shell.color, header.cget('bg'), rule.cget('bg')))
+            self.assertEqual(app.session_id, identity)
+            self.assertEqual(editor.get('1.0', 'end-1c'), draft)
+            self.assertEqual(app.transcript.get('1.0', 'end-1c'), transcript)
+            assert_inside(app.send_button, host)
+        for light_color, dark_color in zip(*colors):
+            self.assertNotEqual(light_color, dark_color)
+        self.assertFalse(errors, errors)
+
+
 class NativeRailScenario(unittest.TestCase):
     def runTest(self):
         import tkinter as tk
@@ -356,6 +470,27 @@ class NativeChatSearchScenario(unittest.TestCase):
         self.assertIsNotNone(app.transcript.dlineinfo(start))
         self.assertLess(app.transcript.yview()[1], 1.0)
 
+        app.input.insert('end-1c', '，正在编辑')
+        app.input.mark_set('insert', '1.2')
+        loaded_history = app.history
+        with patch.object(app, 'load_conversation', wraps=app.load_conversation) as reload_chat:
+            app.sidebar.rows[archived].invoke()
+            root.update()
+            self.assertIsNotNone(app.transcript.dlineinfo(start))
+
+            next_marker = '后续更新 12'
+            search = app.session_search_button.invoke()
+            search.query.set(next_marker)
+            wait_for(root, lambda: tuple(search.rows) == (archived,))
+            search.rows[archived].invoke()
+            wait_for(root, lambda: len(hit := app.transcript.tag_ranges('search-hit')) == 2
+                     and app.transcript.get(*hit) == next_marker)
+            self.assertIsNotNone(app.transcript.dlineinfo(app.transcript.tag_ranges('search-hit')[0]))
+            reload_chat.assert_not_called()
+        self.assertIs(app.history, loaded_history)
+        self.assertEqual(app.input.index('insert'), '1.2')
+        self.assertEqual(app.input.get('1.0', 'end-1c'), '归档对话的草稿，正在编辑')
+
         app.choose_session(active)
         root.update()
         self.assertFalse(app.transcript.tag_ranges('search-hit'))
@@ -396,7 +531,7 @@ class NativeChatOrganizationScenario(unittest.TestCase):
 
         sidebar = app.sidebar
         menu = sidebar.show_chat_actions(sidebar.rows[identity], identity)
-        self.assertEqual(set(menu.rows), {'rename', 'pin', 'archive'})
+        self.assertEqual(set(menu.rows), {'rename', 'pin', 'unread', 'archive'})
         menu.rows['rename'].invoke()
         root.update()
         rename = root._free_ai_popover
@@ -544,7 +679,258 @@ class NativeActivityViewScenario(unittest.TestCase):
         self.assertFalse(errors, errors)
 
 
+class NativeConversationHistoryScenario(unittest.TestCase):
+    def runTest(self):
+        import tkinter as tk
+
+        from app_state import DEFAULT_AI_ID, Sessions
+        from client_app import ClientApp
+        from ui_kit import set_text_size
+
+        sessions = Sessions(Path(os.environ['AI_TRAINING_DATA']))
+        other_agent = sessions.create_ai('另一位助手')['id']
+
+        def seed(name, owner=DEFAULT_AI_ID):
+            identity = sessions.create(owner)
+            sessions.append(identity, 'user', f'查看{name}会话')
+            sessions.append(identity, 'assistant', f'{name}会话的搜索命中')
+            sessions.save_draft(identity, f'{name}草稿', agent_id=owner)
+            return identity
+
+        first, second, third, alternate = (seed(name) for name in ('甲', '乙', '丙', '丁'))
+        other_first, other_second = (seed(name, other_agent) for name in ('另一甲', '另一乙'))
+        sessions.set_many({f'client_ai_session:{DEFAULT_AI_ID}': first,
+                           f'client_ai_session:{other_agent}': other_first})
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = ClientApp(root)
+        app.memory_automation.dispose()
+        self.addCleanup(lambda: root.after_cancel(app.poll_id))
+        errors = []
+        root.report_callback_exception = lambda kind, error, trace: errors.append(error)
+        root.geometry(f'{app.px(1080)}x{app.px(720)}+9000+9000')
+        root.deiconify()
+        root.update()
+        back, forward = app.chat_back_button, app.chat_forward_button
+
+        def check_chat(identity, draft=None):
+            root.update()
+            self.assertEqual(app.current_page, 0)
+            self.assertEqual(app.session_id, identity)
+            if draft is not None:
+                self.assertEqual(app.input.get('1.0', 'end-1c'), draft)
+
+        def check_buttons(can_back, can_forward):
+            for button, enabled in ((back, can_back), (forward, can_forward)):
+                parent = button.master
+                while parent is not None and parent is not app.header:
+                    parent = parent.master
+                self.assertIs(parent, app.header)
+                self.assertTrue(button.winfo_viewable())
+                self.assertEqual(button.cget('state'), 'normal' if enabled else 'disabled')
+
+        def press(button, identity, draft=None):
+            button.invoke()
+            check_chat(identity, draft)
+
+        check_chat(first, '甲草稿')
+        self.assertFalse(back.winfo_viewable())
+        self.assertFalse(forward.winfo_viewable())
+        self.assertFalse(app.navigate_conversation())
+        self.assertFalse(app.navigate_conversation(forward=True))
+
+        app.sidebar.rows[second].invoke()
+        check_chat(second, '乙草稿')
+        check_buttons(True, False)
+        app.input.insert('end-1c', '\n还没发送的补充')
+        second_draft = '乙草稿\n还没发送的补充'
+        app.sidebar.rows[third].invoke()
+        check_chat(third, '丙草稿')
+        press(back, second, second_draft)
+        check_buttons(True, True)
+        min_width, min_height = root.minsize()
+        root.geometry(f'{min_width}x{min_height}+9000+9000')
+        set_text_size(root, 'extra_large')
+        root.update()
+        self.assertLessEqual(back.winfo_rootx() + back.winfo_width(), forward.winfo_rootx())
+        self.assertLessEqual(forward.winfo_rootx() + forward.winfo_width(), app.header_title.winfo_rootx())
+
+        app.choose_session(second, message_index=1, message_query='乙会话的搜索命中')
+        wait_for(root, lambda: bool(app.transcript.tag_ranges('search-hit')))
+        self.assertEqual(app.transcript.get(*app.transcript.tag_ranges('search-hit')), '乙会话的搜索命中')
+        check_chat(second, second_draft)
+        check_buttons(True, True)
+        self.assertTrue(app.navigate_conversation(forward=True))
+        check_chat(third, '丙草稿')
+        check_buttons(True, False)
+
+        app.busy = True
+        try:
+            app._sync_task_controls()
+            check_buttons(False, False)
+            self.assertFalse(app.navigate_conversation())
+            check_chat(third, '丙草稿')
+        finally:
+            app.busy = False
+            app._sync_task_controls()
+        with patch.object(app, 'flush_draft', return_value=False):
+            self.assertFalse(app.navigate_conversation())
+            check_chat(third, '丙草稿')
+            check_buttons(True, False)
+        press(back, second, second_draft)
+        press(back, first, '甲草稿')
+        check_buttons(False, True)
+        press(forward, second, second_draft)
+
+        app.select_page(2)
+        root.update()
+        self.assertTrue(app.back_to_chat_button.winfo_viewable())
+        app.back_to_chat_button.invoke()
+        check_chat(second, second_draft)
+        check_buttons(True, True)
+        app.choose_session(alternate)
+        check_chat(alternate, '丁草稿')
+        check_buttons(True, False)
+        self.assertFalse(app.navigate_conversation(forward=True))
+        press(back, second, second_draft)
+        press(forward, alternate, '丁草稿')
+
+        app.new_conversation()
+        check_chat(None, '')
+        app.input.insert('1.0', '还没提交的新对话草稿')
+        press(back, alternate, '丁草稿')
+        press(forward, None, '还没提交的新对话草稿')
+        press(back, alternate, '丁草稿')
+
+        self.assertTrue(app.select_ai(other_agent))
+        check_chat(other_first, '另一甲草稿')
+        self.assertFalse(back.winfo_viewable())
+        self.assertFalse(forward.winfo_viewable())
+        app.choose_session(other_second)
+        check_chat(other_second, '另一乙草稿')
+        press(back, other_first, '另一甲草稿')
+        check_buttons(False, True)
+        self.assertTrue(app.select_ai(DEFAULT_AI_ID))
+        check_chat(alternate, '丁草稿')
+        check_buttons(True, True)
+        press(back, second, second_draft)
+        self.assertTrue(app.select_ai(other_agent))
+        check_chat(other_first, '另一甲草稿')
+        press(forward, other_second, '另一乙草稿')
+        # A task notification may open a different chat of another AI directly.
+        self.assertTrue(app.select_ai(DEFAULT_AI_ID))
+        app.choose_session(other_first)
+        check_chat(other_first, '另一甲草稿')
+        press(back, other_second, '另一乙草稿')
+        press(forward, other_first, '另一甲草稿')
+        self.assertFalse(errors, errors)
+
+
+class NativeUnreadChatsScenario(unittest.TestCase):
+    def runTest(self):
+        import tkinter as tk
+
+        from app_state import Sessions
+        from client_app import ClientApp
+
+        sessions = Sessions(Path(os.environ['AI_TRAINING_DATA']))
+        first, second, third = (sessions.create() for _ in range(3))
+        for identity, title in ((first, '甲项目'), (second, '乙项目'), (third, '丙项目')):
+            sessions.append(identity, 'user', title)
+        sessions.set('client_ai_session:freeai', first)
+
+        def open_client():
+            root = tk.Tk()
+            root.withdraw()
+            app = ClientApp(root)
+            app.memory_automation.dispose()
+            self.addCleanup(lambda: None if app._closing else app.close())
+            root.report_callback_exception = lambda kind, error, trace: errors.append(error)
+            width, height = root.minsize()
+            root.geometry(f'{width}x{height}+45+55')
+            root.deiconify()
+            root.update()
+            root.focus_force()
+            return app
+
+        def press(key, state):
+            app.input.focus_force()
+            app.root.update()
+            app.input.event_generate(f'<KeyPress-{key}>', state=state)
+            app.root.update()
+
+        def unread_action(identity, caption):
+            app.sidebar.show_chat_actions(app.sidebar.rows[identity], identity)
+            app.root.update()
+            row = app.root._free_ai_popover.rows['unread']
+            self.assertEqual(row.option.title, caption)
+            row.invoke()
+            app.root.update()
+
+        errors = []
+        app = open_client()
+        row = app.sidebar.rows[first]
+        app.input.insert('1.0', '未发送的项目草稿')
+        press('U', 0x5)
+        self.assertEqual(app._unread_sessions, (first,))
+        self.assertIs(app.sidebar.rows[first], row)
+        self.assertTrue(row.find_withtag('unread-dot'))
+        self.assertFalse(app.open_next_unread_chat())
+        app.close()
+
+        app = open_client()
+        self.assertEqual(app.session_id, first)
+        self.assertEqual(app._unread_sessions, (first,))
+        self.assertEqual(app.input.get('1.0', 'end-1c'), '未发送的项目草稿')
+        unread_action(second, '标为未读')
+        unread_action(third, '标为未读')
+        self.assertEqual(app._unread_sessions, (first, second, third))
+        app.toggle_activity_view()
+        app.root.update()
+        for identity in (first, second, third):
+            self.assertEqual(app.sidebar._row_groups[identity], ('activity-priority',))
+            self.assertTrue(app.sidebar.rows[identity].find_withtag('unread-dot'))
+
+        with patch.object(app, 'flush_draft', return_value=False):
+            self.assertFalse(app.open_next_unread_chat())
+        self.assertEqual(app.session_id, first)
+        self.assertEqual(app._unread_sessions, (first, second, third))
+
+        press('a', 0x20004)
+        self.assertEqual(app.session_id, second)
+        self.assertEqual(app._unread_sessions, (first, third))
+        self.assertFalse(app.sidebar.rows[second].find_withtag('unread-dot'))
+        app.show_sidebar_more()
+        app.root.update()
+        app.root._free_ai_popover.rows['next-unread'].invoke()
+        app.root.update()
+        self.assertEqual(app.session_id, first)
+        self.assertEqual(app._unread_sessions, (third,))
+        self.assertEqual(app.input.get('1.0', 'end-1c'), '未发送的项目草稿')
+
+        app.choose_session(third)
+        app.root.update()
+        self.assertEqual(app._unread_sessions, ())
+        self.assertNotIn('activity-priority', app.sidebar.section_headers)
+
+        press('U', 0x5)
+        unread_action(third, '标为已读')
+        self.assertEqual(app._unread_sessions, ())
+        self.assertFalse(errors, errors)
+
+
 class NavigationTests(unittest.TestCase):
+    def test_unread_chats_keep_drafts_and_support_keyboard_review(self):
+        self.run_native('NativeUnreadChatsScenario')
+
+    def test_chat_history_back_forward_keeps_drafts_and_identity(self):
+        self.run_native('NativeConversationHistoryScenario')
+
+    def test_workspace_shell_keeps_controls_reachable_and_preserves_draft_on_theme_change(self):
+        self.run_native('NativeWorkspaceShellScenario')
+
     def test_rail_opens_current_content_and_updates_memory_cache(self):
         self.run_native('NativeRailScenario')
 
@@ -564,7 +950,7 @@ class NavigationTests(unittest.TestCase):
         self.run_native('NativeActivityViewScenario')
 
     def run_native(self, scenario):
-        with tempfile.TemporaryDirectory(prefix='navigation-', dir=ROOT / 'development/tmp') as data:
+        with tempfile.TemporaryDirectory(prefix='navigation-', dir=ROOT / 'development') as data:
             executable = ROOT / 'runtime/python/python.exe'
             code = ('import sys, unittest; sys.path.insert(0,"development/tests"); '
                     f'from test_client_navigation import {scenario}; '

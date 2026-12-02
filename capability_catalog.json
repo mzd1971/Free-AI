@@ -431,6 +431,27 @@
       ]
     },
     {
+      "id": "video-decoder",
+      "title": "视频识别解码器",
+      "description": "在本机抽取视频画面和音轨。画面问答需要「看图与截图问答」，语音转写可选「听懂录音」。",
+      "kind": "runtime",
+      "license": "GPL-3.0",
+      "source": "https://github.com/GyanD/codexffmpeg/releases/tag/9.1",
+      "version": "9.1",
+      "entrypoint": "ffmpeg.exe",
+      "dependencies": [],
+      "assets": [
+        {
+          "filename": "ffmpeg-9.1-essentials_build.zip",
+          "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+          "size": 119467219,
+          "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+          "format": "zip",
+          "max_unpacked_size": 600000000
+        }
+      ]
+    },
+    {
       "id": "speech-model",
       "title": "听懂录音",
       "description": "Whisper base 多语言版 · 将录音转换成文字，文件在本机处理。",

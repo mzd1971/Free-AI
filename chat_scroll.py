@@ -10,6 +10,7 @@ class ChatScroll:
         self.following = True
         self.unread = False
         self._pending = self._user_pending = None
+        self._restore_index = None
         self._closed = False
         self.button = FlatButton(text.master, '回到最新', self.jump_to_latest,
                                  icon='chevron_down', variant='selected',
@@ -36,6 +37,7 @@ class ChatScroll:
 
     def _pause(self):
         self.following = False
+        self._restore_index = None
         self._cancel('_pending')
 
     def _selection_started(self, _event=None):
@@ -74,7 +76,22 @@ class ChatScroll:
         return 'break'
 
     def at_bottom(self):
-        return self.text.yview()[1] >= .9999
+        if self.text.yview()[1] >= .9999:
+            return True
+        # Tk can leave the scrollbar fraction approximate after wrapping text.
+        line = self.text.dlineinfo('end-1c')
+        return line is not None and line[1] + line[3] <= self.text.winfo_height()
+
+    def can_capture_position(self):
+        return self._restore_index is None and self.text.winfo_ismapped()
+
+    def restore_position(self, index):
+        """Wait for the transcript to be mapped before revealing a saved location."""
+        self._pause()
+        self._cancel('_user_pending')
+        self.unread = False
+        self._restore_index = index
+        self.changed()
 
     def view_changed(self, _first=None, _last=None):
         # Content, embedded windows, font size and viewport height also trigger
@@ -96,9 +113,15 @@ class ChatScroll:
         if not self.text.winfo_ismapped():
             self.button.place_forget()
             return
-        if self.following and not self.at_bottom():
+        index, self._restore_index = self._restore_index, None
+        if index is not None:
+            self.text.yview(index)
+        at_bottom = self.at_bottom()
+        if index is not None:
+            self.following = at_bottom
+        if self.following and not at_bottom:
             self.text.yview_moveto(1)
-        if self.following or self.at_bottom():
+        if self.following or at_bottom:
             self.button.place_forget()
         else:
             caption = '有新内容 · 回到最新' if self.unread else '回到最新'
@@ -108,9 +131,10 @@ class ChatScroll:
             self.button.tk.call('raise', str(self.button))
 
     def reset(self):
-        """A new turn or opened conversation starts at its newest content."""
+        """Resume following the newest content."""
         self._cancel('_pending')
         self._cancel('_user_pending')
+        self._restore_index = None
         self.following, self.unread = True, False
         self.button.place_forget()
         self.changed()

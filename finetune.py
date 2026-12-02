@@ -19,6 +19,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
 from paths import ROOT, RUNS_ROOT, DATA_ROOT, base_model_path
 from compute_guard import ComputeLease
+from training_desktop import TRAINING_METHODS
 from training_evaluation import ACCEPTANCE_FILE, _reject_constant, _unique_keys, evaluate_comparison
 from training_options import DEFAULT_OPTIONS, DEFAULT_SYSTEM_PROMPT, normalize_training_options
 
@@ -234,13 +235,15 @@ def _remember_training_outcome(target, outcome, recalled):
 
 
 def run(epochs=3, data_dir=None, initial_adapter=None, output_prefix="qwen-lora", learning_rate=0.0001,
-        stop_file=None, *, advanced_options=None):
+        stop_file=None, *, advanced_options=None, method='lora'):
     if not 1 <= epochs <= 10 or not math.isfinite(learning_rate) or not 0 < learning_rate <= 0.01:
         raise ValueError("轮数必须为1–10，学习率必须大于0且不超过0.01。")
     options = normalize_training_options({} if advanced_options is None else advanced_options)
     structure = StructuredGeneration(options['response_schema']) if options['response_schema'] is not None else None
     if not torch.cuda.is_available():
         raise RuntimeError("本次正式微调需要 CUDA GPU。")
+    if method not in TRAINING_METHODS:
+        raise ValueError('未知训练方式。')
     torch.set_num_threads(4)
     torch.manual_seed(42)
     random.seed(42)
@@ -260,7 +263,7 @@ def run(epochs=3, data_dir=None, initial_adapter=None, output_prefix="qwen-lora"
         if track_memory:
             recalled = _recall_training_context(target)
         summary = _run_training(target, epochs, data_dir, initial_adapter, learning_rate, start, check_stop,
-                                options, structure)
+                                options, structure, method=method)
     except (TrainingStopped, KeyboardInterrupt):
         if track_memory:
             _remember_training_outcome(target, 'cancelled', recalled)
@@ -283,7 +286,35 @@ def run(epochs=3, data_dir=None, initial_adapter=None, output_prefix="qwen-lora"
     return target
 
 
-def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, start, check_stop, options, structure):
+def _load_training_base(snapshot, method):
+    loading = dict(torch_dtype=torch.bfloat16, device_map={'': 'cuda'}, attn_implementation='sdpa',
+                   local_files_only=True, use_safetensors=True)
+    if method == 'lora':
+        return AutoModelForCausalLM.from_pretrained(snapshot, **loading), None
+
+    from importlib.metadata import PackageNotFoundError, version
+    from peft import prepare_model_for_kbit_training
+    from transformers import BitsAndBytesConfig
+
+    if not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise RuntimeError('4-bit QLoRA 需要支持 BF16 的 NVIDIA CUDA 显卡。')
+    try:
+        bnb_version = version('bitsandbytes')
+    except PackageNotFoundError as error:
+        raise RuntimeError('请先在训练工作台安装 QLoRA 插件。') from error
+    loading['quantization_config'] = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.bfloat16)
+    base = AutoModelForCausalLM.from_pretrained(snapshot, **loading)
+    if not getattr(base, 'is_loaded_in_4bit', False):
+        raise RuntimeError('基座未能以 4-bit 加载，已停止本次 QLoRA 训练。')
+    base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=False)
+    return base, {'library': 'bitsandbytes', 'version': bnb_version, 'bits': 4, 'type': 'nf4',
+                  'double_quant': True, 'compute_dtype': 'bfloat16'}
+
+
+def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, start, check_stop, options, structure,
+                  *, method='lora'):
     files = ["sft_train.jsonl", "sft_validation.jsonl", "sft_test.jsonl", "sft_general_test.jsonl"]
     groups = [read_rows(name, data_dir) for name in files]
     if not groups[0] or not groups[1]:
@@ -299,12 +330,12 @@ def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, star
     system_prompt = options['system_prompt']
     train_batches = [encode_row(tokenizer, row, system_prompt=system_prompt) for row in groups[0]]
     val_batches = [encode_row(tokenizer, row, system_prompt=system_prompt) for row in groups[1]]
-    base = AutoModelForCausalLM.from_pretrained(snapshot, torch_dtype=torch.bfloat16,
-        device_map={"": "cuda"}, attn_implementation="sdpa", local_files_only=True, use_safetensors=True)
     torch.cuda.reset_peak_memory_stats()
+    base, quantization = _load_training_base(snapshot, method)
     model = (PeftModel.from_pretrained(base, initial_adapter, is_trainable=True) if initial_adapter else
         get_peft_model(base, LoraConfig(r=8, lora_alpha=16, lora_dropout=0.05,
         target_modules=["q_proj", "v_proj"], bias="none", task_type="CAUSAL_LM")))
+    trainable, total = model.get_nb_trainable_parameters()
     test_rows = [dict(row, group=label) for rows, label in [(groups[2], "domain"), (groups[3], "general")] for row in rows]
     config = {"base_model": MODEL, "revision": revision, "base_snapshot": snapshot,
         "base_model_sha256": base_hashes["model.safetensors"], "base_assets_sha256": base_hashes,
@@ -314,13 +345,15 @@ def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, star
         "baseline": "initial_adapter" if initial_adapter else "base_model",
         "gradient_accumulation": 4, "max_sequence_length": 512, "seed": 42,
         "lora_r": 8, "lora_alpha": 16, "lora_targets": ["q_proj", "v_proj"],
-        "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
-        "total_parameters": sum(p.numel() for p in model.parameters()),
+        "trainable_parameters": trainable,
+        "total_parameters": total,
         "data_counts": dict(zip(files, map(len, groups))),
         "data_hashes": {name: hashlib.sha256((target / name).read_bytes()).hexdigest() for name in files},
         "data_provenance": "User-selected local dataset; see saved data snapshots and source manifest.",
         "gpu": torch.cuda.get_device_name(0), "torch": str(torch.__version__),
-        "precision": "bfloat16 base, float32 trainable adapter",
+        "method": method, "quantization": quantization,
+        "precision": ("4-bit NF4 base, bfloat16 compute, float32 trainable adapter" if quantization else
+                      "bfloat16 base, float32 trainable adapter"),
         "generation_max_tokens": options['max_new_tokens'] or DEFAULT_GENERATION_LIMIT}
     dump(target / "run_config.json", config)
     publication_inputs = {"run_config.json": file_sha256(target / "run_config.json")}
@@ -401,6 +434,7 @@ def _run_training(target, epochs, data_dir, initial_adapter, learning_rate, star
                                      expected_test_count=len(test_rows), checkpoint_available=best_epoch > 0)
     summary = {"run_dir": str(target), "baseline_validation_loss": acceptance["validation"]["baseline_loss"],
         "best_validation_loss": acceptance["validation"]["best_loss"], "best_epoch": best_epoch, "updates": updates,
+        "method": method,
         "training_seconds": training_seconds, "total_seconds": time.monotonic() - start,
         "peak_allocated_gb": torch.cuda.max_memory_allocated() / 2**30,
         "peak_reserved_gb": torch.cuda.max_memory_reserved() / 2**30,
@@ -422,6 +456,7 @@ if __name__ == "__main__":
     parser.add_argument("--learning-rate", type=float, default=0.0001)
     parser.add_argument("--stop-file", type=Path)
     parser.add_argument("--advanced-options", type=Path)
+    parser.add_argument("--method", choices=TRAINING_METHODS, default='lora')
     parser.add_argument("--output-prefix", choices=["desktop-smoke"], help="隔离桌面集成测试产物，不替换日常模型")
     args = parser.parse_args()
     if not 1 <= args.epochs <= 10:
@@ -443,4 +478,4 @@ if __name__ == "__main__":
     # never enters this main block and does not reserve compute resources.
     _training_compute_lease = ComputeLease('training').acquire()
     run(args.epochs, args.data_dir, args.initial_adapter, args.output_prefix or ("qwen-agent-lora" if args.agent else "qwen-lora"),
-        args.learning_rate, args.stop_file, advanced_options=options)
+        args.learning_rate, args.stop_file, advanced_options=options, method=args.method)

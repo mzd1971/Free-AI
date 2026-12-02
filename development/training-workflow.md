@@ -1,6 +1,6 @@
 # 训练成果验收与客户端使用
 
-本阶段接通已有 SFT + LoRA 的产物使用流程。QLoRA、工具调用 SFT、DPO 和 GRPO 尚未在本阶段加入。
+训练工作台用 SFT 训练 LoRA 补丁。默认以 BF16 加载 Qwen3-0.6B，也可以在插件目录打开 4-bit QLoRA，以 NF4 加载同一个基座。
 
 ## 使用方法
 
@@ -9,6 +9,10 @@
 3. 对验收通过的新记录，点击“加入客户端模型”。程序复查原始记录与权重的 SHA-256，转换并保存一个独立的 GGUF LoRA 补丁。
 4. 在客户端输入框的模型菜单中选择该训练成果。已打开的客户端会在展开菜单时发现新成果，无需切换到别的聊天页面。
 5. 如果缺少配套的 Qwen3-0.6B GGUF 模型，在模型列表点击“下载配套模型”。发布成果不会偷偷下载或自动加载模型。
+
+要使用 QLoRA，从「插件 → 浏览目录 → 4-bit QLoRA 训练」进入工作台，点击「安装 QLoRA 组件」。插件支持 Windows x64 上具备原生 BF16 的 NVIDIA CUDA 显卡。安装时将约 55 MB 的 bitsandbytes wheel 加入独立训练环境。训练记录保留训练方式、量化配置和峰值显存，可与普通 LoRA 对照。
+
+QLoRA 复用现有 PEFT 适配器，训练和前后验收都在本轮 NF4 基座上进行。发布后在客户端配套的 GGUF 基座上试用。依赖来源见 [PEFT 量化指南](https://huggingface.co/docs/peft/v0.18.0/en/developer_guides/quantization)和 [bitsandbytes 0.49.2](https://pypi.org/project/bitsandbytes/0.49.2/)，后者使用 [MIT 许可证](https://github.com/bitsandbytes-foundation/bitsandbytes/blob/0.49.2/LICENSE)。
 
 训练记录仍在 `portable_data/outputs`（或配置的数据根），发布的补丁位于模型根的 `trained` 文件夹。补丁与匹配基座组合运行；移除发布副本不会删除训练原始记录。移动整个 FreeAI 文件夹后，发布副本使用相对位置查找，不依赖原机器的源记录路径。
 
@@ -44,7 +48,7 @@
 
 ## 当前兼容范围
 
-发布器只接受工作台当前生成的 Qwen3-0.6B、普通 LoRA、r=8、alpha=16、q_proj/v_proj、F32 补丁。它核对固定基础模型版本、张量形状、文件哈希及完整留出结果。不同模型、不同 LoRA 结构或不完整产物会被明确拒绝。
+发布器接受工作台为固定版本 Qwen3-0.6B 生成的 LoRA 或 QLoRA 成果，适配器格式为 r=8、alpha=16、q_proj/v_proj、F32。它核对基础模型版本、张量形状、文件哈希及留出题完整性。
 
 转换依据为已使用的 llama.cpp b11960 的 [LoRA 转换约定](https://github.com/ggml-org/llama.cpp/blob/b11960/convert_lora_to_gguf.py) 和 [适配器加载实现](https://github.com/ggml-org/llama.cpp/blob/b11960/src/llama-adapter.cpp)。当前格式范围很窄，因此可用标准库转换小补丁，不需要为发布步骤额外下载完整模型或训练框架。
 

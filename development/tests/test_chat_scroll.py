@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -96,9 +97,9 @@ class NativeChatScroll(unittest.TestCase):
         root.update()
         self.assertGreaterEqual(text.yview()[1], .9999)
 
-        # New conversations clear stale new-content indicators; opening history
-        # starts at the actual bottom after embedded widgets have been laid out.
+        # A fresh conversation clears unread indicators; returning restores the saved text position.
         scroll('moveto', .2)
+        saved_position = text.index('@0,0')
         app.write(text, '\n待阅读片段', True)
         root.update()
         app.new_conversation()
@@ -107,7 +108,11 @@ class NativeChatScroll(unittest.TestCase):
         self.assertFalse(app.chat_scroll.unread)
         app.load_conversation(identity)
         root.update()
-        self.assertGreaterEqual(text.yview()[1], .9999)
+        self.assertIsNotNone(text.dlineinfo(saved_position))
+        self.assertFalse(app.chat_scroll.following)
+        self.assertFalse(app.chat_scroll.unread)
+        app.chat_scroll.jump_to_latest()
+        root.update()
 
         # Embedded task cards and thinking panels change height without adding
         # plain transcript text. They must obey the same follow/read behavior.
@@ -152,9 +157,17 @@ class NativeChatScroll(unittest.TestCase):
             app.sessions.append(identity, 'assistant', (f'第 {index + 1} 条回答正文。\n' * 12).strip())
         width, height = root.minsize()
         root.geometry(f'{width}x{height}+10+10')
-        self.assertTrue(app.load_conversation(identity))
-        root.update()
         outline, text = app.chat_outline, app.transcript
+        with patch.object(text, 'configure', wraps=text.configure) as configure:
+            self.assertTrue(app.load_conversation(identity))
+        state_changes = [call.kwargs['state'] for call in configure.call_args_list if 'state' in call.kwargs]
+        self.assertEqual(state_changes, ['normal', 'disabled'])
+        root.update()
+        self.assertEqual(text.cget('state'), 'disabled')
+        first_prompt = text.tag_ranges('saved-message-0')
+        last_answer = text.tag_ranges('saved-message-143')
+        self.assertEqual(text.get(*first_prompt), '两次都用了同一句提问。')
+        self.assertEqual(text.get(*last_answer), ('第 72 条回答正文。\n' * 12).strip())
         canvas = outline.canvas
         self.assertTrue(canvas.winfo_viewable())
         self.assertEqual(len(outline.marks), 72)
@@ -220,12 +233,128 @@ class NativeChatScroll(unittest.TestCase):
         self.assertEqual(app.input.get('1.0', 'end-1c'), '还没发送的草稿')
 
 
+class NativeReadingPosition(unittest.TestCase):
+    def runTest(self):
+        import tkinter as tk
+
+        from client_app import ClientApp
+        from ui_kit import set_text_size
+
+        errors = []
+
+        def open_client(width, height):
+            root = tk.Tk()
+            app = ClientApp(root)
+            app.memory_automation.dispose()
+            self.addCleanup(lambda: None if app._closing else app.close())
+            root.report_callback_exception = lambda kind, error, tb: errors.append(error)
+            root.geometry(f'{width}x{height}+9000+9000')
+            root.update()
+            return app
+
+        def wait_for(app, message, predicate):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                app.root.update()
+                self.assertFalse(errors, errors)
+                if predicate():
+                    return
+                time.sleep(.01)
+            self.fail(f'{message}（页面 {app.current_page}，位置 {app.transcript.yview()}，'
+                      f'跟随 {app.chat_scroll.following}，状态 {app.status.get()}）')
+
+        def assert_reading(app, position):
+            wait_for(app, f'保存的阅读位置 {position} 应重新可见',
+                     lambda: app.transcript.dlineinfo(position) is not None and not app.chat_scroll.following)
+
+        def assert_latest(app):
+            def visible_tail():
+                line = app.transcript.dlineinfo('end-1c')
+                # Tk can report a fraction just below one even with the final line fully visible.
+                return line and line[1] + line[3] <= app.transcript.winfo_height() and app.chat_scroll.following
+
+            wait_for(app, '应跟随最新消息', visible_tail)
+
+        def seed(app, name):
+            identity = app.sessions.create()
+            app.sessions.append(identity, 'user', f'查看{name}对话')
+            line = '这是一段会随窗口换行的正文。' * 5
+            app.sessions.append(identity, 'assistant', '\n'.join(f'{name}-{number:03d} {line}' for number in range(120)))
+            app.sessions.append(identity, 'user', '继续讨论另一条信息')
+            app.sessions.append(identity, 'assistant', f'{name}另外一条搜索命中\n' + line)
+            return identity
+
+        def read_line(app, marker):
+            text = app.transcript
+            body_start, body_end = text.tag_ranges('saved-message-1')
+            target = text.search(marker, body_start, stopindex=body_end)
+            self.assertTrue(target)
+            app.chat_scroll.scroll(target)
+            app.root.update()
+            visible_start = str(text.index('@0,0'))
+            self.assertIn('saved-message-1', text.tag_names(visible_start))
+            self.assertFalse(app.chat_scroll.following)
+            return visible_start
+
+        app = open_client(1440, 900)
+        first, second = seed(app, '甲'), seed(app, '乙')
+        app.choose_session(first)
+        assert_latest(app)
+        first_position = read_line(app, '甲-031')
+        app.select_page(2)
+        app.root.update()
+        self.assertFalse(app.transcript.winfo_viewable())
+        app.choose_session(second)
+        self.assertEqual(app.session_id, second)
+        assert_latest(app)
+        second_position = read_line(app, '乙-073')
+        app.choose_session(first)
+        assert_reading(app, first_position)
+
+        width, height = app.root.minsize()
+        app.root.geometry(f'{width}x{height}+9000+9000')
+        set_text_size(app.root, 'extra_large')
+        assert_reading(app, first_position)
+        app.choose_session(second)
+        assert_reading(app, second_position)
+        app.choose_session(first, message_index=3, message_query='甲另外一条搜索命中')
+        wait_for(app, '打开搜索结果时应以命中的消息为准', lambda: bool(app.transcript.tag_ranges('search-hit')))
+        hit_start, hit_end = app.transcript.tag_ranges('search-hit')
+        self.assertEqual(app.transcript.get(hit_start, hit_end), '甲另外一条搜索命中')
+        self.assertIsNotNone(app.transcript.dlineinfo(hit_start))
+        self.assertIsNone(app.transcript.dlineinfo(first_position))
+
+        first_position = read_line(app, '甲-031')
+        app.select_page(2)
+        app.root.update()
+        app.close()
+        reopened = open_client(1200, 800)
+        self.assertEqual(reopened.session_id, first)
+        assert_reading(reopened, first_position)
+        reopened.choose_session(second)
+        assert_reading(reopened, second_position)
+        self.assertTrue(reopened.chat_scroll.button.winfo_viewable())
+        reopened.chat_scroll.button.invoke()
+        assert_latest(reopened)
+        reopened.choose_session(first)
+        assert_reading(reopened, first_position)
+        reopened.choose_session(second)
+        assert_latest(reopened)
+        self.assertFalse(errors, errors)
+
+
 class ChatScrollUITests(unittest.TestCase):
     def test_native_chat_scroll(self):
+        self.run_native('NativeChatScroll')
+
+    def test_native_reading_position(self):
+        self.run_native('NativeReadingPosition')
+
+    def run_native(self, scenario):
         with tempfile.TemporaryDirectory(prefix='chat-scroll-', dir=ROOT/'development') as scratch:
             code = ('import sys,unittest;sys.path.insert(0,"development/tests");'
-                    'from test_chat_scroll import NativeChatScroll;'
-                    'r=unittest.TextTestRunner().run(NativeChatScroll());sys.exit(not r.wasSuccessful())')
+                    f'from test_chat_scroll import {scenario};'
+                    f'r=unittest.TextTestRunner().run({scenario}());sys.exit(not r.wasSuccessful())')
             result = subprocess.run([str(ROOT/'runtime/python/python.exe'), '-E', '-s', '-B', '-X', 'utf8', '-c', code],
                 cwd=ROOT, env=dict(os.environ, AI_TRAINING_DATA=scratch),
                 capture_output=True, text=True, encoding='utf-8', timeout=45,

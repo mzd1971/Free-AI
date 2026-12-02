@@ -4,13 +4,15 @@ import sqlite3
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from accent_colors import ACCENT_CHOICES
+from accent_colors import ACCENT_CHOICES, NEUTRAL_CHOICES
 from api_panel import APISettingsPanel
 from coding_tools import load_preferences, save_preferences
 from keyboard_shortcuts import DEFAULT_SEND_KEY, DEFAULT_SHORTCUTS, SEND_KEYS, SHORTCUT_FORMAT, SHORTCUTS, is_ime_event
 from paths import ARTIFACTS, ROOT
 from project_chat import PERMISSION_LABELS
 from skill_library_panel import SkillLibrary
+from task_tray import COMPLETION_CHOICES
+from ui_controls import SwitchRow
 from ui_kit import CLIENT_SKINS, COLORS as C, FlatButton, Icon, RoundedFrame, ScrollArea, label, ui_font
 from ui_motion import settle_page, show_page
 from ui_preferences import TEXT_SIZES
@@ -70,6 +72,8 @@ class SettingsPanel(tk.Frame):
 
         self.build_memory()
         self.build_permissions()
+        if app.task_tray.supported:
+            self.build_tray_settings()
         self.build_coding_tools()
         self.build_models()
         self.skills_library = SkillLibrary(app, self.body, area)
@@ -281,6 +285,40 @@ class SettingsPanel(tk.Frame):
     def register_section(self, category, widget, keywords):
         self.sections[category].append((widget, f'{CATEGORIES[category]} {keywords}'.casefold()))
 
+    def build_tray_settings(self):
+        tray = self.app.task_tray
+        body = self.card('general', '桌面提醒', '任务出错时会提示。点击提醒返回对应对话。',
+                         '通知 系统托盘 任务结束 完成 等待审批 头像 ' + ' '.join(COMPLETION_CHOICES), icon='info')
+        self.tray_enabled = tk.BooleanVar(self, tray.enabled)
+        SwitchRow(body, '启用托盘提醒', self.tray_enabled, self.change_tray).pack(fill='x', pady=(6, 0))
+        label(body, '任务结束提醒', size=11, bold=True).pack(anchor='w', pady=(10, 3))
+        self.tray_completion_picker = ttk.Combobox(body, values=list(COMPLETION_CHOICES), width=18,
+                                                   font=ui_font(self, 11), state='readonly')
+        self.tray_completion_picker.pack(anchor='w')
+        self.tray_completion_picker.bind('<<ComboboxSelected>>', self.change_tray_preferences)
+        self.tray_approval = tk.BooleanVar(self, tray.approval_enabled)
+        self.tray_approval_switch = SwitchRow(body, '等待审批时提醒', self.tray_approval,
+                                              self.change_tray_preferences)
+        self.tray_approval_switch.pack(fill='x', pady=(8, 0))
+        self.sync_tray_settings()
+
+    def sync_tray_settings(self):
+        tray = self.app.task_tray
+        self.tray_enabled.set(tray.enabled)
+        self.tray_completion_picker.current(tuple(COMPLETION_CHOICES.values()).index(tray.completion_mode))
+        self.tray_completion_picker.configure(state='readonly' if tray.enabled else 'disabled')
+        self.tray_approval.set(tray.approval_enabled)
+        self.tray_approval_switch.configure(state='normal' if tray.enabled else 'disabled')
+
+    def change_tray(self):
+        self.app.task_tray.set_enabled(self.tray_enabled.get())
+        self.sync_tray_settings()
+
+    def change_tray_preferences(self, _event=None):
+        self.app.task_tray.set_preferences(COMPLETION_CHOICES.get(self.tray_completion_picker.get()),
+                                           self.tray_approval.get())
+        self.sync_tray_settings()
+
     def card(self, category, title, description='', keywords='', *, icon=None):
         card = RoundedFrame(self.body, padding=(22, 18), radius=16)
         self.register_section(category, card, f'{title} {description} {keywords}')
@@ -459,7 +497,7 @@ class SettingsPanel(tk.Frame):
         app.text_size_picker.bind('<<ComboboxSelected>>', app.change_text_size)
         label(text_body, '阅读预览：把想法变成可以完成的任务。', size=14, anchor='w', justify='left').pack(fill='x', pady=(4, 4))
         body = self.card('appearance', '界面皮肤',
-                         keywords='主题 跟随系统 白蓝 明亮 边缘行者 霓虹 经典深色 强调色 主色 蓝色 紫色 青绿 橙色')
+                         keywords='主题 跟随系统 白蓝 明亮 边缘行者 霓虹 经典深色 强调色 主色 蓝色 紫色 青绿 橙色 非强调色 冷灰 暖灰')
         app.skin_choice = tk.StringVar(self, next(name for name, value in CLIENT_SKINS.items() if value == app.theme_preference))
         app.skin_picker = ttk.Combobox(body, values=list(CLIENT_SKINS), textvariable=app.skin_choice,
                                       state='readonly', width=24)
@@ -474,6 +512,14 @@ class SettingsPanel(tk.Frame):
                                         state='readonly', width=24)
         app.accent_picker.pack(anchor='w', pady=(0, 6))
         app.accent_picker.bind('<<ComboboxSelected>>', app.save_accent)
+        label(body, '非强调色', size=11, bold=True).pack(anchor='w', pady=(10, 4))
+        self.description(body, '用于侧栏选中项和标签页。').pack(fill='x', pady=(0, 4))
+        app.neutral_choice = tk.StringVar(
+            self, next(name for name, value in NEUTRAL_CHOICES.items() if value == app.neutral_preference))
+        app.neutral_picker = ttk.Combobox(body, values=list(NEUTRAL_CHOICES), textvariable=app.neutral_choice,
+                                         state='readonly', width=24)
+        app.neutral_picker.pack(anchor='w', pady=(0, 6))
+        app.neutral_picker.bind('<<ComboboxSelected>>', app.save_neutral)
 
     def build_storage(self):
         app = self.app

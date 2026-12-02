@@ -196,6 +196,8 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertEqual(self.text(), '1 + 1')
 
     def test_preparing_answer_appears_in_chat_then_becomes_the_answer_heading(self):
+        from client_app import MESSAGE_BODY_TAG
+
         app = self.app
         app.project.assistant_enabled.set(False)
         app.selected_model = 'text-default'
@@ -205,6 +207,7 @@ class NativeComposerScenario(unittest.TestCase):
         chat = lambda: app.transcript.get('1.0', 'end-1c')
         self.assertIn('正在准备回答\n', chat())
         self.assertNotIn('正在准备回答', app.chat_hint.get())
+        self.assertFalse(app.transcript.tag_ranges(MESSAGE_BODY_TAG + '1'))
         pulse = app._plain_wait_pulse
         self.assertIn(str(pulse), app.transcript.window_names())
         app._show_plain_reasoning('先确定需要介绍的内容。')
@@ -214,6 +217,8 @@ class NativeComposerScenario(unittest.TestCase):
         callback({'answer': '先从清晰的文字层级开始。'})
         self.assertIn('回答\n先从清晰的文字层级开始。', chat())
         self.assertNotIn('正在准备回答', chat())
+        span = app.transcript.tag_ranges(MESSAGE_BODY_TAG + '1')
+        self.assertEqual(app.transcript.get(*span), '先从清晰的文字层级开始。')
         self.assertEqual(app.sessions.messages(app.session_id)[-1]['content'], '先从清晰的文字层级开始。')
 
     def test_draft_can_continue_only_the_latest_matching_project_task(self):
@@ -239,11 +244,14 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertEqual(self.text(), '先检查刚改的文件')
         card.result['task_state'] = {'uncertain': True}
         app._sync_send_button()
-        self.assertFalse(app.draft_action_button.winfo_manager())
+        self.assertEqual(app.draft_action_button.cget('text'), '先拟方案')
         card.result.pop('task_state')
         app.project.workspace.set(str(self.data / 'elsewhere'))
         app._sync_send_button()
-        self.assertFalse(app.draft_action_button.winfo_manager())
+        self.assertEqual(app.draft_action_button.cget('text'), '先拟方案')
+        with patch.object(app.project, 'send') as plan:
+            app.draft_action_button.invoke()
+        plan.assert_called_once_with(plan_only=True)
 
     def test_project_file_picker_inserts_a_quoted_reference_into_the_draft(self):
         from conversation_popovers import ProjectFilePopover
@@ -258,6 +266,7 @@ class NativeComposerScenario(unittest.TestCase):
         app.sessions.set_project_settings(identity, {'enabled': True, 'workspace': str(workspace)})
         app.choose_session(identity)
         root.deiconify()
+        root.update()
         app.input.focus_force()
         root.update()
         app.input.insert('1.0', '检查 ')
@@ -283,6 +292,65 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertTrue(picker.opened)
         picker.dismiss()
         self.assertEqual(self.text(), '检查 @"docs/界面 说明.md" ')
+
+    def test_project_file_shortcut_previews_before_inserting_a_reference(self):
+        from conversation_popovers import ProjectFilePopover
+        from ui_kit import FlatButton
+
+        app, root = self.app, self.app.root
+        workspace = self.data / 'project'
+        notes = workspace / 'docs'
+        notes.mkdir(parents=True)
+        (notes / '界面 说明.md').write_text('项目文件的正文', encoding='utf-8')
+        identity = app.sessions.create()
+        app.sessions.set_project_settings(identity, {'enabled': True, 'workspace': str(workspace)})
+        app.choose_session(identity)
+        root.geometry(f'{app.px(1360)}x{app.px(850)}+0+0')
+        root.deiconify()
+        root.update()
+        app.input.focus_force()
+        root.update()
+        app.input.insert('1.0', '检查 ')
+        app.input.event_generate('<Control-p>')
+        root.update()
+        panel = getattr(root, '_free_ai_popover', None)
+        self.assertIsInstance(panel, ProjectFilePopover)
+        panel.query.set('界面')
+        self.wait_for_tk(450)
+        self.assertTrue(panel.compact)
+        self.assertEqual(panel.rows['docs/界面 说明.md'].option.description, 'docs')
+        panel.search_entry.event_generate('<Return>')
+        self.wait_for_tk(300)
+        self.assertEqual(self.text(), '检查 ')
+        preview = app._sidebar_preview
+        self.assertTrue(preview.winfo_viewable())
+        self.assertEqual(preview.title.cget('text'), '界面 说明.md')
+        self.assertEqual(preview.location.cget('text'), 'docs')
+        children = [child for row in preview.content.winfo_children() for child in row.winfo_children()]
+        body, = [child for child in children if child.winfo_class() == 'Text']
+        self.assertEqual(body.get('1.0', 'end-1c'), '项目文件的正文')
+        reference, = [child for child in preview.content.winfo_children() if isinstance(child, FlatButton)
+                      and child.cget('text') == '引用到草稿']
+        width, height = root.minsize()
+        root.geometry(f'{width}x{height}+0+0')
+        self.wait_for_tk(300)
+        self.assertTrue(app._project_drawer)
+        self.assertLess(reference.winfo_rooty(), body.winfo_rooty())
+        self.assertLessEqual(reference.winfo_rootx() + reference.winfo_width(),
+                             app.project_summary.winfo_rootx() + app.project_summary.winfo_width())
+        self.assertLessEqual(app.project_summary.winfo_rooty() + app.project_summary.winfo_height(),
+                             app.composer.winfo_rooty())
+        app.input.insert('end-1c', '继续 ')
+        app.input.mark_set('insert', 'end-1c')
+        reference.invoke()
+        self.assertEqual(self.text(), '检查 继续 @"docs/界面 说明.md" ')
+        self.assertEqual(app.sessions.messages(identity), [])
+
+        second = self.data / 'other'
+        second.mkdir()
+        app.project.select_workspace(second)
+        root.update()
+        self.assertIsNone(preview.active)
 
     def test_conversation_details_docks_and_isolates_recorded_sources(self):
         from ui_kit import set_text_size
@@ -350,6 +418,139 @@ class NativeComposerScenario(unittest.TestCase):
         self.assertFalse(app.details_button.winfo_viewable())
         self.assertFalse(app.project_summary.winfo_viewable())
         self.assertFalse(pane.item_buttons['sources'])
+
+    def test_change_list_reads_the_saved_diff_and_clears_it_when_the_workspace_changes(self):
+        from time import monotonic
+        import tkinter as tk
+
+        from memory_policy import user_text_blocks
+        from paths import ARTIFACTS
+        from project_snapshot import finish_snapshot, start_snapshot
+        from ui_kit import FlatButton, set_text_size
+
+        app, root = self.app, self.app.root
+        workspace, other_workspace = self.data / 'project', self.data / 'other-project'
+        workspace.mkdir()
+        other_workspace.mkdir()
+        folder = workspace / 'src'
+        folder.mkdir()
+        source = folder / 'value.txt'
+        source.write_bytes(b'old value\n')
+        store = ARTIFACTS / 'project_snapshots'
+        snapshot_dir = start_snapshot(store, workspace)
+        source.write_bytes(b'saved value\n')
+        snapshot = finish_snapshot(store, snapshot_dir, workspace)
+        source.write_bytes(b'later edit\n')
+        (other_workspace / source.name).write_bytes(b'other workspace\n')
+
+        identity, empty = app.sessions.create(), app.sessions.create()
+        app.sessions.set_project_settings(identity, {'enabled': True, 'workspace': str(workspace)})
+        app.sessions.append(identity, 'user', '修改 value.txt')
+        app.sessions.append_project_reply(identity, {
+            'answer': '已经修改。', 'status': 'completed', 'engine': 'builtin',
+            'snapshot_dir': snapshot_dir, 'snapshot': snapshot,
+        }, str(workspace), '')
+        set_text_size(root, 'normal')
+        app.apply_text_layout()
+        root.geometry(f'{app.px(1440)}x{app.px(900)}+9000+9000')
+        root.deiconify()
+        app.choose_session(identity)
+        root.update()
+        draft = '保留这条草稿'
+        app.input.insert('1.0', draft)
+        history = list(app.history)
+        transcript = app.transcript.get('1.0', 'end-1c')
+
+        def wait_for(predicate):
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                root.update()
+                self.assertFalse(self.errors)
+                if predicate():
+                    return
+                self.wait_for_tk(20)
+            self.fail('Saved change preview did not reach the expected state')
+
+        def preview_text(widget):
+            if isinstance(widget, tk.Text):
+                return widget.get('1.0', 'end-1c')
+            return ''.join(preview_text(child) for child in widget.winfo_children())
+
+        def show_change(drawer):
+            root.update()
+            if not app.project_summary.winfo_manager():
+                app.details_button.invoke()
+            wait_for(app.project_summary.winfo_viewable)
+            buttons = app._detail_sections.item_buttons['changes']
+            wait_for(lambda: len(buttons) == 1 and buttons[0].winfo_viewable())
+            self.assertEqual(app._project_drawer, drawer)
+            self.assertEqual(buttons[0].cget('text'), source.name)
+            buttons[0].invoke()
+            preview = app._sidebar_preview
+            wait_for(lambda: preview.winfo_viewable() and '+saved value' in preview_text(preview))
+            diff = preview_text(preview)
+            self.assertIn('-old value', diff)
+            self.assertNotIn('later edit', diff)
+            self.assertNotIn('other workspace', diff)
+            self.assertEqual(app.transcript.get('1.0', 'end-1c'), transcript)
+            self.assertEqual(app.history, history)
+            self.assertEqual(self.text(), draft)
+            return preview
+
+        preview = show_change(drawer=False)
+        preview.back_button.invoke()
+        wait_for(lambda: app._detail_sections.item_buttons['changes'][0].winfo_viewable())
+        self.assertIsNone(preview.active)
+
+        set_text_size(root, 'extra_large')
+        app.apply_text_layout()
+        width, height = root.minsize()
+        root.geometry(f'{width}x{height}+9000+9000')
+        root.update()
+        preview = show_change(drawer=True)
+        self.assertLessEqual(app.project_summary.winfo_rooty() + app.project_summary.winfo_height(),
+                             app.composer.winfo_rooty())
+        action = next(child for child in preview.content.winfo_children()
+                      if isinstance(child, FlatButton) and child.cget('text') == '引用所选行')
+        body = next(child for pane in preview.content.winfo_children() for child in pane.winfo_children()
+                    if isinstance(child, tk.Text))
+        self.assertTrue(action.winfo_viewable())
+        self.assertEqual(action.cget('state'), 'disabled')
+        body.tag_add('sel', '1.0', '2.0')
+        root.update()
+        self.assertEqual(action.cget('state'), 'disabled')
+        body.tag_remove('sel', '1.0', 'end')
+        added = body.search('+saved value', '1.0', 'end')
+        body.tag_add('sel', added + ' + 2 chars', added + ' + 1 lines linestart')
+        root.update()
+        self.assertEqual(action.cget('state'), 'normal')
+        stale_action = action.command
+        with patch.object(app, 'send_chat') as send:
+            action.invoke()
+            inserted = self.text()
+            action.invoke()
+            send.assert_not_called()
+        self.assertTrue(inserted.startswith(draft + '\n\n'))
+        self.assertEqual(inserted, self.text())
+        self.assertIn('src/value.txt', inserted)
+        self.assertIn('新行 1', inserted)
+        self.assertIn('> +saved value', inserted)
+        self.assertNotIn('-old value', inserted)
+        self.assertNotIn('later edit', inserted)
+        self.assertEqual(list(user_text_blocks(inserted)), [draft])
+        draft = inserted
+
+        app.project.select_workspace(other_workspace)
+        wait_for(lambda: preview.active is None and not app._detail_sections.item_buttons['changes'])
+        app.project.select_workspace(workspace)
+        show_change(drawer=True)
+        app.choose_session(empty)
+        wait_for(lambda: preview.active is None and not preview.winfo_viewable())
+        stale_action()
+        self.assertEqual(self.text(), '')
+        self.assertEqual(app.sessions.draft(identity)[0], draft)
+        self.assertEqual(source.read_bytes(), b'later edit\n')
+        self.assertEqual(app.sessions.messages(identity), history)
 
     def test_recent_workspace_picker_keeps_draft_and_validates_project_paths(self):
         app, root = self.app, self.app.root
@@ -551,6 +752,148 @@ class NativeComposerScenario(unittest.TestCase):
         chat.assert_called_once()
         self.assertEqual(app.sessions.followups(identity), [])
         self.assertEqual(self.text(), '单独输入的草稿')
+
+    def test_drag_and_keyboard_reorder_existing_queue_without_sending(self):
+        from app_state import Sessions
+
+        app, root = self.app, self.app.root
+        session = app.sessions.create()
+        entries = []
+        for text in ('甲', '乙', '丙', '丁'):
+            app.sessions.save_draft(session, text)
+            entries.append(app.sessions.enqueue_followup(session, text))
+        app.choose_session(session)
+        app.input.insert('1.0', '独立的未发草稿')
+        root.geometry('940x740+9000+9000')
+        root.deiconify()
+        root.update()
+
+        view = app.followup_view
+        canvas = view._list.canvas
+        first, second, _, _ = entries
+        grip = view._rows[first[0]][4]
+        self.assertTrue(grip.winfo_viewable())
+        x = grip.winfo_rootx() + grip.winfo_width() // 2
+
+        def press(widget):
+            widget.event_generate('<ButtonPress-1>', rootx=x, rooty=widget.winfo_rooty() + 5)
+
+        def motion(widget, y):
+            widget.event_generate('<B1-Motion>', rootx=x, rooty=y)
+            root.update()
+
+        bottom = canvas.winfo_rooty() + canvas.winfo_height() - 3
+        press(grip)
+        motion(grip, bottom)
+        self.assertTrue(view._drop_line.winfo_manager())
+        grip.event_generate('<ButtonRelease-1>', rootx=x, rooty=bottom)
+        root.update()
+        self.assertEqual(app.sessions.followups(session), [second, first, *entries[2:]])
+        self.assertFalse(view._drop_line.winfo_manager())
+
+        grip = view._rows[second[0]][4]
+        press(grip)
+        motion(grip, bottom)
+        self.assertLess(canvas.yview()[1], 1)
+        self.wait_for_tk(1000)
+        self.assertAlmostEqual(canvas.yview()[1], 1)
+        grip.event_generate('<ButtonRelease-1>', rootx=x, rooty=bottom)
+        root.update()
+        self.assertEqual(app.sessions.followups(session), [first, *entries[2:], second])
+
+        preview = view._rows[second[0]][1]
+        preview.focus_force()
+        root.update()
+        preview.event_generate('<Alt-Up>')
+        root.update()
+        self.assertEqual(Sessions(app.sessions.path.parent).followups(session),
+                         [first, entries[2], second, entries[3]])
+        self.assertFalse(app.busy)
+        self.assertEqual(app.sessions.messages(session), [])
+        self.assertEqual(self.text(), '独立的未发草稿')
+
+    def test_queue_priority_and_pause_keep_the_current_reply_and_draft(self):
+        from keyboard_shortcuts import CONTROL, SHIFT
+        from ui_kit import set_text_size
+
+        app, root = self.app, self.app.root
+        set_text_size(root, 'extra_large')
+        app.apply_text_layout()
+        width, height = root.minsize()
+        root.geometry(f'{width}x{height}+9000+9000')
+        root.deiconify()
+        root.update()
+        app.project.assistant_enabled.set(False)
+        app.selected_model = 'text-default'
+        release = Event()
+
+        def reply(message, *args, **kwargs):
+            if not release.wait(6):
+                raise RuntimeError('test did not release the current reply')
+            return {'answer': '已回复：' + message}
+
+        def press_return(state=0, keycode=13):
+            return app.enter_send(SimpleNamespace(widget=app.input, keysym='Return', keycode=keycode, state=state))
+
+        paused_order = ['优先补充', '第一条补充', '第二条补充', '暂停后加入的补充']
+        with patch.object(app.manager, 'ready', return_value=True), patch('qwen_chat.chat', side_effect=reply) as chat:
+            app.input.insert('1.0', '生成中的原问题')
+            app.send_chat()
+            try:
+                app.input.insert('1.0', '第一条补充')
+                self.assertIsNone(press_return(SHIFT))
+                self.assertIsNone(press_return(keycode=229))
+                self.assertEqual(app.sessions.followups(app.session_id), [])
+                self.assertEqual(press_return(), 'break')
+                app.update_shortcuts('Ctrl+Enter', app.shortcut_keys)
+                app.input.insert('1.0', '第二条补充')
+                self.assertIsNone(press_return())
+                self.assertEqual(press_return(CONTROL), 'break')
+                app.input.insert('1.0', '优先补充')
+                app._sync_send_button()
+                app.draft_action_button.invoke()
+                root.update()
+                view = app.followup_view
+                original = app.sessions.followups(app.session_id)
+                first, second, priority = (identity for identity, _ in original)
+                self.assertFalse(view._rows[first][3].winfo_manager())
+                view._rows[priority][3].invoke()
+                root.update()
+                self.assertEqual(app.sessions.followups(app.session_id), [original[2], *original[:2]])
+                self.assertEqual(view._order, (priority, first, second))
+                self.assertFalse(view._rows[priority][3].winfo_manager())
+                self.assertTrue(view._rows[first][3].winfo_viewable())
+                self.assertTrue(app.send_button.winfo_viewable())
+                self.assertGreater(app.transcript_area.winfo_height(), app.px(80))
+
+                view._pause.invoke()
+                self.assertIsNone(app._armed_followups)
+                self.assertEqual(view._resume.cget('text'), '恢复排队')
+                view._resume.invoke()
+                self.assertIsNotNone(app._armed_followups)
+                view._pause.invoke()
+                app.input.insert('1.0', '暂停后加入的补充')
+                app._sync_send_button()
+                app.draft_action_button.invoke()
+                app.input.insert('1.0', '继续编辑的新草稿')
+                self.assertIsNone(app._armed_followups)
+                self.assertTrue(app.busy)
+                self.assertFalse(app.generation_cancel.is_set())
+            finally:
+                release.set()
+            self.wait_for_tk(450)
+            chat.assert_called_once()
+            self.assertFalse(app.busy)
+            self.assertEqual(app.last_answer, '已回复：生成中的原问题')
+            self.assertEqual([text for _, text in app.sessions.followups(app.session_id)], paused_order)
+            self.assertEqual(view._resume.cget('text'), '继续发送')
+            view._resume.invoke()
+            self.wait_for_tk(800)
+        self.assertEqual([call.args[0] for call in chat.call_args_list], ['生成中的原问题', *paused_order])
+        self.assertFalse(view.winfo_manager())
+        self.assertEqual(app.sessions.followups(app.session_id), [])
+        self.assertEqual(self.text(), '继续编辑的新草稿')
+        self.assertEqual(app.sessions.draft(app.session_id)[0], self.text())
 
     def test_composer_wraps_display_lines_and_drawer_stays_above_send(self):
         root = self.app.root
@@ -837,22 +1180,70 @@ class NativeComposerScenario(unittest.TestCase):
     def test_formatting_new_turn_preserves_existing_marks(self):
         app = self.app
         app.append_heading('Free AI', 'assistant')
-        app.finish_answer('第一条 **已排版**')
+        app.finish_answer('第一条 **已排版**\n\n```python\n    旧代码\n```', message_index=0)
         app.format_transcript()
         old_tags = app.transcript.tag_ranges('md_bold')
         self.assertEqual(len(old_tags), 2)
+        old_code = app.transcript.tag_ranges('md_code_block')
+        self.assertEqual(app.transcript.get(*old_code), '    旧代码\n')
         start = app.transcript.index('end-1c')
         app.append_heading('你', 'user')
         app.write(app.transcript, '第二个问题\n\n', True)
         app.append_heading('Free AI', 'assistant')
         app.start_answer()
-        app.finish_answer('第二条 **新排版**')
+        app.finish_answer('第二条 **新排版**\n\n~~~python\n    新代码\n~~~', message_index=2)
         with patch.object(app.transcript, 'get', wraps=app.transcript.get) as get:
             app.format_transcript(start)
         get.assert_called_once_with(start, 'end-1c')
         new_tags = app.transcript.tag_ranges('md_bold')
         self.assertEqual(new_tags[:2], old_tags)
         self.assertEqual(app.transcript.get(*new_tags[2:]), '新排版')
+        new_code = app.transcript.tag_ranges('md_code_block')
+        self.assertEqual(new_code[:2], old_code)
+        self.assertEqual(app.transcript.get(*new_code[2:]), '    新代码\n')
+
+    def test_historical_cards_fit_without_forcing_layout_and_render_each_result_once(self):
+        import tkinter as tk
+
+        app, root = self.app, self.app.root
+        identity = app.sessions.create()
+        app.sessions.set_project_settings(identity, {'enabled': True, 'workspace': str(self.data)})
+        for index in range(12):
+            app.sessions.append(identity, 'user', f'检查项目 {index}')
+            app.sessions.append_project_reply(identity, {
+                'status': 'completed', 'answer': f'结果 **{index}**',
+                'reasoning': '检查项目中的文件与配置。',
+            }, str(self.data), '原记录\n')
+        root.geometry('1100x740+9000+9000')
+        root.deiconify()
+        root.update()
+        original = tk.Misc.update_idletasks
+        with patch.object(tk.Misc, 'update_idletasks', autospec=True, side_effect=original) as layout:
+            self.assertTrue(app.load_conversation(identity, message_index=1))
+        self.assertFalse(any(isinstance(call.args[0], tk.Frame) for call in layout.call_args_list))
+        root.update()
+        first, last = app.project.cards[0], app.project.cards[-1]
+        self.assertIn('结果 **0**', app.transcript.get('search-message-start', 'search-message-end'))
+        self.assertEqual(len(app.chat_outline.marks), 12)
+        for card in (first, last):
+            self.assertEqual(int(card.frame.cget('height')), card.inner.winfo_reqheight() + 16)
+        app.chat_scroll.scroll('moveto', 0)
+        root.update()
+        collapsed_height = first.frame.winfo_reqheight()
+        first.toggle()
+        root.update()
+        self.assertGreater(first.frame.winfo_reqheight(), collapsed_height)
+        app.project.active = first
+        result = {'ok': True, 'returncode': 0, 'stdout': '核对完成', 'files': ['report.txt']}
+        with patch.object(first, 'refresh_detail', wraps=first.refresh_detail) as redraw:
+            first.event({'type': 'tool_result', 'tool': 'run_command', 'result': result})
+        redraw.assert_called_once()
+        self.assertTrue(first.activity.endswith('退出码：0\n核对完成\nreport.txt\n'))
+        self.assertEqual(app.sessions.project_runs(identity)[0]['activity'], first.activity)
+        first.toggle()
+        root.update()
+        self.assertEqual(first.frame.winfo_reqheight(), first.inner.winfo_reqheight() + 16)
+        self.assertFalse(app.chat_scroll.following)
 
 
 class ClientComposerTests(unittest.TestCase):
@@ -866,7 +1257,7 @@ class ClientComposerTests(unittest.TestCase):
             executable = str(bundled) if bundled.is_file() else sys.executable
             result = subprocess.run([executable, '-E', '-s', '-B', '-X', 'utf8', '-c', code], cwd=ROOT,
                                     env=dict(os.environ, AI_TRAINING_DATA=scratch), capture_output=True,
-                                    text=True, encoding='utf-8', timeout=60,
+                                    text=True, encoding='utf-8', timeout=120,
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

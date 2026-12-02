@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from agent_review import format_diff_reference
 from project_agent import ToolError, _sha
 from project_snapshot import (
     SnapshotCancelled, _manifest_json, describe_snapshot, finish_snapshot, restore_snapshot,
@@ -58,6 +59,68 @@ class ProjectSnapshotTests(unittest.TestCase):
         with ZipFile(archive, 'w') as target:
             for name, data in entries.items():
                 target.writestr(name, data)
+
+    def test_diff_reference_quotes_only_selected_lines_and_preserves_context_spacing(self):
+        path = 'src/示例.py'
+        self.write(path, '背景\n旧值\n  缩进\n结尾\n')
+        snapshot = self.start()
+        self.write(path, '背景\n新值\n  缩进\n结尾\n')
+        self.finish(snapshot)
+        diff = self.review(snapshot, paths=(path,))['files'][0]['diff']
+        lines = diff.split('\n')
+        self.assertEqual(format_diff_reference(path, diff, lines.index('-旧值'), lines.index('   缩进') + 1),
+                         '> 文件差异节选 · src/示例.py\n> 旧行 2–3 · 新行 2–3\n> -旧值\n> +新值\n>    缩进')
+        self.assertEqual(format_diff_reference(path, diff, lines.index('+新值'), lines.index('+新值') + 1),
+                         '> 文件差异节选 · src/示例.py\n> 旧行 — · 新行 2\n> +新值')
+
+    def test_diff_reference_handles_new_and_deleted_files_with_eof_metadata(self):
+        deleted = self.write('gone.txt', '旧内容')
+        snapshot = self.start()
+        deleted.unlink()
+        self.write('new.txt', '新内容')
+        self.finish(snapshot)
+        diffs = {row['path']: row['diff'] for row in self.review(snapshot)['files']}
+        for path, summary, marker in (('gone.txt', '旧行 1 · 新行 —', '-旧内容'),
+                                      ('new.txt', '旧行 — · 新行 1', '+新内容')):
+            with self.subTest(path=path):
+                diff = diffs[path]
+                lines = diff.split('\n')
+                reference = format_diff_reference(path, diff, 0, len(lines))
+                quoted = reference.splitlines()
+                self.assertEqual(quoted[1], '> ' + summary)
+                self.assertEqual(quoted[2:], ['> ' + line for line in lines[:-1]])
+                self.assertIn('> ' + marker, quoted)
+                self.assertIn('> \\ 文件末尾没有换行', quoted)
+
+    def test_diff_reference_lists_separate_hunk_ranges_with_shifted_new_lines(self):
+        path = 'many-lines.txt'
+        before = [f'行-{number}\n' for number in range(1, 36)]
+        after = before.copy()
+        after[27] = '替换\n'
+        after.insert(2, '追加\n')
+        self.write(path, ''.join(before))
+        snapshot = self.start()
+        self.write(path, ''.join(after))
+        self.finish(snapshot)
+        diff = self.review(snapshot)['files'][0]['diff']
+        lines = diff.split('\n')
+        start, stop = lines.index('+追加'), lines.index('+替换') + 1
+        reference = format_diff_reference(path, diff, start, stop)
+        self.assertEqual(reference.splitlines()[1:], ['> 旧行 3–5 · 新行 3–6', '> 旧行 25–28 · 新行 26–29',
+                                                     *('> ' + line for line in lines[start:stop])])
+
+    def test_diff_reference_rejects_empty_metadata_only_invalid_and_oversize_selections(self):
+        path = 'notes.txt'
+        diff = '--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+前\u2028\n\\ 文件末尾没有换行\n'
+        reference = format_diff_reference(path, diff, 3, 5)
+        self.assertTrue(all(line.startswith('> ') for line in reference.splitlines()))
+        self.assertEqual(reference.splitlines()[1], '> 旧行 — · 新行 1')
+        for start, stop in ((-1, 1), (0, 3), (2, 3), (3, 3), (4, 5), (5, 6), (1, 7), (True, 4)):
+            with self.subTest(start=start, stop=stop), self.assertRaises(ValueError):
+                format_diff_reference(path, diff, start, stop)
+        oversize = '@@ -0,0 +1 @@\n+' + '长' * 2100 + '\n'
+        with self.assertRaisesRegex(ValueError, '选择更小'):
+            format_diff_reference(path, oversize, 1, 2)
 
     def test_capture_and_restore_actual_command_created_updated_and_deleted_files(self):
         self.write('update.txt', 'original\n')

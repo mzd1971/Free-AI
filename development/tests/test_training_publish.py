@@ -121,6 +121,14 @@ class TrainingPublicationTests(unittest.TestCase):
             publication.publish_run(self.manager, self.run_dir)
         self.assertFalse((self.manager.root / 'trained').exists())
 
+    def test_qlora_passes_with_the_same_adapter_contract(self):
+        path = self.run_dir / 'run_config.json'
+        config = json.loads(path.read_text(encoding='utf-8'))
+        _json(path, {**config, 'method': 'qlora', 'quantization': {'bits': 4, 'type': 'nf4'}})
+        _bind(self.run_dir)
+        identity = publication.publish_run(self.manager, self.run_dir)
+        self.assertTrue(publication.ready(self.manager, identity, full=True))
+
     def test_rejects_changed_source_and_incompatible_base(self):
         config = self.run_dir / 'run_config.json'
         data = json.loads(config.read_text(encoding='utf-8'))

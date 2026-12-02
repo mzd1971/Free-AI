@@ -281,9 +281,22 @@ class NativeProjectScenario(unittest.TestCase):
             with patch.object(app.manager, 'ready', return_value=True), patch(
                     'local_project_model.LocalProjectModel', return_value=stopped_model):
                 app.send_chat()
+                app.select_page(2)
                 waiting = settle(app, wait_for_approval=True)
                 self.assertEqual(waiting.request['details']['permission_mode'], 'standard')
                 self.assertEqual(waiting.status.get(), '等待确认命令')
+                self.assertEqual(app.current_page, 2)
+                self.assertEqual(app.footer_notice.cget('text'), '等待确认命令')
+                self.assertTrue(app.approval_review_button.winfo_manager())
+                pending = waiting.request
+                draft(app, '等待确认期间保留的补充')
+                with patch.object(app.chat_scroll, 'jump_to_latest', wraps=app.chat_scroll.jump_to_latest) as reveal:
+                    app.approval_review_button.invoke()
+                reveal.assert_called_once()
+                self.assertEqual(app.current_page, 0)
+                self.assertIs(waiting.request, pending)
+                self.assertFalse(pending['ready'].is_set())
+                self.assertEqual(app.input.get('1.0', 'end-1c'), '等待确认期间保留的补充')
                 self.assertIsNotNone(waiting._elapsed_job)
                 with patch('project_chat.monotonic', return_value=waiting._started_at + 65):
                     waiting._update_elapsed()
@@ -296,6 +309,7 @@ class NativeProjectScenario(unittest.TestCase):
                 self.assertFalse(app.project.set_permission_mode('automatic'))
                 self.assertEqual(app.project.permission_mode.get(), 'standard')
                 app.stop_generation()
+                self.assertFalse(app.approval_review_button.winfo_manager())
                 settle(app)
             self.assertFalse(child_marker.exists())
             self.assertIsNone(app.project.active)
@@ -592,15 +606,121 @@ class NativeProjectScenario(unittest.TestCase):
             self.assertFalse(callback_errors)
 
 
+class NativeProjectPlanningScenario(unittest.TestCase):
+    def runTest(self):
+        import tkinter as tk
+
+        from client_app import ClientApp
+        from harness_settings import save_preferences
+        from project_checks import save_project_check
+
+        workspace = Path(os.environ['AI_TRAINING_DATA']) / 'workspace'
+        workspace.mkdir()
+        source = workspace / 'value.py'
+        source.write_bytes(b'value = 1\n')
+        check_marker = workspace / 'fixed-check-ran'
+        command = [sys.executable, '-B', '-c',
+                   'from pathlib import Path; Path("fixed-check-ran").touch()']
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        callback_errors = []
+        root.report_callback_exception = lambda kind, error, traceback: callback_errors.append(error)
+        app = ClientApp(root)
+        app.selected_model = 'text-default'
+        app.backend = 'local'
+        with patch('project_chat.filedialog.askdirectory', return_value=str(workspace)):
+            app.project.choose_workspace()
+        self.assertTrue(app.project.enabled.get())
+        self.assertTrue(app.project.set_permission_mode('automatic'))
+        self.assertTrue(app.project.allow_write.get())
+        save_preferences(app.sessions, {'engine': 'harness', 'executable': str(workspace / 'missing.exe')})
+        save_project_check(app.sessions, workspace, json.dumps(command), repair_limit=1)
+
+        task = '把 value 改为 2，再运行项目检查'
+        answer = '先检查 value 的用途，再修改常量并验证依赖。'
+        model = FixtureModel([('read_file', {'path': 'value.py'})], final=answer)
+        with patch.object(app.manager, 'ready', return_value=True), patch(
+                'local_project_model.LocalProjectModel', return_value=model) as local:
+            app.refresh_model_state()
+            app.input.insert('1.0', task)
+            root.update()
+            self.assertTrue(app.draft_action_button.winfo_manager())
+            self.assertEqual(app.draft_action_button.cget('text'), '先拟方案')
+            app.draft_action_button.invoke()
+            self.assertTrue(app.busy)
+            deadline = time.monotonic() + 15
+            while app.busy and time.monotonic() < deadline:
+                root.update()
+                self.assertFalse(callback_errors, callback_errors)
+                time.sleep(.01)
+            self.assertFalse(app.busy, 'planning task did not finish')
+            local.assert_called_once_with(model_id='text-default')
+
+        self.assertTrue(model.tool_names)
+        for names in model.tool_names:
+            self.assertIn('read_file', names)
+            self.assertFalse({'write_file', 'replace_text', 'run_command'} & names)
+        self.assertEqual(source.read_bytes(), b'value = 1\n')
+        self.assertFalse(check_marker.exists())
+        self.assertEqual(app.project.permission_mode.get(), 'automatic')
+        card, = app.project.cards
+        self.assertEqual(card.result['status'], 'completed', card.result)
+        self.assertIs(card.result['plan_only'], True)
+        self.assertEqual(card.result['engine'], 'builtin')
+        self.assertEqual(card.result['permission_mode'], 'readonly')
+        self.assertEqual(card.status.get(), '方案待确认')
+        self.assertEqual(card.adopt_plan_button.cget('text'), '带入草稿')
+        self.assertTrue(card.adopt_plan_button.winfo_manager())
+        self.assertNotIn('fixed_check', card.result)
+
+        identity = app.session_id
+        history = list(app.history)
+        self.assertEqual([row['content'] for row in history], [task, answer])
+        with patch('local_project_model.LocalProjectModel', side_effect=AssertionError('draft was sent')) as local:
+            app.new_conversation()
+            app.load_conversation(identity)
+            self.assertEqual(app.history, history)
+            self.assertEqual(app.project.permission_mode.get(), 'automatic')
+            restored, = app.project.cards
+            self.assertIs(restored.result['plan_only'], True)
+            self.assertEqual(restored.status.get(), '方案待确认')
+            self.assertTrue(restored.adopt_plan_button.winfo_manager())
+            restored.adopt_plan_button.invoke()
+            adopted = app.input.get('1.0', 'end-1c')
+            self.assertIn(task, adopted)
+            self.assertIn(answer, adopted)
+
+            draft = '用户还在编辑的草稿\n保留原来的说明'
+            app.input.replace('1.0', 'end-1c', draft)
+            restored.adopt_plan_button.invoke()
+            root.update()
+            self.assertEqual(app.input.get('1.0', 'end-1c'), draft + '\n\n' + adopted)
+            restored.adopt_plan_button.invoke()
+            self.assertEqual(app.input.get('1.0', 'end-1c'), draft + '\n\n' + adopted)
+            self.assertEqual(app.history, history)
+            self.assertEqual(app.sessions.messages(identity), history)
+            self.assertFalse(app.busy)
+            local.assert_not_called()
+        self.assertFalse(callback_errors, callback_errors)
+
+
 class ProjectUITest(unittest.TestCase):
     def test_native_project_workflow(self):
+        self._run_scenario(NativeProjectScenario)
+
+    def test_native_project_planning(self):
+        self._run_scenario(NativeProjectPlanningScenario)
+
+    def _run_scenario(self, scenario):
         with tempfile.TemporaryDirectory(prefix='ui-project-', dir=ROOT / 'development') as scratch:
             env = dict(os.environ, AI_TRAINING_DATA=scratch)
             executable = str(BUNDLED_PYTHON) if BUNDLED_PYTHON.is_file() else sys.executable
             code = ('import sys, unittest; from pathlib import Path; '
                     'sys.path.insert(0, str(Path("development/tests").resolve())); '
-                    'from test_project_ui import NativeProjectScenario; '
-                    'result = unittest.TextTestRunner(verbosity=2).run(NativeProjectScenario()); '
+                    f'from test_project_ui import {scenario.__name__}; '
+                    f'result = unittest.TextTestRunner(verbosity=2).run({scenario.__name__}()); '
                     'sys.exit(not result.wasSuccessful())')
             result = subprocess.run([executable, '-E', '-s', '-B', '-X', 'utf8', '-c', code],
                 cwd=ROOT, env=env, capture_output=True, text=True, encoding='utf-8', timeout=60)

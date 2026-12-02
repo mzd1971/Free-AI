@@ -1,7 +1,7 @@
 """Local model replies that a person can turn into supervised examples."""
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from model_catalog import RECOMMENDED_CHAT_MODEL_ID, chat_models, model_name
 from training_desktop import add_training_sample
@@ -14,6 +14,7 @@ class TrainingChatPanel:
         self.manager = app.manager
         self.models = []
         self.preview_locked = False
+        self._saved_example = ('', '')
         self.toggle_button = FlatButton(parent, '对话式微调', self.toggle, icon='chevron_down',
                                         icon_side='right', variant='ghost', height=34, radius=8)
         self.toggle_button.pack(anchor='w', pady=(8, 0))
@@ -22,7 +23,11 @@ class TrainingChatPanel:
         self.picker = ttk.Combobox(self.body, state='readonly', width=24,
                                    font=ui_font(self.body), style='Studio.TCombobox')
         self.picker.pack(fill='x', pady=(0, 10))
-        label(self.body, '问题', size=11, bold=True).pack(anchor='w')
+        self.review_source = tk.StringVar(app.root)
+        self._review_source_label = app.wrap_label(self.body, textvariable=self.review_source,
+                                                   size=10, color=app.colors['muted'])
+        self._prompt_label = label(self.body, '问题', size=11, bold=True)
+        self._prompt_label.pack(anchor='w')
         self.prompt = app.text(self.body, height=3, editable=True)
         label(self.body, '参考回答', size=11, bold=True).pack(anchor='w', pady=(4, 0))
         self.answer = app.text(self.body, height=5, editable=True)
@@ -33,6 +38,59 @@ class TrainingChatPanel:
         app.button(self.actions, '保存为练习题', self.save, variant='accent', icon='check')
         self.notice = tk.StringVar(app.root)
         app.wrap_label(self.body, textvariable=self.notice, size=10, color=app.colors['muted']).pack(fill='x')
+
+    def _editor_values(self):
+        return self.prompt.get('1.0', 'end-1c'), self.answer.get('1.0', 'end-1c')
+
+    def review_conversation_sample(self, prompt, answer, *, source_label) -> bool:
+        """Load a chat pair for review, leaving the dataset untouched until Save."""
+        app = self.app
+        if not app._task_available():
+            return False
+        if any(not isinstance(value, str) or not value.strip() for value in (prompt, answer)):
+            app.status.set('需要一条完整的问题和参考回答。')
+            return False
+
+        incoming = (prompt, answer)
+        current = self._editor_values()
+        if current != incoming and any(current) and current != self._saved_example:
+            if not messagebox.askyesno('替换未保存的练习题', '用选中的对话替换当前未保存的问题和参考回答吗？',
+                                       default=messagebox.NO, parent=app.root):
+                return False
+            if not app._task_available():
+                return False
+            if self._editor_values() != current:
+                app.status.set('练习题内容刚刚更新，请再次确认。')
+                return False
+
+        app.select_page(0)
+        app.select_training_data_source('local', animate=False)
+        if not self.body.winfo_manager():
+            self.toggle()
+        if current != incoming:
+            for editor, value in zip((self.prompt, self.answer), incoming):
+                editor.delete('1.0', 'end')
+                editor.insert('1.0', value)
+                editor.edit_reset()
+                editor.mark_set('insert', '1.0')
+                editor.see('1.0')
+        source = ' '.join(source_label.split()) if isinstance(source_label, str) else ''
+        self.review_source.set(f'初稿来自「{source or "当前对话"}」')
+        if not self._review_source_label.winfo_manager():
+            self._review_source_label.pack(fill='x', pady=(0, 4), before=self._prompt_label)
+        self.notice.set('核对问题和参考回答后，点“保存为练习题”写入所选的本地数据文件夹。')
+        app.root.after_idle(self._show_review_editor)
+        return True
+
+    def _show_review_editor(self):
+        if not self.prompt.winfo_exists():
+            return
+        scroll = self.app.train_scroll
+        scroll.canvas.update_idletasks()
+        if self.prompt.winfo_viewable():
+            offset = self._review_source_label.winfo_rooty() - scroll.body.winfo_rooty()
+            scroll.canvas.yview_moveto(max(0, offset - 12) / max(1, scroll.body.winfo_reqheight()))
+            self.prompt.focus_set()
 
     def toggle(self):
         if self.body.winfo_manager():
@@ -147,8 +205,8 @@ class TrainingChatPanel:
         app = self.app
         if not app._task_available():
             return
-        prompt = self.prompt.get('1.0', 'end-1c').strip()
-        answer = self.answer.get('1.0', 'end-1c').strip()
+        sample = self._editor_values()
+        prompt, answer = (value.strip() for value in sample)
         directory = app.dataset.get().strip()
         if not prompt or not answer:
             (self.prompt if not prompt else self.answer).focus_set()
@@ -156,8 +214,9 @@ class TrainingChatPanel:
             return
 
         def done(path):
+            self._saved_example = sample
             if app.dataset.get().strip() == directory:
-                app.checked_dataset = None
+                app.invalidate_data_check()
                 app.data_notice.set('已保存练习题。开始训练前请重新检查数据。')
                 app.refresh_studio()
             self.notice.set(f'已保存到 {path.name}。')

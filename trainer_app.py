@@ -177,9 +177,11 @@ def result_text(result):
                           f"{metric.get('after_passed', 0)}/{count}（共 {metric.get('total', 0)} 题）")
         else:
             scores.append(f'{title}：暂无可自动评分的完整对照')
+    method = bridge.TRAINING_METHODS.get(str(summary.get('method')))
+    resources = (f"训练方式 · {method} · 显存峰值 {number('peak_allocated_gb', 2)} GiB\n" if method else '')
     return (verdict + ('\n' + reasons if reasons else '') + '\n\n'
-            + '\n'.join(scores) + '\n'
-            f"验证题回答偏差：训练前 {number('baseline_validation_loss')} → 训练后 {number('best_validation_loss')}\n"
+            + '\n'.join(scores) + '\n' + resources
+            + f"验证题回答偏差：训练前 {number('baseline_validation_loss')} → 训练后 {number('best_validation_loss')}\n"
             '这是回答偏差的数值，越低越好；它不等于正确率。\n'
             f"保留第 {summary.get('best_epoch', '未记录')} 轮成果 · 调整 {summary.get('updates', '未记录')} 次 · "
             f"训练用时 {number('training_seconds', 1)} 秒\n"
@@ -313,6 +315,8 @@ class TrainerApp:
         self.nav = []
         selected_model = self.settings.get('trainer_model', '')
         self.trainer_model = tk.StringVar(root, value=selected_model if selected_model == 'legacy-training-model' else '')
+        method = self.settings.get('trainer_method', 'lora')
+        self.training_method = tk.StringVar(root, value=method if method in ('lora', 'qlora') else 'lora')
         self.status = tk.StringVar(root)
         if self.embedded:
             try:
@@ -327,6 +331,7 @@ class TrainerApp:
             dataset_path = str(DATA_ROOT)
         self.dataset = tk.StringVar(root, value=dataset_path)
         self.checked_dataset = None
+        self._dataset_copy_path = None
         self.adapter = tk.StringVar(root)
         self.epochs = tk.StringVar(root, value='1')
         self.learning_rate = tk.StringVar(root, value='0.0001')
@@ -396,9 +401,15 @@ class TrainerApp:
         refresh_studio(self, **kwargs)
 
     def _dataset_changed(self, *args):
-        self.checked_dataset = None
+        self.invalidate_data_check()
+        self._hide_dataset_copy()
         self.data_notice.set('数据位置已变更，请重新检查。')
+        self.local_dataset_preview.folder_changed()
         self.refresh_studio()
+
+    def invalidate_data_check(self):
+        self.checked_dataset = None
+        self.data_check_panel.clear()
 
     def change_text_size(self, event=None):
         choice = TEXT_SIZES[self.text_size.get()]
@@ -782,6 +793,52 @@ class TrainerApp:
             self.dataset.set(selected)
             self.data_notice.set('已选择新文件夹，请先检查数据。')
 
+    def _hide_dataset_copy(self):
+        self._dataset_copy_path = None
+        self.dataset_copy_panel.pack_forget()
+
+    def copy_dataset(self):
+        if not self._task_available():
+            return
+        source = self.dataset.get()
+        if not source.strip():
+            self.data_notice.set('请选择要另存的数据文件夹。')
+            return
+        parent = filedialog.askdirectory(parent=self.root, title='选择数据集副本的保存位置',
+                                         initialdir=str(Path(source).parent), mustexist=True)
+        if not parent or self.dataset.get() != source:
+            return
+
+        def work():
+            try:
+                return bridge.copy_training_dataset(source, parent, cancel_event=self.cancel_event)
+            except InterruptedError:
+                return None
+
+        def done(path):
+            if path is None:
+                self.status.set('已取消另存数据集。')
+                return
+            self.status.set(f'数据集副本已保存 · {path}')
+            if self.dataset.get() == source:
+                self._dataset_copy_path = path
+                self.dataset_copy_label.configure(text=f'副本位置 · {path}')
+                self.dataset_copy_panel.pack(fill='x', pady=(6, 4), after=self.copy_dataset_button.master)
+
+        if self.submit('正在另存训练数据集', work, done, kind='data-copy', cancellable=True):
+            self._hide_dataset_copy()
+
+    def use_dataset_copy(self):
+        path = self._dataset_copy_path
+        if path is None or not self._task_available():
+            return
+        if not path.is_dir():
+            self._hide_dataset_copy()
+            self.status.set('找不到数据集副本，请检查保存位置。')
+            return
+        self.dataset.set(str(path))
+        self.data_notice.set('已选择数据集副本，请检查数据。')
+
     def choose_adapter(self):
         selected = filedialog.askdirectory(parent=self.root, title='选择以前的学习成果（含 adapter_config.json）')
         if selected:
@@ -800,11 +857,14 @@ class TrainerApp:
         advanced = getattr(self, 'advanced_options', None)
         needs_json = advanced is not None and advanced.structured_enabled()
         needs_addon = bool(interpreter and needs_json and not extension.structured_output_ready(interpreter))
-        tools_ready = interpreter is not None and not needs_addon
+        method = self.training_method.get()
+        needs_qlora = method == 'qlora' and (interpreter is None or not extension.qlora_ready(interpreter))
+        tools_ready = interpreter is not None and not (needs_addon or needs_qlora)
         model_ready = self.model_ready()
         selected = self.trainer_model.get() == 'legacy-training-model'
         notice = ' · '.join(part for needed, part in ((not model_ready, '模型约 1.5 GB'),
                                                     (interpreter is None, '训练工具需下载数 GB'),
+                                                    (needs_qlora, 'QLoRA 组件约 55 MB'),
                                                     (needs_addon, '结构化输出需要 JSON 组件')) if needed)
         self.preparation_notice.set(notice)
         if notice:
@@ -812,7 +872,12 @@ class TrainerApp:
         else:
             self.setup_notice.pack_forget()
         working = self.busy or self.host_busy
-        self.tools_button.configure(text='安装 JSON 组件' if needs_addon else '准备训练工具')
+        title = '安装 QLoRA 组件' if needs_qlora else '安装 JSON 组件' if needs_addon else '准备训练工具'
+        self.tools_button.configure(text=title)
+        for key, button in self.training_method_buttons.items():
+            variant = 'selected' if key == method else 'ghost'
+            if button.variant != variant:
+                button.configure(variant=variant)
         self.model_button.configure(state='disabled' if working else 'normal')
         self.use_model_button.configure(state='disabled' if working else 'normal')
         self.setup_actions.hide_controls(*(button for hide, button in (
@@ -820,6 +885,18 @@ class TrainerApp:
             (not model_ready or selected, self.use_model_button)) if hide))
         self._queue_reflow()
         self.refresh_studio(tools_ready=tools_ready, model_ready=model_ready)
+
+    def select_training_method(self, method):
+        if method not in bridge.TRAINING_METHODS or not self._task_available():
+            return
+        try:
+            self.settings.set('trainer_method', method)
+        except (sqlite3.Error, OSError):
+            self.status.set('训练方式未能保存，请重试。')
+            return
+        self.training_method.set(method)
+        self.refresh_setup()
+        self.status.set('')
 
     def use_training_model(self):
         if self.busy:
@@ -839,9 +916,12 @@ class TrainerApp:
     def prepare_tools(self):
         advanced = getattr(self, 'advanced_options', None)
         additional = {'structured_output': True} if advanced is not None and advanced.structured_enabled() else {}
+        qlora = self.training_method.get() == 'qlora' and not extension.qlora_ready()
+        install = extension.install_qlora if qlora else extension.install_training
         def emit(text):
             self.events.put(('update', lambda value: self.write_log(value + '\n', True), text))
-        self.submit('正在准备训练工具', lambda: extension.install_training(emit, self.cancel_event, **additional),
+        self.submit('正在准备 QLoRA 组件' if qlora else '正在准备训练工具',
+                    lambda: install(emit, self.cancel_event, **additional),
                     lambda _: self.refresh_setup(), cancellable=True)
 
     def prepare_model(self):
@@ -861,16 +941,33 @@ class TrainerApp:
         if not self._task_available():
             return
         directory = self.dataset.get()
-        self.checked_dataset = None
-        def done(counts):
+        if not directory.strip():
+            self.data_notice.set('请选择要检查的数据文件夹。')
+            return
+        self.invalidate_data_check()
+        self.data_notice.set('')
+
+        def work():
+            try:
+                resolved = Path(directory).expanduser().resolve()
+                return resolved, bridge.audit_training_data(resolved, cancel_event=self.cancel_event)
+            except InterruptedError:
+                return None
+
+        def done(result):
             if self.dataset.get() != directory:
-                self.status.set('已检查原文件夹；当前数据位置已变化，请重新检查。')
                 return
-            self.checked_dataset = directory
-            self.settings.set('trainer_dataset', directory)
-            self.data_notice.set('检查通过 · ' + ' · '.join(f'{DATA_NAMES[name]} {count} 道' for name, count in counts.items()))
-            self.write_log('文件格式、空内容和重复项检查通过。教学内容仍需你核实，检查题不会用于训练。')
-        self.submit('正在检查练习题', lambda: bridge.inspect_data(directory), done)
+            if result is None or self.cancel_event.is_set():
+                self.data_notice.set('已停止数据检查。')
+                return
+            resolved, report = result
+            self.data_check_panel.show(report, source=directory.strip(), directory=resolved)
+            if not report['issue_count']:
+                self.checked_dataset = directory
+                self.settings.set('trainer_dataset', directory)
+                self.write_log('四个分区的格式、空内容和重复项检查通过。')
+
+        self.submit('正在检查训练数据', work, done, kind='data-audit', cancellable=True)
 
     def finetune(self):
         if not self._task_available():
@@ -885,6 +982,11 @@ class TrainerApp:
             self.refresh_setup()
             self.select_page(0)
             self.status.set('请先准备训练工具和独立的入门模型。')
+            return
+        method = self.training_method.get()
+        if method == 'qlora' and not extension.qlora_ready(interpreter):
+            self.refresh_setup()
+            self.status.set('请先安装 QLoRA 组件。')
             return
         panel = getattr(self, 'advanced_options', None)
         try:
@@ -914,6 +1016,7 @@ class TrainerApp:
         options_path = stop_path.with_suffix('.options.json') if advanced != DEFAULT_OPTIONS else None
         settings = (self.dataset.get(), self.epochs.get(), self.learning_rate.get(),
                     self.adapter.get().strip(), self.agent_target.get(), stop_path)
+        command_options = {'method': method} if method != 'lora' else {}
         self.stop_path = stop_path
         self.training_details = {'events': []}
         self.finetune_details = self.training_details
@@ -923,11 +1026,10 @@ class TrainerApp:
         self.write_log('开始检查教学数据并准备训练。原始模型与以前的成果都会保留。\n')
         def work():
             try:
-                if options_path is None:
-                    command = bridge.training_command(*settings)
-                else:
+                if options_path is not None:
                     options_path.write_text(json.dumps(advanced, ensure_ascii=False, allow_nan=False), encoding='utf-8')
-                    command = bridge.training_command(*settings, options_path=options_path)
+                    command_options['options_path'] = options_path
+                command = bridge.training_command(*settings, **command_options)
                 command[0] = str(interpreter)
                 if self.cancel_event.is_set():
                     return {'cancelled': True}
@@ -1023,6 +1125,14 @@ class TrainerApp:
             self.status.set('已请求安全停止，等待当前训练或检查步骤结束。')
         elif self.current_job == 'hf-dataset':
             self.status.set('正在停止数据请求，未完成的导入不会选作训练数据。')
+        elif self.current_job == 'local-data-preview':
+            self.status.set('正在停止读取样本。')
+        elif self.current_job == 'data-audit':
+            self.status.set('正在停止数据检查。')
+        elif self.current_job == 'data-audit-line':
+            self.status.set('正在停止读取原行。')
+        elif self.current_job == 'data-copy':
+            self.status.set('正在取消另存数据集。')
         elif self.current_job == 'memory-judge':
             self.status.set('正在停止经验评价，已经完成的评分会保留。')
         else:
@@ -1262,6 +1372,8 @@ class TrainerApp:
             self.footer_status.configure(textvariable=status)
             self._sync_footer()
         self.dataset_panel.sync_busy()
+        self.local_dataset_preview.sync_busy()
+        self.data_check_panel.sync_busy()
         self.training_chat.sync_busy()
 
         if hasattr(self, 'memory_algorithm'):

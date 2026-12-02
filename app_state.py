@@ -13,13 +13,16 @@ PROJECT_SETTING_TYPES = {'enabled': bool, 'workspace': str, 'allow_write': bool,
 REASONING_LIMIT = 24_000
 CONVERSATION_QUERY_LIMIT = 160
 CONVERSATION_TITLE_LIMIT = 80
+CONVERSATION_EXCERPT_MESSAGES = 4
+CONVERSATION_EXCERPT_CHARS = 1000
+EXCERPT_DRAFT_LIMIT = 6 * 1024
 _ACTIVITY_EXCERPT_LIMIT = 160
 # Match the Unicode whitespace collapsed by str.split() in excerpts.
 _ACTIVITY_WHITESPACE = (' \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004'
                         '\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000')
 FOLLOWUP_LIMIT = 30
 PROJECT_RESULT_FIELDS = ('status', 'answer', 'reasoning', 'memory_notice', 'run_dir', 'changes', 'episode_id', 'memory_updates', 'memory_ids', 'engine',
-                         'task_state', 'continuation_available', 'permission_mode',
+                         'task_state', 'continuation_available', 'permission_mode', 'plan_only',
                          'snapshot_dir', 'snapshot', 'acceptance', 'fixed_check', 'allow_web', 'web_sources',
                          'capability_mode', 'csv_attachment', 'answer_review', 'goal', 'context_usage',
                          'model_usage', 'deliverables', 'team_reviews', 'native_delegations', 'tool_activity')
@@ -32,6 +35,15 @@ ACTIVE_DRAFT_SESSION = 'client_active_session'
 _AI_PROFILE_FIELDS = ('id', 'name', 'description', 'created', 'updated')
 _KEEP_DRAFT = object()
 _EMPTY_DRAFT = ('', None, None, None)
+_FOLLOWUP_ROWS = ('SELECT id,text FROM conversation_followups WHERE session_id=? '
+                  'ORDER BY queue_rank,id')
+
+
+def _message_search_excerpt(snippet, start):
+    if not snippet:
+        return ''
+    body = ' '.join(snippet[:160].split())
+    return ('…' if start > 1 else '') + body + ('…' if len(snippet) > 160 else '')
 
 
 def _profile_details(name, description):
@@ -100,6 +112,13 @@ class Sessions:
                 CREATE TABLE IF NOT EXISTS messages_memory_notices(
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                     text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS message_bookmarks(
+                    id INTEGER PRIMARY KEY,
+                    message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS conversation_reading_positions(
+                    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+                    character_offset INTEGER NOT NULL CHECK(character_offset >= 0));
                 CREATE TABLE IF NOT EXISTS imported_project_checks(
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                     command TEXT NOT NULL, output TEXT NOT NULL);
@@ -108,10 +127,15 @@ class Sessions:
                     draft_key TEXT PRIMARY KEY NOT NULL,
                     session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
                     text TEXT NOT NULL, image_path TEXT, skill_file TEXT, skill_id TEXT);
+                CREATE TABLE IF NOT EXISTS conversation_excerpt_sources(
+                    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    source_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE);
+                CREATE INDEX IF NOT EXISTS conversation_excerpt_by_source
+                    ON conversation_excerpt_sources(source_session_id);
                 CREATE TABLE IF NOT EXISTS conversation_followups(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                    text TEXT NOT NULL);
+                    text TEXT NOT NULL, queue_rank INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS conversation_followups_by_session ON conversation_followups(session_id, id);
                 CREATE TABLE IF NOT EXISTS session_project(
                     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -132,9 +156,14 @@ class Sessions:
                 CREATE TABLE IF NOT EXISTS session_archives(
                     session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     archived TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS session_unread(
+                    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    marked TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS session_manual_titles(
                     session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE);
                 CREATE INDEX IF NOT EXISTS session_identity_agent ON session_identity(agent_id);''')
+            if 'queue_rank' not in {column[1] for column in db.execute('PRAGMA table_info(conversation_followups)')}:
+                db.execute('ALTER TABLE conversation_followups ADD COLUMN queue_rank INTEGER NOT NULL DEFAULT 0')
             now = self.now()
             db.execute('INSERT OR IGNORE INTO profiles VALUES(?,?,?,?,?)',
                        (DEFAULT_AI_ID, 'Free AI', '', now, now))
@@ -204,12 +233,98 @@ class Sessions:
             return self._session_agent(db, session_id)
 
     def create(self, agent_id=DEFAULT_AI_ID):
-        identity = uuid.uuid4().hex
         with self.connect() as db:
             self._ai_profile(db, agent_id)
-            db.execute('INSERT INTO sessions VALUES(?,?,?)', (identity, '新的对话', self.now()))
-            db.execute('INSERT INTO session_identity VALUES(?,?)', (identity, agent_id))
+            return self._create_session(db, agent_id, '新的对话')
+
+    def _create_session(self, db, agent_id, title):
+        identity = uuid.uuid4().hex
+        db.execute('INSERT INTO sessions VALUES(?,?,?)', (identity, title, self.now()))
+        db.execute('INSERT INTO session_identity VALUES(?,?)', (identity, agent_id))
         return identity
+
+    def create_excerpt_conversation(self, agent_id, source_session_id, draft_text):
+        """Create an independent conversation with a text draft and a link to its source."""
+        if not isinstance(draft_text, str) or not draft_text.strip():
+            raise ValueError('请选择要追问的正文。')
+        if len(draft_text.encode('utf-8')) > EXCERPT_DRAFT_LIMIT:
+            raise ValueError('追问草稿超过 6 KiB，请选择更短的正文。')
+        draft = (draft_text, None, None, 'general')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self._session_agent(db, source_session_id) != agent_id:
+                raise ValueError('只能引用当前 AI 的对话。')
+            identity = self._create_session(db, agent_id, '引用追问')
+            draft_key = _draft_key(identity, agent_id)
+            self._write_draft(db, draft_key, identity, draft)
+            db.execute('INSERT INTO conversation_excerpt_sources VALUES(?,?)', (identity, source_session_id))
+        self._known_drafts[draft_key] = draft
+        return identity
+
+    def excerpt_conversation_source(self, agent_id, session_id):
+        if not isinstance(agent_id, str) or not isinstance(session_id, str):
+            return None
+        with self.connect() as db:
+            row = db.execute('''SELECT source.source_session_id FROM conversation_excerpt_sources source
+                JOIN session_identity child ON child.session_id=source.session_id
+                JOIN session_identity parent ON parent.session_id=source.source_session_id
+                WHERE source.session_id=? AND child.agent_id=? AND parent.agent_id=?''',
+                             (session_id, agent_id, agent_id)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _visible_message_id(db, session_id, message_index):
+        row = db.execute('''SELECT id,role,typeof(content) FROM messages WHERE session_id=?
+            ORDER BY id LIMIT 1 OFFSET ?''', (session_id, message_index)).fetchone()
+        if row is None or row[1] not in ('user', 'assistant') or row[2] != 'text':
+            return None
+        return row[0]
+
+    def fork_conversation(self, agent_id, session_id, *, message_index, edit_prompt=False):
+        """Copy a transcript prefix, optionally placing the selected question in a new draft."""
+        if not isinstance(agent_id, str) or not agent_id or not isinstance(session_id, str) or not session_id:
+            raise ValueError('请选择当前 AI 的来源对话。')
+        if type(message_index) is not int or not 0 <= message_index < 2 ** 63:
+            raise ValueError('请选择一条有效的已发送消息。')
+        if type(edit_prompt) is not bool:
+            raise ValueError('对话分支方式无效。')
+
+        try:
+            with self.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                source = db.execute('''SELECT CASE WHEN typeof(s.title)='text' THEN substr(s.title, 1, ?) END
+                    FROM sessions s JOIN session_identity i ON i.session_id=s.id
+                    WHERE s.id=? AND i.agent_id=?''', (CONVERSATION_TITLE_LIMIT, session_id, agent_id)).fetchone()
+                if source is None:
+                    raise ValueError('来源对话不属于当前 AI，或已不存在。')
+                anchor = self._visible_message_id(db, session_id, message_index)
+                if anchor is None:
+                    raise ValueError('这条消息已不存在，或无法创建对话分支。')
+                if edit_prompt:
+                    question = db.execute("SELECT content FROM messages WHERE id=? AND role='user'", (anchor,)).fetchone()
+                    if question is None or not question[0].strip():
+                        raise ValueError('只能编辑已有的非空提问。')
+
+                suffix = '（分支）'
+                title = ''.join(' ' if unicodedata.category(char) in ('Cc', 'Cs', 'Zl', 'Zp') else char
+                                for char in (source[0] or ''))
+                title = (title.strip() or '对话')[:CONVERSATION_TITLE_LIMIT - len(suffix)].rstrip() + suffix
+                identity = self._create_session(db, agent_id, title)
+                db.execute('''INSERT INTO messages(session_id,role,content)
+                    SELECT :target,role,content FROM messages WHERE session_id=:source AND id<=:anchor
+                      AND (:include_anchor OR id<:anchor) AND role IN ('user', 'assistant') AND typeof(content)='text'
+                    ORDER BY id''', {'target': identity, 'source': session_id, 'anchor': anchor,
+                                     'include_anchor': not edit_prompt})
+                if edit_prompt:
+                    draft_key = _draft_key(identity, agent_id)
+                    draft = (question[0], None, None, None)
+                    self._write_draft(db, draft_key, identity, draft)
+        except sqlite3.Error as error:
+            raise ValueError('创建对话分支失败，请重试。') from error
+        if edit_prompt:
+            self._known_drafts[draft_key] = draft
+        return identity
+
     @staticmethod
     def now():
         return datetime.now(timezone.utc).isoformat()
@@ -227,7 +342,7 @@ class Sessions:
                                  ORDER BY s.updated DESC LIMIT 50''').fetchall()
 
     def sidebar_rows(self, agent_id, *, active_id=None):
-        """Load the recent, pinned and active chats for one AI in a single query."""
+        """Load the recent, pinned, unread and active chats for one AI."""
         return self._visible_sessions(agent_id, active_id)
 
     def activity_rows(self, agent_id, *, active_id=None):
@@ -266,9 +381,10 @@ class Sessions:
                 SELECT s.id, s.title, p.settings_json, pin.session_id IS NOT NULL{columns}
                 FROM session_identity i JOIN sessions s ON s.id=i.session_id
                 LEFT JOIN session_pins pin ON pin.session_id=s.id
+                LEFT JOIN session_unread unread ON unread.session_id=s.id
                 LEFT JOIN session_project p ON p.session_id=s.id
                 WHERE i.agent_id=:agent AND NOT EXISTS (SELECT 1 FROM session_archives a WHERE a.session_id=s.id)
-                    AND (pin.session_id IS NOT NULL OR s.id=:active OR s.id IN recent)
+                    AND (pin.session_id IS NOT NULL OR unread.session_id IS NOT NULL OR s.id=:active OR s.id IN recent)
                 ORDER BY s.updated DESC, s.id''', params).fetchall()
         return [(identity, title, json.loads(settings).get('workspace', '') if settings else '', bool(pinned), *activity)
                 for identity, title, settings, pinned, *activity in rows]
@@ -315,6 +431,7 @@ class Sessions:
             if archived:
                 db.execute('INSERT OR IGNORE INTO session_archives(session_id, archived) VALUES(?,?)',
                            (session_id, self.now()))
+                db.execute('DELETE FROM session_unread WHERE session_id=?', (session_id,))
             elif db.execute('DELETE FROM session_archives WHERE session_id=?', (session_id,)).rowcount:
                 db.execute('UPDATE sessions SET updated=? WHERE id=?', (self.now(), session_id))
 
@@ -330,7 +447,131 @@ class Sessions:
             else:
                 db.execute('DELETE FROM session_pins WHERE session_id=?', (session_id,))
 
-    def search_conversations(self, agent_id, query, *, limit=24, cancel_event=None):
+    def unread_sessions(self, agent_id):
+        """Return this AI's unarchived unread conversations in mark order."""
+        with self.connect() as db:
+            self._ai_profile(db, agent_id)
+            rows = db.execute('''SELECT unread.session_id FROM session_unread unread
+                JOIN session_identity owner ON owner.session_id=unread.session_id
+                WHERE owner.agent_id=? AND NOT EXISTS (
+                    SELECT 1 FROM session_archives archive WHERE archive.session_id=unread.session_id)
+                ORDER BY unread.marked, unread.session_id''', (agent_id,)).fetchall()
+        return tuple(identity for identity, in rows)
+
+    def set_session_unread(self, identity, unread, *, agent_id=DEFAULT_AI_ID):
+        if type(unread) is not bool:
+            raise ValueError('未读状态无效。')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self._session_agent(db, identity) != agent_id:
+                raise ValueError('只能更改当前 AI 对话的未读状态。')
+            if unread:
+                if db.execute('SELECT 1 FROM session_archives WHERE session_id=?', (identity,)).fetchone():
+                    raise ValueError('已归档的对话不能标为未读。')
+                db.execute('INSERT OR IGNORE INTO session_unread(session_id, marked) VALUES(?,?)',
+                           (identity, self.now()))
+            else:
+                db.execute('DELETE FROM session_unread WHERE session_id=?', (identity,))
+
+    def message_action_state(self, agent_id, session_id, message_index, *, message_count):
+        """Read a saved row and its bookmark state only for the expected transcript size."""
+        if (not isinstance(agent_id, str) or not agent_id or not isinstance(session_id, str) or not session_id
+                or type(message_index) is not int or type(message_count) is not int
+                or not 0 <= message_index < message_count < 2 ** 63):
+            return None
+        with self.connect() as db:
+            db.execute('BEGIN')
+            try:
+                if self._session_agent(db, session_id) != agent_id:
+                    return None
+            except ValueError:
+                return None
+            count, = db.execute('SELECT count(*) FROM messages WHERE session_id=?', (session_id,)).fetchone()
+            if count != message_count:
+                return None
+            row = db.execute('''SELECT m.role, m.content, b.message_id IS NOT NULL
+                FROM messages m LEFT JOIN message_bookmarks b ON b.message_id=m.id
+                WHERE m.session_id=? ORDER BY m.id LIMIT 1 OFFSET ?''', (session_id, message_index)).fetchone()
+        if row is None or row[0] not in ('user', 'assistant') or not isinstance(row[1], str):
+            return None
+        return row[0], row[1], bool(row[2])
+
+    def set_message_bookmarked(self, agent_id, session_id, message_index, *, bookmarked):
+        if type(bookmarked) is not bool:
+            raise ValueError('书签状态无效。')
+        if type(message_index) is not int or not 0 <= message_index < 2 ** 63:
+            raise ValueError('请选择一条有效的已发送消息。')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self._session_agent(db, session_id) != agent_id:
+                raise ValueError('只能修改当前 AI 对话的书签。')
+            message_id = self._visible_message_id(db, session_id, message_index)
+            if message_id is None:
+                raise ValueError('这条消息已不存在，或无法添加书签。')
+            if bookmarked:
+                db.execute('INSERT OR IGNORE INTO message_bookmarks(message_id) VALUES(?)', (message_id,))
+            else:
+                db.execute('DELETE FROM message_bookmarks WHERE message_id=?', (message_id,))
+
+    def bookmarked_message_indices(self, agent_id, session_id):
+        with self.connect() as db:
+            db.execute('BEGIN')
+            if self._session_agent(db, session_id) != agent_id:
+                raise ValueError('只能查看当前 AI 对话的书签。')
+            rows = db.execute('''WITH indexed AS (
+                SELECT id, role, typeof(content) AS content_type, row_number() OVER (ORDER BY id) - 1 AS message_index
+                FROM messages WHERE session_id=?
+            ) SELECT message_index FROM indexed JOIN message_bookmarks b ON b.message_id=indexed.id
+              WHERE role IN ('user', 'assistant') AND content_type='text' ''', (session_id,))
+            return {row[0] for row in rows}
+
+    def message_bookmarks(self, agent_id, query='', *, limit=24, cancel_event=None):
+        """Read the latest matching bookmarks across the AI's chats, including archives."""
+        query = query.strip() if isinstance(query, str) else None
+        if query is None or len(query) > CONVERSATION_QUERY_LIMIT:
+            raise ValueError(f'请输入不超过 {CONVERSATION_QUERY_LIMIT} 字的搜索内容。')
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError('一次可显示 1 至 50 条书签。')
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+
+        with self.connect() as db:
+            self._ai_profile(db, agent_id)
+            if cancel_event is not None:
+                db.set_progress_handler(cancel_event.is_set, 1000)
+            try:
+                rows = db.execute('''WITH chosen AS (
+                    SELECT b.id AS bookmark_id, m.id AS message_id, s.id AS session_id,
+                           COALESCE(NULLIF(s.title, ''), '新的对话') AS title,
+                           m.role, m.content, a.session_id IS NOT NULL AS archived,
+                           max(1, instr(lower(m.content), lower(:query)) - :lead) AS excerpt_start
+                    FROM message_bookmarks b JOIN messages m ON m.id=b.message_id
+                    JOIN sessions s ON s.id=m.session_id JOIN session_identity i ON i.session_id=s.id
+                    LEFT JOIN session_archives a ON a.session_id=s.id
+                    WHERE i.agent_id=:agent AND m.role IN ('user', 'assistant') AND typeof(m.content)='text'
+                      AND (:query='' OR instr(lower(s.title), lower(:query)) OR instr(lower(m.content), lower(:query)))
+                    ORDER BY b.id DESC LIMIT :limit
+                ) SELECT session_id, substr(title, 1, :title_limit), role, archived,
+                         (SELECT count(*) FROM messages preceding WHERE preceding.session_id=chosen.session_id
+                          AND preceding.id<chosen.message_id) AS message_index,
+                         substr(content, excerpt_start, 161), excerpt_start
+                  FROM chosen ORDER BY bookmark_id DESC''',
+                    {'agent': agent_id, 'query': query, 'lead': max(0, min(40, 160 - len(query))),
+                     'limit': limit, 'title_limit': CONVERSATION_TITLE_LIMIT}).fetchall()
+            except sqlite3.OperationalError as error:
+                if (cancel_event is not None and cancel_event.is_set()
+                        and getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_INTERRUPT):
+                    return []
+                raise
+
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+        return [{'session_id': identity, 'title': title, 'message_index': index, 'role': role,
+                 'excerpt': _message_search_excerpt(snippet, start), 'archived': bool(archived)}
+                for identity, title, role, archived, index, snippet, start in rows]
+
+    def search_conversations(self, agent_id, query, *, limit=24, cancel_event=None,
+                             exclude_session_id=None, include_archived=True, include_message_id=False):
         """Find owned chats by title, project folder or a literal message excerpt."""
         query = query.strip() if isinstance(query, str) else None
         if query is None or len(query) > CONVERSATION_QUERY_LIMIT:
@@ -354,7 +595,8 @@ class Sessions:
                     FROM session_identity i JOIN sessions s ON s.id=i.session_id
                     LEFT JOIN session_project p ON p.session_id=s.id
                     LEFT JOIN session_archives a ON a.session_id=s.id
-                    WHERE i.agent_id=:agent
+                    WHERE i.agent_id=:agent AND s.id IS NOT :exclude_session
+                      AND (:include_archived OR a.session_id IS NULL)
                 ), hits AS MATERIALIZED (
                     SELECT owned.*,
                            CASE WHEN instr(lower(title), lower(:query)) THEN 0
@@ -373,10 +615,11 @@ class Sessions:
                            m.role, m.content, max(1, instr(lower(m.content), lower(:query)) - 40) AS excerpt_start
                     FROM chosen LEFT JOIN messages m ON chosen.hit_id=m.id
                 )
-                SELECT id, title, workspace, archived, message_index, role,
+                SELECT id, title, workspace, archived, message_index, role, hit_id,
                        substr(content, excerpt_start, 161), excerpt_start
                 FROM excerpts ORDER BY priority, updated DESC, id''',
-                    {'agent': agent_id, 'query': query, 'limit': limit}).fetchall()
+                    {'agent': agent_id, 'query': query, 'limit': limit, 'exclude_session': exclude_session_id,
+                     'include_archived': include_archived}).fetchall()
             except sqlite3.OperationalError as error:
                 if (cancel_event is not None and cancel_event.is_set()
                         and getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_INTERRUPT):
@@ -387,19 +630,115 @@ class Sessions:
             return []
 
         results = []
-        for identity, title, workspace, archived, index, role, snippet, start in matches:
-            excerpt = ''
-            if snippet:
-                body = ' '.join(snippet[:160].split())
-                excerpt = ('…' if start > 1 else '') + body + ('…' if len(snippet) > 160 else '')
-            results.append({'session_id': identity, 'title': title, 'workspace': workspace,
-                            'archived': bool(archived), 'message_index': index, 'role': role or '', 'excerpt': excerpt})
+        for identity, title, workspace, archived, index, role, message_id, snippet, start in matches:
+            match = {'session_id': identity, 'title': title, 'workspace': workspace,
+                     'archived': bool(archived), 'message_index': index, 'role': role or '',
+                     'excerpt': _message_search_excerpt(snippet, start)}
+            if include_message_id:
+                match['message_id'] = message_id
+            results.append(match)
         return results
+
+    def conversation_excerpt(self, agent_id, session_id, *, message_id=None, exclude_session_id=None, query=None):
+        """Return bounded, visible chat text from the requested AI's active chats."""
+        if (not isinstance(agent_id, str) or not agent_id or not isinstance(session_id, str) or not session_id
+                or session_id == exclude_session_id):
+            return None
+        if message_id is not None and (type(message_id) is not int or not -(2 ** 63) <= message_id < 2 ** 63):
+            return None
+
+        params = {'session': session_id, 'agent': agent_id, 'title_limit': CONVERSATION_TITLE_LIMIT,
+                  'message': message_id, 'count': CONVERSATION_EXCERPT_MESSAGES,
+                  'window': CONVERSATION_EXCERPT_CHARS + 1, 'lead': CONVERSATION_EXCERPT_CHARS // 3,
+                  'query': query.strip()[:CONVERSATION_QUERY_LIMIT] if isinstance(query, str) else ''}
+        with self.connect() as db:
+            # Ownership, archive state and message rows must share the same read snapshot.
+            db.execute('BEGIN')
+            source = db.execute('''SELECT COALESCE(NULLIF(substr(s.title, 1, :title_limit), ''), '新的对话')
+                FROM sessions s JOIN session_identity i ON i.session_id=s.id
+                WHERE s.id=:session AND i.agent_id=:agent AND NOT EXISTS (
+                    SELECT 1 FROM session_archives a WHERE a.session_id=s.id)''', params).fetchone()
+            if source is None:
+                return None
+            if message_id is None:
+                recent = db.execute('''SELECT role, substr(content, 1, :window), 1 FROM messages
+                    WHERE session_id=:session AND role IN ('user', 'assistant')
+                      AND typeof(content)='text' AND length(content)>0
+                    ORDER BY id DESC LIMIT :count''', params).fetchall()
+                rows = list(reversed(recent))
+            else:
+                anchor = db.execute('''SELECT role, substr(content, start, :window), start FROM (
+                    SELECT role, content, max(1, instr(lower(content), lower(:query)) - :lead) AS start
+                    FROM messages WHERE session_id=:session AND id=:message
+                      AND role IN ('user', 'assistant') AND typeof(content)='text' AND length(content)>0
+                )''', params).fetchone()
+                if anchor is None:
+                    return None
+                rows = []
+                if anchor[0] == 'assistant':
+                    question = db.execute('''SELECT role, substr(content, 1, :window), 1 FROM messages
+                        WHERE session_id=:session AND id<:message AND role='user'
+                        ORDER BY id DESC LIMIT 1''', params).fetchone()
+                    if question is not None:
+                        rows.append(question)
+                rows.append(anchor)
+                following = db.execute('''SELECT role, substr(content, 1, :window), 1 FROM messages
+                    WHERE session_id=:session AND id>:message AND role='assistant'
+                      AND typeof(content)='text' AND length(content)>0
+                      AND id <= COALESCE((SELECT id FROM messages
+                          WHERE session_id=:session AND id>:message AND role='user'
+                          ORDER BY id LIMIT 1), 9223372036854775807)
+                    ORDER BY id LIMIT :count''', {**params, 'count': CONVERSATION_EXCERPT_MESSAGES - len(rows)})
+                rows.extend(following)
+
+        messages = []
+        for role, text, start in rows:
+            if not isinstance(text, str) or not text.strip():
+                continue
+            prefix = '…' if start > 1 else ''
+            remaining = CONVERSATION_EXCERPT_CHARS - len(prefix)
+            content = text if len(text) <= remaining else text[:remaining - 1] + '…'
+            messages.append({'role': role, 'content': prefix + content})
+        return (source[0], messages) if messages else None
 
     def messages(self, identity):
         with self.connect() as db:
             rows = db.execute('SELECT role,content FROM messages WHERE session_id=? ORDER BY id', (identity,)).fetchall()
         return [{'role': role, 'content': content} for role, content in rows]
+
+    def reading_position(self, identity):
+        """Return the current transcript index and rendered character offset of the anchor."""
+        if not isinstance(identity, str) or not identity:
+            return None
+        with self.connect() as db:
+            return db.execute('''SELECT (SELECT count(*) FROM messages prior
+                    WHERE prior.session_id=anchor.session_id AND prior.id<anchor.id), position.character_offset
+                FROM conversation_reading_positions position
+                JOIN messages anchor ON anchor.id=position.message_id AND anchor.session_id=position.session_id
+                WHERE position.session_id=?''', (identity,)).fetchone()
+
+    def save_reading_position(self, identity, position):
+        """Store the message anchor for a view above the latest reply, or clear it."""
+        if not isinstance(identity, str) or not identity:
+            return
+        if position is not None and (not isinstance(position, tuple) or len(position) != 2
+                or any(type(value) is not int or not 0 <= value < 2 ** 63 for value in position)):
+            raise ValueError('阅读位置无效。')
+        with self.connect() as db:
+            if position is None:
+                db.execute('DELETE FROM conversation_reading_positions WHERE session_id=?', (identity,))
+                return
+            message_index, character_offset = position
+            db.execute('BEGIN IMMEDIATE')
+            message_id = self._visible_message_id(db, identity, message_index)
+            if message_id is not None:
+                db.execute('''INSERT INTO conversation_reading_positions(session_id,message_id,character_offset)
+                    SELECT id,?,? FROM sessions WHERE id=?
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        message_id=excluded.message_id, character_offset=excluded.character_offset
+                    WHERE message_id!=excluded.message_id OR character_offset!=excluded.character_offset''',
+                           (message_id, character_offset, identity))
+
     def reasoning(self, identity):
         with self.connect() as db:
             rows = db.execute('''WITH indexed_messages AS (
@@ -459,12 +798,15 @@ class Sessions:
             self._check_draft_agent(db, identity, agent_id)
             if text or image_path or skill_file:
                 snapshot = (text, image_path, skill_file, skill_id)
-                db.execute('INSERT OR REPLACE INTO conversation_drafts VALUES(?,?,?,?,?,?)',
-                           (key, identity, *snapshot))
+                self._write_draft(db, key, identity, snapshot)
             else:
                 snapshot = _EMPTY_DRAFT
                 db.execute('DELETE FROM conversation_drafts WHERE draft_key=?', (key,))
         self._known_drafts[key] = snapshot
+
+    @staticmethod
+    def _write_draft(db, key, identity, snapshot):
+        db.execute('INSERT OR REPLACE INTO conversation_drafts VALUES(?,?,?,?,?,?)', (key, identity, *snapshot))
 
     def _consume_saved_draft(self, db, key):
         # Another window may have autosaved after this client last saw the draft.
@@ -478,8 +820,7 @@ class Sessions:
             return []
         with self.connect() as db:
             self._check_draft_agent(db, identity, agent_id)
-            return db.execute('SELECT id,text FROM conversation_followups WHERE session_id=? ORDER BY id',
-                              (identity,)).fetchall()
+            return db.execute(_FOLLOWUP_ROWS, (identity,)).fetchall()
 
     def enqueue_followup(self, identity, text, *, agent_id=DEFAULT_AI_ID):
         if identity is None or not isinstance(text, str) or not text.strip():
@@ -498,6 +839,33 @@ class Sessions:
             self._consume_saved_draft(db, key)
         self._known_drafts.pop(key, None)
         return row.lastrowid, text
+
+    def prioritize_followup(self, identity, followup_id, *, agent_id=DEFAULT_AI_ID):
+        return self.move_followup(identity, followup_id, agent_id=agent_id)
+
+    def move_followup(self, identity, followup_id, target_id=None, *, after=False, agent_id=DEFAULT_AI_ID):
+        """Move a queued message next to another one, or to the front if no target is given."""
+        if (identity is None or type(followup_id) is not int or followup_id < 1
+                or (target_id is not None and (type(target_id) is not int or target_id < 1))):
+            raise ValueError('排队消息不存在。')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._check_draft_agent(db, identity, agent_id)
+            rows = db.execute(_FOLLOWUP_ROWS, (identity,)).fetchall()
+            positions = {key: index for index, (key, _) in enumerate(rows)}
+            position = positions.get(followup_id)
+            target = positions.get(target_id) if target_id is not None else 0
+            if position is None or target is None:
+                raise ValueError('排队消息不存在。')
+            if target_id == followup_id:
+                return rows
+            destination = target + int(after) - int(position < target)
+            if destination != position:
+                rows.insert(destination, rows.pop(position))
+                # Keep ranks bounded and reserve the default zero for items added at the tail.
+                db.executemany('UPDATE conversation_followups SET queue_rank=? WHERE session_id=? AND id=?',
+                               ((rank, identity, item[0]) for rank, item in enumerate(rows, start=-len(rows))))
+            return rows
 
     def edit_followup(self, identity, followup_id, text, *, agent_id=DEFAULT_AI_ID):
         if not isinstance(text, str) or not text.strip():
@@ -535,8 +903,7 @@ class Sessions:
         with self.connect() as db:
             if followup_id is not None:
                 db.execute('BEGIN IMMEDIATE')
-                head = db.execute('SELECT id,text FROM conversation_followups WHERE session_id=? ORDER BY id LIMIT 1',
-                                  (identity,)).fetchone()
+                head = db.execute(_FOLLOWUP_ROWS + ' LIMIT 1', (identity,)).fetchone()
                 if head is None or head[0] != followup_id or head[1].strip() != content:
                     raise ValueError('排队消息已改变，请重新查看队列。')
                 db.execute('DELETE FROM conversation_followups WHERE id=?', (followup_id,))
@@ -753,9 +1120,10 @@ class Sessions:
 
     def assistant_message_index(self, session_id, message_id):
         with self.connect() as db:
-            row = db.execute('''SELECT (SELECT count(*) FROM messages WHERE session_id=? AND id<messages.id)
-                FROM messages WHERE id=? AND session_id=? AND role='assistant'
-            ''', (session_id, message_id, session_id)).fetchone()
+            row = db.execute('''SELECT (SELECT count(*) FROM messages prior
+                WHERE prior.session_id=reply.session_id AND prior.id<reply.id)
+                FROM messages reply WHERE reply.id=? AND reply.session_id=? AND reply.role='assistant'
+            ''', (message_id, session_id)).fetchone()
         return row[0] if row is not None else None
 
     def imported_project_check(self, session_id, message_id, agent_id):
@@ -771,5 +1139,9 @@ class Sessions:
             row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
         return json.loads(row[0]) if row else default
     def set(self, key, value):
+        self.set_many({key: value})
+
+    def set_many(self, settings):
         with self.connect() as db:
-            db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (key, json.dumps(value, ensure_ascii=False)))
+            db.executemany('INSERT OR REPLACE INTO settings VALUES(?,?)',
+                           ((key, json.dumps(value, ensure_ascii=False)) for key, value in settings.items()))

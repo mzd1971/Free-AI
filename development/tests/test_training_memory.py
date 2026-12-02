@@ -137,7 +137,8 @@ class TrainingMemoryTests(unittest.TestCase):
         previous = record_training_memory(prior, store=self.store)
         worker = load_worker()
 
-        def run_fixture(target, *_):
+        def run_fixture(target, *_, method):
+            self.assertEqual(method, 'lora')
             manifest = json.loads((target / MANIFEST_FILE).read_text(encoding='utf-8'))
             self.assertEqual(manifest['outcome'], 'running')
             self.assertEqual([item['id'] for item in manifest['recalled']], [previous['id']])

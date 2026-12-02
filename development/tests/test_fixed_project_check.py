@@ -94,6 +94,24 @@ def exercise(test):
     rows = app.sessions.project_runs(app.session_id)
     test.assertEqual([r['result']['fixed_check']['returncode'] for r in rows], [1, 0])
 
+    # A manual re-run of the same fixed command shares the latest result.
+    root.geometry('1100x760+9000+9000')
+    root.deiconify()
+    app.show_current_files()
+    root.update()
+    checks = app._detail_sections.item_buttons['checks']
+    test.assertEqual([button.cget('text') for button in checks], ['固定检查'])
+    checks[0].invoke()
+    root.update()
+    test.assertTrue(app._sidebar_preview.winfo_viewable())
+    cards[1].check_command.set(command)
+    app.project.verify(cards[1])
+    drain()
+    test.assertIsNone(app._sidebar_preview.active)
+    test.assertEqual(cards[1].result['acceptance']['stdout'], 'ACCEPTED')
+    test.assertEqual([button.cget('text') for button in checks], ['固定检查（手动重跑）'])
+    root.withdraw()
+
     with patch.object(app.manager, 'ready', return_value=True), patch(
             'local_project_model.LocalProjectModel', side_effect=lambda **kwargs: FixtureModel()):
         source.write_text('value = 1\n', encoding='utf-8')

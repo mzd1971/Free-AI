@@ -49,7 +49,8 @@ def _absolute_geometry(width, height, x, y):
 
 
 class Popover(tk.Toplevel):
-    def __init__(self, owner, title, subtitle='', icon='grid', width=480, *, compact=False, placement='auto'):
+    def __init__(self, owner, title, subtitle='', icon='grid', width=480, *, compact=False, placement='auto',
+                 scrollbar=True):
         self.owner = owner
         super().__init__(owner, bg=C['surface'])
         self.withdraw()
@@ -82,7 +83,7 @@ class Popover(tk.Toplevel):
         self.close_button = FlatButton(header, '', self.dismiss,
                                        icon='close', variant='ghost', width=30, height=30, font_size=10)
         self.close_button.pack(side='right', anchor='n')
-        self.scroll = ScrollArea(self.shell.body, bg=C['surface'], scrollbar=True)
+        self.scroll = ScrollArea(self.shell.body, bg=C['surface'], scrollbar=scrollbar)
         self.scroll.pack(fill='both', expand=True, pady=(self.px(4 if compact else 14), 0))
         self.body = self.scroll.body
         self.bind('<Escape>', self.dismiss)
@@ -175,8 +176,8 @@ class Popover(tk.Toplevel):
         anchor_x = self._anchor.winfo_rootx()
         anchor_y = self._anchor.winfo_rooty()
         gap = self.px(8)
-        beside = max(left, anchor_x + self._anchor.winfo_width() + gap)
-        if self._placement == 'right' and beside + width <= right:
+        beside = max(left, anchor_x + self._anchor.winfo_width() + gap) if self._placement == 'right' else None
+        if beside is not None and beside + width <= right:
             x = beside
             y = max(top, min(anchor_y, bottom - height))
         else:

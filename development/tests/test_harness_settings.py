@@ -56,6 +56,59 @@ class PreferenceAndProbeTests(SettingsFixture):
         self.assertFalse(any((self.root / 'harness' / 'probes').iterdir()))
         self.download.assert_not_called()
 
+    def test_probe_verifies_the_isolated_session_and_reports_declared_capabilities(self):
+        executable = self.root / 'dsh.exe'
+        executable.touch()
+        with patch('acp_transport.ACPProcess') as process:
+            request = process.return_value.__enter__.return_value.request
+            request.side_effect = [
+                {'protocolVersion': 1, 'agentInfo': {'version': 'fixture'}, 'agentCapabilities': {
+                    'sessionCapabilities': {'list': {}, 'resume': {}},
+                    'mcpCapabilities': {'http': True}, 'promptCapabilities': {'image': True},
+                }},
+                {'sessionId': 'isolated'}, {}, {}, {}, {'sessions': [{'sessionId': 'isolated'}]},
+            ]
+            result = settings.probe(executable)
+        self.assertTrue(result['resume'])
+        self.assertIs(result['session_list'], True)
+        self.assertTrue(result['http_mcp'])
+        self.assertTrue(result['image_prompt'])
+        self.assertEqual([call.args[0] for call in request.call_args_list], [
+            'initialize', 'session/new', 'session/close', 'session/resume', 'session/close', 'session/list',
+        ])
+        workspace = request.call_args_list[1].args[1]['cwd']
+        self.assertEqual(request.call_args.args[1], {'cwd': workspace})
+        self.assertEqual(request.call_args_list[1].args[1]['mcpServers'], [])
+        self.assertFalse(Path(workspace).exists())
+        self.download.assert_not_called()
+
+    def test_probe_distinguishes_unadvertised_session_listing_from_failure(self):
+        executable = self.root / 'dsh.exe'
+        executable.touch()
+        for claim, reply, expected in (
+            (None, None, None), ({}, {'sessions': [{'sessionId': 'unrelated'}]}, False),
+            ({}, ACPError('cannot list'), False),
+        ):
+            with self.subTest(claim=claim, reply=reply), patch('acp_transport.ACPProcess') as process:
+                request = process.return_value.__enter__.return_value.request
+                sessions = {'list': claim} if claim is not None else {}
+                replies = [{'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': sessions}},
+                           {'sessionId': 'isolated'}, {}]
+                request.side_effect = replies if claim is None else [*replies, reply]
+                self.assertIs(settings.probe(executable)['session_list'], expected)
+                self.assertEqual(request.call_args.args[0], 'session/close' if claim is None else 'session/list')
+
+    def test_rejects_the_desktop_application_without_launching_it(self):
+        executable = self.root / 'DeepSeek Harness.exe'
+        executable.touch()
+        resources = self.root / 'resources'
+        resources.mkdir()
+        (resources / 'app.asar').touch()
+        with patch('acp_transport.ACPProcess') as process:
+            with self.assertRaisesRegex(ValueError, '安装执行组件.*ACP'):
+                settings.probe(executable)
+            process.assert_not_called()
+
 
 @unittest.skipUnless(WINDOWS_X64, 'the optional installer targets Windows x64')
 class InstallComponentTests(SettingsFixture):

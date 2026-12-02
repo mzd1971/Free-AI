@@ -58,6 +58,36 @@ def exercise(test):
     test.assertEqual(app.api_panel.base_url.get(), 'http://127.0.0.1:11434/v1')
     test.assertEqual(app.api_panel.model.get(), '')
     test.assertNotEqual(app.api_settings.public()['base_url'], app.api_panel.base_url.get())
+    app.open_plugin_action('skills')
+    test.assertEqual(settings.category, 'skills')
+    library = settings.skills_library
+    test.assertTrue(library.import_button.winfo_manager())
+    folder = app.sessions.path.parent / 'summarize-notes'
+    folder.mkdir()
+    skill_path = folder / 'SKILL.md'
+    skill_path.write_text('---\nname: summarize-notes\ndescription: 整理项目笔记\n---\n先提取结论，再给出行动项。\n',
+                          encoding='utf-8')
+    with patch('skill_library_panel.filedialog.askopenfilename', return_value=str(skill_path)):
+        library.import_button.invoke()
+    scenario.update()
+    test.assertTrue(library.preview.opened)
+    test.assertIn('先提取结论', library.preview.document.get('1.0', 'end-1c'))
+    identity = 'imported:summarize-notes'
+    test.assertNotIn(identity, library.visible_ids)
+    library.preview.commit_button.invoke()
+    library.query.set('整理项目笔记')
+    scenario.update()
+    test.assertIn(identity, library.visible_ids)
+    library.rows[identity][1].invoke()
+    scenario.update()
+    test.assertEqual(app.skill.get(), identity)
+    test.assertEqual(app.current_page, 0)
+    app.open_plugin_action('skills')
+    library.preview_skill(identity, library.rows[identity][0])
+    with patch('skill_library_panel.messagebox.askyesno', return_value=True):
+        library.preview.commit_button.invoke()
+    test.assertNotIn(identity, library.visible_ids)
+    test.assertEqual(app.skill.get(), 'general')
     app.show_plugins('installed')
     center.query.set('网页')
     scenario.update()

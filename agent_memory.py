@@ -34,6 +34,7 @@ _SHARED_ASSISTANT_LABEL = 'AI 原回答（未核实）：'
 _RECENT_EXPERIENCE_AGE = timedelta(days=14)
 _RECENT_EXPERIENCE_LIMIT = 2
 _SHARED_REPLY_DELIMITER = ' · 回复 '
+_EXPERIENCE_SAVED_TIME = '\n保存时间（UTC）：'
 MEMORY_OVERVIEW = re.compile(
     r'(?:请问)?你(?:现在|还)?记得(?:关于我|我)(?:的)?(?:什么|哪些|多少)(?:事(?:情)?|信息|约定|习惯|偏好|记忆)?'
     r'|(?:请)?(?:列出|列一下|看看|查看|显示|总结)(?:一下)?(?:你|我)?(?:的)?(?:当前|目前|已有|所有|全部)?(?:的)?(?:长期)?记忆'
@@ -145,6 +146,17 @@ def _workspace(value):
         return os.path.normcase(str(Path(value).expanduser().resolve()))
     except (OSError, RuntimeError) as exc:
         raise ValueError('无法规范化项目路径。') from exc
+
+
+def _project_experience_source(agent_id, session_id, reply_id):
+    session_id = _text(session_id, '对话标识', 160)
+    if not session_id.isprintable() or _SHARED_REPLY_DELIMITER in session_id or type(reply_id) is not int or reply_id < 1:
+        raise ValueError('项目经验的对话来源无效。')
+    owner = _agent(agent_id)
+    key = json.dumps([owner, session_id, str(reply_id)], ensure_ascii=False)
+    identity = hashlib.sha256(key.encode('utf-8')).hexdigest()
+    evidence = f'对话 {session_id}{_SHARED_REPLY_DELIMITER}{reply_id}\n模式：{PROJECT_EXPERIENCE_MODE}'
+    return owner, identity, evidence
 
 
 def _terms(value):
@@ -417,14 +429,27 @@ class AgentMemoryStore:
 
     def save_project_experience(self, title, content, *, agent_id, workspace, session_id, reply_id):
         """Record a user-confirmed note tied to the persisted reply that holds its check."""
-        session_id = _text(session_id, '对话标识', 160)
-        if not session_id.isprintable() or _SHARED_REPLY_DELIMITER in session_id or type(reply_id) is not int or reply_id < 1:
-            raise ValueError('项目经验的对话来源无效。')
-        key = json.dumps([_agent(agent_id), session_id, str(reply_id)], ensure_ascii=False)
-        identity = hashlib.sha256(key.encode('utf-8')).hexdigest()
-        evidence = f'对话 {session_id}{_SHARED_REPLY_DELIMITER}{reply_id}\n模式：{PROJECT_EXPERIENCE_MODE}'
+        _, identity, evidence = _project_experience_source(agent_id, session_id, reply_id)
         return self._save(title, content, EXPERIENCE_KIND, 'project', agent_id, workspace,
                           source='user', evidence=evidence, status='active', shared_identity=identity)
+
+    def project_experience(self, *, agent_id, workspace, session_id, reply_id):
+        """Look up the verified project experience saved for this exact reply."""
+        try:
+            owner, identity, evidence = _project_experience_source(agent_id, session_id, reply_id)
+            workspace = _workspace(workspace)
+        except ValueError:
+            return None
+        if not workspace:
+            return None
+        with self._connect() as db:
+            row = db.execute("""SELECT * FROM memories WHERE id=? AND scope='project' AND agent_id=?
+                AND workspace=? AND kind=? AND source='user' AND verified=1""",
+                (identity, owner, workspace, EXPERIENCE_KIND)).fetchone()
+        if (row is None or not isinstance(row['evidence'], str)
+                or row['evidence'].partition(_EXPERIENCE_SAVED_TIME)[0] != evidence):
+            return None
+        return _public(row)
 
     def _save(self, title, content, kind, scope, agent_id, workspace, *, source, evidence,
               status, memory_id=None, pinned=None, importance=None, origin='', shared_identity=None):
@@ -506,7 +531,7 @@ class AgentMemoryStore:
             if row is None:
                 memory_id = shared_identity or uuid.uuid4().hex
                 if shared_identity:
-                    evidence += '\n保存时间（UTC）：' + now
+                    evidence += _EXPERIENCE_SAVED_TIME + now
                 db.execute("""
                     INSERT INTO memories(id,title,title_key,content,kind,scope,agent_id,workspace,
                                          source,status,created,updated,evidence,verified,pinned)

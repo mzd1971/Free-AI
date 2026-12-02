@@ -268,6 +268,22 @@ class MemoryPanel:
         self.show()
         self._switch_view('settings')
 
+    def show_experiences(self, *, memory_id=None):
+        self.show()
+        self._switch_view('experiences')
+        if memory_id is None:
+            return
+        index = next((index for index, row in enumerate(self.rows) if row['id'] == memory_id), None)
+        if index is None:
+            self.clear_editor()
+            self.notice.set('当前范围内找不到这条共同经历。')
+            return
+        self.listbox.selection_clear(0, 'end')
+        self.listbox.selection_set(index)
+        self.listbox.activate(index)
+        self.select()
+        self.area.canvas.yview_moveto(0)
+
     def toggle(self):
         if self.opened:
             self.opened = False
@@ -499,23 +515,27 @@ class MemoryPanel:
         self.source_text.configure(state='disabled')
 
     def open_source_conversation(self):
-        if self.app.busy or not self._source_session:
+        self.open_source_reference(self._source_session, self._source_task_reply, notice=self.notice)
+
+    def open_source_reference(self, source, reply_id=None, *, notice):
+        if self.app.busy or not source:
             return
         try:
-            source = self._source_session
             if self.app.sessions.session_agent(source) != self.app.ai_id:
                 return
-            index = (self.app.sessions.assistant_message_index(source, self._source_task_reply)
-                     if self._source_task_reply is not None else None)
-            self.app.choose_session(source)
+            index = self.app.sessions.assistant_message_index(source, reply_id) if reply_id is not None else None
+            if reply_id is not None and index is None:
+                notice.set('原任务已不在本机，经验仍然保留。')
+                return
+            self.app.choose_session(source, message_index=index)
             if self.app.session_id == source and index is not None:
                 card = next((card for card in self.app.project.cards if card.assistant_index == index), None)
                 if card is not None:
                     if not card.expanded:
                         card.toggle()
                     self.app.transcript.see(card.answer_mark)
-        except (ValueError, sqlite3.Error, OSError):
-            self.notice.set('原对话已不在本机，记忆摘录仍然保留。')
+        except (ValueError, OverflowError, sqlite3.Error, OSError):
+            notice.set('原对话已不在本机，记忆摘录仍然保留。')
 
     def close_source(self):
         self._source_mode = None

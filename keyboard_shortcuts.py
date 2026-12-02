@@ -13,6 +13,7 @@ SHIFT, CONTROL, ALT = 0x1, 0x4, 0x20000
 _MOD1, _MOD2, _MOD3 = 0x8, 0x10, 0x20
 # Leave Caps Lock and the platform-dependent Num Lock bit out of shortcut matching.
 KEY_MODIFIER_MASK = 0x300ED
+_CONTROL_KEYSYMS = {'comma': ',', 'bracketleft': '[', 'bracketright': ']'}
 
 
 def focus_input(app):
@@ -39,11 +40,26 @@ class Shortcut(NamedTuple):
     action: Callable
 
 
+RECENT_CHAT_SHORTCUTS = tuple(
+    Shortcut(f'recent_chat_{number}', f'Ctrl+Alt+{number}', f'打开第 {number} 条最近对话',
+             lambda app, index=number - 1: app.open_recent_chat(index))
+    for number in range(1, 7)
+)
+
+
 SHORTCUTS = (
     Shortcut('new_chat', 'Ctrl+N', '开始新对话', lambda app: app.new_conversation()),
+    Shortcut('chat_back', 'Ctrl+[', '返回上一段浏览的对话', lambda app: app.navigate_conversation(forward=False)),
+    Shortcut('chat_forward', 'Ctrl+]', '前往下一段浏览的对话', lambda app: app.navigate_conversation(forward=True)),
     Shortcut('focus_chat', 'Ctrl+L', '把光标移到聊天输入框', focus_input),
-    Shortcut('quick_actions', 'Ctrl+Shift+P', '在聊天中打开快捷操作', lambda app: app.open_quick_actions()),
+    Shortcut('quick_actions', 'Ctrl+Shift+P', '打开快捷操作', lambda app: app.open_quick_actions()),
+    Shortcut('find_in_chat', 'Ctrl+F', '在当前对话中查找', lambda app: app.open_conversation_find()),
     Shortcut('find_chat', 'Ctrl+Shift+F', '查找对话和聊天内容', lambda app: app.search_sessions()),
+    Shortcut('find_project_file', 'Ctrl+P', '查找并预览项目文件',
+             lambda app: app.open_project_files(preview=True) is not None),
+    Shortcut('mark_unread', 'Ctrl+Shift+U', '将当前对话标为未读', lambda app: app.mark_current_chat_unread()),
+    Shortcut('next_unread', 'Ctrl+Alt+A', '打开下一条未读对话', lambda app: app.open_next_unread_chat()),
+    *RECENT_CHAT_SHORTCUTS,
     Shortcut('settings', 'Ctrl+,', '打开设置', lambda app: app.select_page(2)),
     Shortcut('sidebar', 'Ctrl+B', '展开或收起侧栏', lambda app: app.toggle_sidebar()),
     Shortcut('activity_view', 'Ctrl+Alt+U', '打开或收起活动视图', lambda app: app.toggle_activity_view()),
@@ -56,16 +72,17 @@ SHORTCUTS = (
 )
 
 DEFAULT_SHORTCUTS = {shortcut.name: shortcut.keys for shortcut in SHORTCUTS}
-SHORTCUT_FORMAT = '可用 Esc、F1 至 F9、Ctrl+B/L/N/逗号/数字、Ctrl+Alt+U、Ctrl+Shift+字母，例如 Ctrl+Shift+J。'
+SHORTCUT_FORMAT = '可用 Esc、F1 至 F9、Ctrl+B/F/L/N/P/逗号/方括号/数字、Ctrl+Alt+A/U/1–6、Ctrl+Shift+字母，例如 Ctrl+Shift+J。'
 RESERVED_KEYS = {
-    'Ctrl+A', 'Ctrl+C', 'Ctrl+D', 'Ctrl+E', 'Ctrl+F', 'Ctrl+H', 'Ctrl+I', 'Ctrl+K',
-    'Ctrl+O', 'Ctrl+P', 'Ctrl+T', 'Ctrl+V', 'Ctrl+W', 'Ctrl+X', 'Ctrl+Y', 'Ctrl+Z',
+    'Ctrl+A', 'Ctrl+C', 'Ctrl+D', 'Ctrl+E', 'Ctrl+H', 'Ctrl+I', 'Ctrl+K',
+    'Ctrl+O', 'Ctrl+T', 'Ctrl+V', 'Ctrl+W', 'Ctrl+X', 'Ctrl+Y', 'Ctrl+Z',
     'Ctrl+Shift+A', 'Ctrl+Shift+V', 'Ctrl+Shift+X', 'Ctrl+Shift+Y', 'Ctrl+Shift+Z',
 }
 SUPPORTED_KEYS = {
-    'Esc', 'Ctrl+B', 'Ctrl+L', 'Ctrl+N', 'Ctrl+,', 'Ctrl+Alt+U',
+    'Esc', 'Ctrl+B', 'Ctrl+F', 'Ctrl+L', 'Ctrl+N', 'Ctrl+P', 'Ctrl+,', 'Ctrl+[', 'Ctrl+]', 'Ctrl+Alt+A', 'Ctrl+Alt+U',
     *(f'F{number}' for number in range(1, 10)),
     *(f'Ctrl+{number}' for number in range(10)),
+    *(shortcut.keys for shortcut in RECENT_CHAT_SHORTCUTS),
     *(f'Ctrl+Shift+{key}' for key in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'),
 } - RESERVED_KEYS
 CANONICAL_KEYS = {key.casefold(): key for key in SUPPORTED_KEYS | RESERVED_KEYS}
@@ -101,11 +118,13 @@ def load_shortcut_preferences(sessions):
         # Existing custom bindings take precedence when new actions receive defaults.
         used = {''.join(value.split()).casefold() for name, value in keys.items()
                 if name in DEFAULT_SHORTCUTS and isinstance(value, str)}
-        for name, alternative in (('quick_actions', 'Ctrl+Shift+K'), ('find_chat', 'Ctrl+Shift+G'),
-                                  ('activity_view', 'Ctrl+Shift+U')):
-            if name not in keys and DEFAULT_SHORTCUTS[name].casefold() in used:
-                keys[name] = next(key for key in (alternative, *sorted(SUPPORTED_KEYS))
-                                  if key.casefold() not in used and key not in DEFAULT_SHORTCUTS.values())
+        preferred = {'quick_actions': 'Ctrl+Shift+K', 'find_chat': 'Ctrl+Shift+G',
+                     'activity_view': 'Ctrl+Shift+R', 'mark_unread': 'Ctrl+Shift+J', 'next_unread': 'Ctrl+Shift+Q'}
+        spare_keys = sorted(SUPPORTED_KEYS.difference(DEFAULT_SHORTCUTS.values()))
+        for name, default in DEFAULT_SHORTCUTS.items():
+            if name not in keys and default.casefold() in used:
+                choices = (preferred[name], *spare_keys) if name in preferred else spare_keys
+                keys[name] = next(key for key in choices if key.casefold() not in used)
                 used.add(keys[name].casefold())
     try:
         return send_key, validate_shortcut_keys(keys if isinstance(keys, dict) else {})
@@ -229,11 +248,26 @@ def _event_keys(event):
     if modifiers == 0:
         return 'Esc' if key == 'Escape' else key
     if modifiers == CONTROL:
-        return 'Ctrl+' + (',' if key == 'comma' else key.upper())
+        return 'Ctrl+' + _CONTROL_KEYSYMS.get(key, key.upper())
     if modifiers == CONTROL | SHIFT:
         return 'Ctrl+Shift+' + key.upper()
     if modifiers == CONTROL | ALT:
         return 'Ctrl+Alt+' + key.upper()
+    return None
+
+
+def dispatch_shortcut(app, event, scope, shortcuts):
+    key = _event_keys(event)
+    for shortcut in shortcuts:
+        if key != app.shortcut_keys[shortcut.name]:
+            continue
+        if key == 'Esc' and isinstance(event.widget, ttk.Combobox):
+            return None
+        if key.startswith('Ctrl+Alt+') and sys.platform == 'win32' and _windows_right_alt_down():
+            return None
+        if shortcut_available(event, scope) and shortcut.action(app) is not False:
+            return 'break'
+        return None
     return None
 
 
@@ -243,16 +277,9 @@ def install_shortcuts(app):
     root = app.root
 
     def handle(event):
-        key = _event_keys(event)
-        for shortcut in SHORTCUTS:
-            if key != app.shortcut_keys[shortcut.name]:
-                continue
-            if key == 'Esc' and isinstance(event.widget, ttk.Combobox):
-                return None
-            if key.startswith('Ctrl+Alt+') and sys.platform == 'win32' and _windows_right_alt_down():
-                return None
-            if shortcut_available(event, root) and shortcut.action(app) is not False:
-                return 'break'
-            return None
+        if (event.keysym == 'Escape' and not isinstance(event.widget, ttk.Combobox) and not key_modifiers(event)
+                and shortcut_available(event, root) and app.close_conversation_find()):
+            return 'break'
+        return dispatch_shortcut(app, event, root, SHORTCUTS)
 
     app._shortcut_binding = root.bind('<KeyPress>', handle, add='+')

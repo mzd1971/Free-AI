@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from attachment_preview import inspect_file
+from delimited_preview import DelimitedPreview
 from ui_kit import COLORS as C, FlatButton, label, ui_font
 from ui_popover import Popover
 
@@ -13,12 +14,12 @@ from ui_popover import Popover
 _READERS = BoundedSemaphore(2)
 
 
-def _inspect(path, image_box, results):
+def _inspect(path, image_box, manager, results):
     if not _READERS.acquire(blocking=False):
         results.put('另有文件正在读取。请稍候重新打开预览。')
         return
     try:
-        results.put(inspect_file(path, image_box))
+        results.put(inspect_file(path, image_box, manager=manager))
     except FileNotFoundError:
         results.put('找不到文件，请重新选择。')
     except PermissionError:
@@ -38,10 +39,11 @@ def _file_size(size):
 
 
 class AttachmentPreview(Popover):
-    def __init__(self, owner, paths, *, add=None):
+    def __init__(self, owner, paths, *, add=None, manager=None):
         super().__init__(owner, '附件预览', icon='file', width=550)
         self.paths = paths
         self.add = add
+        self.manager = manager
         self._poll_job = None
         self._current = None
         self._photo = None
@@ -89,7 +91,7 @@ class AttachmentPreview(Popover):
         _, top, _, bottom, width = self._bounds
         image_box = (max(64, width - self.px(48)), max(64, min(self.px(330), bottom - top - self.px(165))))
         results = SimpleQueue()
-        Thread(target=_inspect, args=(path, image_box, results), daemon=True).start()
+        Thread(target=_inspect, args=(path, image_box, self.manager, results), daemon=True).start()
         self._poll_job = self.after(25, self._poll, results)
 
     def _poll(self, results):
@@ -117,21 +119,24 @@ class AttachmentPreview(Popover):
         self._line(f'{result.kind} · {_file_size(result.size)}')
         if result.note:
             self._line(result.note)
-        if result.truncated:
+        if result.truncated and result.table is None:
             self._line('显示部分内容')
         if result.png:
             self._photo = tk.PhotoImage(master=self, data=result.png, format='png')
             tk.Label(self.content, image=self._photo, bg=C['input'], borderwidth=0).pack(fill='x')
-        if result.text:
-            self._render_text(result.text)
-        if self.add and (result.can_attach_image or result.can_insert_text):
-            action = '添加图片' if result.can_attach_image else '加入草稿'
+        if result.table is not None:
+            DelimitedPreview(self.content, result.table, lambda body: self._render_text(body, result.text),
+                             source_partial=result.truncated).pack(fill='x')
+        elif result.text:
+            self._render_text(self.content, result.text)
+        if self.add and (result.can_attach_video or result.can_attach_image or result.can_insert_text):
+            action = '添加视频' if result.can_attach_video else '添加图片' if result.can_attach_image else '加入草稿'
             self.insert_button = FlatButton(self.content, action, lambda: self._add(result), variant='primary',
                                             height=32, font_size=10)
             self.insert_button.pack(anchor='e', pady=(self.px(10), 0))
 
-    def _render_text(self, text):
-        frame = tk.Frame(self.content, bg=C['input'])
+    def _render_text(self, parent, text):
+        frame = tk.Frame(parent, bg=C['input'])
         frame.pack(fill='x')
         size = min(10, max(3, len(text) // 75 + text.count('\n') + 1))
         view = tk.Text(frame, height=size, width=1, wrap='char', bg=C['input'], fg=C['text'],

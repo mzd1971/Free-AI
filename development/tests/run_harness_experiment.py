@@ -96,8 +96,17 @@ class ModelRequests(BaseHTTPRequestHandler):
         tasks = []
         for row in body['messages']:
             content = row.get('content')
-            if row.get('role') == 'user' and isinstance(content, str) and content.startswith(TASK_PREFIX):
-                tasks.append(content.splitlines()[0].removeprefix(TASK_PREFIX))
+            if row.get('role') != 'user':
+                continue
+            if isinstance(content, list):
+                content = '\n'.join(block['text'] for block in content if isinstance(block, dict)
+                                    and block.get('type') == 'text' and isinstance(block.get('text'), str))
+            if isinstance(content, str):
+                # The ACP runner wraps the request with guidance. Only its
+                # request section identifies this turn, not any carried history.
+                first_line = content.rsplit('\n当前请求：\n', 1)[-1].split('\n', 1)[0]
+                if first_line.startswith(TASK_PREFIX):
+                    tasks.append(first_line.removeprefix(TASK_PREFIX))
         require(bool(tasks), 'Missing scenario in the latest messages.')
         stage = tasks[-1]
         require(stage in TASKS, 'Unrecognized fixture scenario.')

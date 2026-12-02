@@ -28,7 +28,7 @@ class HarnessPanel(tk.Frame):
         self.options = tk.Frame(self, bg=C['surface'])
         description(self.options, 'DeepSeek Harness 是实验选项，沿用聊天中选择的模型或 API。组件约下载 87 MB、占用 153 MB，'
                     '只在点击安装后下载，数据留在 Free AI。标准模式每次工具操作都需确认，自动模式直接执行，均使用当前 Windows 账户权限。'
-                    '执行结果需验收；聊天任务卡支持项目文本快照与检查，暂未接通自动读写长期记忆。').pack(fill='x', pady=(6, 5))
+                    '执行结果需验收。任务卡支持项目快照和检查，长期记忆按当前对话的授权使用。').pack(fill='x', pady=(6, 5))
         label(self.options, '执行组件路径（dsh.exe 或 SDK 运行程序）', size=10).pack(anchor='w')
         row = tk.Frame(self.options, bg=C['surface'])
         row.pack(fill='x')
@@ -126,7 +126,16 @@ class HarnessPanel(tk.Frame):
                 self.executable.set(str(value))
                 self.notice.set('执行组件已安装。请保存执行方式以使用此路径。')
             else:
-                resume = '支持任务续跑' if value['resume'] else '此版本无法续跑'
-                self.notice.set(f'连接已通过 · 服务报告版本 {value["version"]} · {resume}。' + value.get('message', ''))
+                resume = '支持任务续跑（已验证）' if value['resume'] else '组件未声明支持任务续跑'
+                lines = [f'连接已通过 · 协议服务版本 {value["version"]} · {resume}。' + value.get('message', '')]
+                if value.get('session_list') is True:
+                    lines.append('已验证组件能列出测试会话。')
+                elif value.get('session_list') is False:
+                    lines.append('组件声明可列出会话，本次未能验证。')
+                declared = [label for key, label in (('http_mcp', 'HTTP MCP 连接器'), ('image_prompt', '图片输入'))
+                            if value.get(key) is True]
+                if declared:
+                    lines.append('组件声明支持' + '、'.join(declared) + '，本次仅检查能力声明。')
+                self.notice.set('\n'.join(lines))
 
         self.app.submit(title, work, done, cancellable=True)

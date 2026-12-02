@@ -9,17 +9,20 @@ import sqlite3
 import threading
 import time
 import tkinter as tk
+from contextlib import nullcontext
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
-from app_state import ACTIVE_DRAFT_SESSION, CONTEXTS, FOLLOWUP_LIMIT, Sessions
+from app_state import ACTIVE_DRAFT_SESSION, CONTEXTS, EXCERPT_DRAFT_LIMIT, FOLLOWUP_LIMIT, Sessions
 from capability_manager import PackageManager
+from chat_code_actions import ChatCodeActions
 from composer_recall import ComposerRecall
 from model_catalog import RECOMMENDED_CHAT_MODEL_ID, chat_models, is_chat_model, model_name
 from app_skills import skill_catalog, get_skill, execute_skill
 from api_settings import APISettings, is_local_service
-from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopover, ConversationSearchPopover,
-                                   ProjectFilePopover, attachment_options, capability_options,
+from conversation_popovers import (ActionOption, ActionPopover, ContextUsagePopover, ConversationExcerptPopover,
+                                   ConversationSearchPopover, MessageBookmarksPopover, ProjectFilePopover,
+                                   TranscriptMessagePopover, attachment_options, capability_options,
                                    context_options, model_options, project_workspace_options, quick_action_options,
                                    sidebar_more_options, sidebar_task_options, skill_options, workspace_mode_options)
 from conversation_sidebar import ConversationSidebar
@@ -33,20 +36,85 @@ from media_request import parse_media_request
 from memory_cache_usage import MemoryCachePopover, read_memory_cache
 from paths import ROOT, ARTIFACTS
 from sidebar_rail import SidebarRail
-from accent_colors import ACCENT_CHOICES, accent_palette
+from accent_colors import ACCENT_CHOICES, NEUTRAL_CHOICES, accent_palette, neutral_palette
 from system_theme import SystemThemeWatcher, system_theme
 from ui_kit import (COLORS as C, CLIENT_SKINS, CLIENT_LIGHT_COLORS, CYBER_COLORS, DARK_COLORS,
                     FONT, FlatButton, RoundedFrame, ScrollArea,
-                    apply_theme, label, paint_circuit, setup_theme, ui_font, set_text_size, text_scale)
+                    apply_theme, editable_text, label, paint_circuit, setup_theme, ui_font, set_text_size, text_scale)
 from ui_motion import ActivityPulse, animate, settle_page, show_page
 from ui_preferences import TEXT_SIZES, load_text_size, save_text_size
+from video_recognition import is_video_path
 
 
 BUSY_DRAFT_HINT = '当前任务结束后再发送。你可以继续编辑草稿。'
+DEFAULT_IMAGE_PROMPT = '请识别这张图片，简要描述主要内容，并转写其中清晰可见的文字。'
+DEFAULT_VIDEO_PROMPT = '请概括这段视频的主要内容，并在描述可见事件时标注对应的抽样时间。'
+CHAT_VISIT_LIMIT = 60
+MESSAGE_BODY_TAG = 'saved-message-'
+SAVED_BODY_TAG = 'saved-body'
+MARKDOWN_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$')
+
+
+def _transcript_quote_options(app, owner, quote):
+    options = []
+    if not app._active_chat_archived and app.input.cget('state') != 'disabled':
+        options.append(ActionOption('current-draft', '加入当前草稿', '', 'plus',
+                                    lambda: app._use_transcript_quote(owner, quote)))
+    if not app.busy:
+        options.append(ActionOption('new-chat', '在新对话追问', '', 'branch',
+                                    lambda: app._use_transcript_quote(owner, quote, new_chat=True)))
+    return (('', options),)
+
+
+def _saved_message_options(app, owner, index, state, visible_text, code=None):
+    role, _, marked = state
+
+    def run(action):
+        return lambda: app._run_saved_message_action(owner, index, state, visible_text, action)
+
+    options = [ActionOption('copy', '复制消息', '', 'copy', run('copy'))]
+    if code:
+        options.insert(0, ActionOption('copy-code', '复制代码', '', 'copy',
+                      lambda: app._run_saved_message_action(owner, index, state, code, 'copy-code')))
+    if not app.busy:
+        options.append(ActionOption('bookmark', '移除书签' if marked else '添加书签', '', 'bookmark', run('bookmark')))
+        options.append(ActionOption('fork', '从此处分支', '', 'branch', run('fork')))
+        if role == 'user':
+            options.append(ActionOption('edit-prompt', '在分支中修改提问', '', 'edit', run('edit')))
+    return (('', options),)
+
+
+CHECK_RESULT_LABELS = {'passed': '已通过', 'failed': '未通过', 'stopped': '已停止',
+                       'timeout': '超时', 'error': '未能执行', 'stale': '需重新运行', 'blocked': '尚未执行'}
 MEMORY_READ_NOTICE = r'\[长期记忆\] 本轮向模型提供了 [1-9][0-9]* 条记忆作为参考。'
 LEGACY_MEMORY_NOTICE = re.compile(
     rf'(?:\n\n(?:{MEMORY_READ_NOTICE}|\[长期记忆\] AI 已记下：[^\r\n]+。可在“长期记忆”查看并核实。))+\Z'
 )
+
+
+def _visible_answer(content, notice=None):
+    if notice is None and (suffix := LEGACY_MEMORY_NOTICE.search(content.rstrip('\r\n'))):
+        return content[:suffix.start()]
+    return content
+
+
+def _same_project_check(manual, fixed):
+    return bool(manual and fixed and manual == {k: v for k, v in fixed.items() if k not in ('source', 'repair_attempt')})
+
+
+def _project_check_rows(result, turn):
+    manual, fixed = result.get('acceptance'), result.get('fixed_check')
+    if _same_project_check(manual, fixed):
+        records = (('fixed_check', '固定检查（手动重跑）', fixed),)
+    else:
+        records = (('acceptance', '手动检查', manual), ('fixed_check', '固定检查', fixed))
+    rows = []
+    for key, title, check in records:
+        if check:
+            outcome = 'stale' if check.get('stale') else check.get('status')
+            rows.append({'title': title, 'description': CHECK_RESULT_LABELS.get(outcome, '尚未确认'),
+                         'icon': 'checklist', 'key': key, 'turn': turn})
+    return rows
 
 
 class ClientApp(ExistingActions):
@@ -56,6 +124,7 @@ class ClientApp(ExistingActions):
         # Fonts follow Tk's DPI; fixed dimensions need the same display scale.
         self.density = max(1.0, float(root.tk.call('tk', 'scaling')) / (96 / 72))
         root._free_ai_display_scale = self.density
+        root._free_ai_match_caption = True
         px = self.px
         self.sessions = Sessions(ARTIFACTS)
         try:
@@ -73,9 +142,16 @@ class ClientApp(ExistingActions):
         self.accent_preference = self.sessions.get('client_accent', 'default')
         if self.accent_preference not in ACCENT_CHOICES.values():
             self.accent_preference = 'default'
+        self.neutral_preference = self.sessions.get('client_neutral', 'default')
+        if self.neutral_preference not in NEUTRAL_CHOICES.values():
+            self.neutral_preference = 'default'
         self.theme = system_theme() if self.theme_preference == 'system' else self.theme_preference
         setup_theme(root, 'Free AI', (px(1440), px(900)), theme=self.theme, text_size=load_text_size(),
                     min_size=(px(940), px(640)), palette=self._appearance_palette(self.theme))
+        font_families = {name.casefold(): name for name in tkfont.families(root)}
+        self._reading_family = font_families.get('noto sans sc', FONT)
+        self._code_family = font_families.get('cascadia mono', 'Consolas')
+        self._reading_font = ui_font(root, 11, family=self._reading_family)
         self.events, self.buttons = queue.Queue(), []
         self.busy, self.cancellable, self.downloading = False, False, None
         self.generation_cancel, self.download_cancel = threading.Event(), threading.Event()
@@ -93,6 +169,10 @@ class ClientApp(ExistingActions):
         self.skill_file = None
         self.cap_section = 'models'
         self.session_id, self.pending_chat, self.last_episode = None, None, None
+        self._chat_visits = {}
+        self._unread_sessions = ()
+        self._saved_reading_position = None
+        self._excerpt_source = None
         self._conversation_titles = {}
         self._active_chat_archived = False
         self._session_context_usage = {}
@@ -141,30 +221,49 @@ class ClientApp(ExistingActions):
         self.plugins_button = self.sidebar_rail.buttons['plugins']
         self.more_button = self.sidebar_rail.buttons['more']
         self.session_search_button = self.sidebar.search_button
-        main = self.main = tk.Frame(root, bg=C['bg'])
+        main = self.main = tk.Frame(root, bg=C['side'])
         main.pack(side='left', fill='both', expand=True)
-        header = self.header = tk.Frame(main, bg=C['bg'], height=58)
-        header.pack(fill='x', padx=px(24), pady=(px(5), 0))
+        self.workspace_shell = RoundedFrame(main, bg=C['bg'], radius=14, padding=(5, 5),
+                                            border=C['card_border'])
+        self.workspace_shell.pack(fill='both', expand=True, padx=(px(4), px(8)), pady=(px(6), px(8)))
+        workspace_surface = self.workspace_shell.body
+        header = self.header = tk.Frame(workspace_surface, bg=C['bg'])
+        header.pack(fill='x', padx=px(10), pady=(px(2), 0))
         self.page_title = tk.StringVar(value='新的对话')
-        self.sidebar_button = FlatButton(header, '', self.toggle_sidebar, icon='sidebar', variant='ghost', width=34, height=34, font_size=11)
-        self.sidebar_button.pack(side='left', padx=(0, 10))
+        self.sidebar_button = FlatButton(
+            header, '', self.toggle_sidebar, icon='sidebar', variant='ghost',
+            width=34, height=34, font_size=11, press_outline=True)
+        self.sidebar_button.pack(side='left', padx=(0, px(6)))
+        self.chat_back_button = FlatButton(header, '', self.navigate_conversation, icon='chevron_left',
+                                           variant='ghost', width=30, height=34, font_size=10)
+        self.chat_forward_button = FlatButton(header, '', lambda: self.navigate_conversation(forward=True),
+                                              icon='chevron_right', variant='ghost', width=30, height=34,
+                                              font_size=10)
         self.back_to_chat_button = FlatButton(header, '返回对话', self.return_to_chat,
             icon='arrow_left', variant='ghost', height=34, font_size=11)
-        self.details_button = FlatButton(header, '', self.toggle_project_details, icon='panel', variant='ghost', width=36, height=34, font_size=11)
+        self.details_button = FlatButton(
+            header, '', self.toggle_project_details, icon='panel', variant='ghost',
+            width=36, height=34, font_size=11, press_outline=True)
         self.undo_memory_button = FlatButton(header, '撤销记忆更正', self.undo_memory_correction,
                                             icon='arrow_left', variant='ghost', height=34, font_size=10)
+        self.excerpt_source_button = FlatButton(header, '回到原对话', self._open_excerpt_source,
+                                                icon='arrow_left', variant='ghost', height=34, font_size=10)
         self._archive_badge = label(header, '已归档', size=9, color=C['muted'])
-        self.header_title = label(header, textvariable=self.page_title, size=11, anchor='w')
-        self.header_title.pack(side='left', fill='x', expand=True, pady=px(12))
-        self._header_circuit = tk.Canvas(main, bg=C['bg'], height=18, highlightthickness=0, bd=0)
+        self.header_title = label(header, textvariable=self.page_title, size=11, bold=True, anchor='w')
+        self.header_title.pack(side='left', fill='x', expand=True, pady=px(5))
+        self.workspace_header_rule = tk.Frame(workspace_surface, bg=C['card_border'], height=max(1, px(1)))
+        self.workspace_header_rule.pack(fill='x', padx=px(10), pady=(px(4), 0))
+        self._header_circuit = tk.Canvas(workspace_surface, bg=C['bg'], height=18, highlightthickness=0, bd=0)
         self._header_circuit.bind('<Configure>', lambda event: paint_circuit(event.widget))
-        self.footer = tk.Frame(main, bg=C['bg'])
+        self.footer = tk.Frame(workspace_surface, bg=C['bg'])
         self.footer_notice = label(self.footer, size=9, color=C['muted'], anchor='w', justify='left')
         self.footer_notice.pack(side='left', fill='x', expand=True)
         self.footer_notice.bind('<Configure>', lambda event: self.footer_notice.configure(wraplength=max(80, event.width)))
         self.stop_task_button = FlatButton(self.footer, '停止', self.stop_generation, icon='stop', variant='ghost', width=70, height=28, font_size=10)
-        self.progress = ttk.Progressbar(main, mode='indeterminate', length=30)
-        self.host = tk.Frame(main, bg=C['bg'])
+        self.approval_review_button = FlatButton(self.footer, '查看待确认操作', self._review_pending_approval,
+                                                 icon='shield', variant='secondary', height=28, font_size=10)
+        self.progress = ttk.Progressbar(workspace_surface, mode='indeterminate', length=30)
+        self.host = tk.Frame(workspace_surface, bg=C['bg'])
         self.host.pack(fill='both', expand=True)
         self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(4)]
         self.current_page = 0
@@ -174,6 +273,8 @@ class ClientApp(ExistingActions):
         self.project.enabled.trace_add('write', self._sync_workspace_mode)
         from memory_panel import MemoryPanel
         self.memories = MemoryPanel(self)
+        from task_tray import TaskTray
+        self.task_tray = TaskTray(self)
         self.build_capabilities(self.pages[1])
         self.build_settings(self.pages[2])
         self.refresh_recent()
@@ -260,6 +361,7 @@ class ClientApp(ExistingActions):
         self.ai_button.configure(text=name)
         self.hero_title.configure(text='与 ' + name + ' 对话')
         self.memories.refresh()
+        self.task_tray.sync_identity()
 
     def record_shared_experience(self, message, answer, *, session_id, turn_key, agent_id,
                                  workspace='', allowed=False, status='replied', mode='chat'):
@@ -308,6 +410,9 @@ class ClientApp(ExistingActions):
 
     def select_page(self, index):
         self._close_active_popover()
+        if index != 0:
+            self._save_reading_position()
+            self.close_conversation_find(restore_focus=False)
         if index == 3:
             self._ensure_training()
         if index == 2 and self.current_page != 2:
@@ -385,15 +490,26 @@ class ClientApp(ExistingActions):
                 panel.sync_busy()
         elif key == 'memory':
             self.memories.show_settings()
-        elif key in ('models', 'skills', 'media'):
+        elif key == 'verified-experience':
+            self.memories.show_experiences()
+        elif key == 'skills':
+            if self.current_page != 2:
+                self.select_page(2)
+            self.settings_panel.select_category('skills')
+        elif key in ('models', 'media'):
             self.show_capabilities('extensions' if key == 'media' else key)
+        elif key == 'dictation':
+            return self.dictation.start()
         elif key == 'comfy-media':
             from media_panel import show_media
 
             self._close_active_popover()
             return show_media(self)
-        elif key == 'training':
+        elif key in ('training', 'training-qlora'):
             self.open_training()
+            if key == 'training-qlora':
+                self.trainer.select_page(0)
+                self.trainer.select_training_method('qlora')
         elif key == 'local-model-services':
             from local_model_plugins import open_local_model_plugins
 
@@ -427,18 +543,97 @@ class ClientApp(ExistingActions):
 
         export_office(self)
 
+    def export_conversation(self):
+        if self.busy or self._closing or self.current_page != 0 or not self.session_id or not self.history:
+            return
+        from conversation_export import conversation_filename, export_conversation_markdown
+
+        owner = (self.ai_id, self.session_id)
+        title = self._conversation_titles.get(self.session_id, '对话')
+        ai_name = self.ai_profile['name']
+        messages = tuple(self.history)
+        path = filedialog.asksaveasfilename(parent=self.root, title='导出对话', defaultextension='.md',
+                                           initialfile=conversation_filename(title),
+                                           filetypes=[('Markdown 文档', '*.md')])
+        if not path or self._closing or self.current_page != 0 or owner != (self.ai_id, self.session_id):
+            return
+        try:
+            notices = self.sessions.memory_notices(owner[1])
+            transcript = ({'role': message['role'], 'content': _visible_answer(message['content'], notices.get(index))}
+                          if message['role'] == 'assistant' else message for index, message in enumerate(messages))
+            export_conversation_markdown(path, title=title, ai_name=ai_name, messages=transcript)
+        except (OSError, sqlite3.Error, ValueError):
+            logging.exception('Could not export the conversation')
+            self.status.set('对话导出失败，请检查保存位置后重试。')
+            return
+        self.status.set('已导出对话 · ' + Path(path).name)
+        return Path(path)
+
+    def export_project_delivery(self):
+        card = self._delivery_export_card()
+        if card is None:
+            return
+        from conversation_export import conversation_filename
+        from project_delivery_export import export_project_delivery_markdown
+
+        owner = self.ai_id, self.session_id
+        result, activity = card.result, card.activity
+        title = self._conversation_titles.get(self.session_id, '对话')
+        project_name = Path(card.workspace).name or '项目'
+        path = filedialog.asksaveasfilename(parent=self.root, title='导出交付记录', defaultextension='.md',
+                                           initialfile=conversation_filename(f'{project_name} · 交付记录'),
+                                           filetypes=[('Markdown 文档', '*.md')])
+        if (not path or owner != (self.ai_id, self.session_id) or self._delivery_export_card() is not card
+                or card.result is not result or card.activity != activity):
+            return
+        try:
+            destination = export_project_delivery_markdown(
+                path, workspace=card.workspace, conversation_title=title, ai_name=self.ai_profile['name'],
+                status=card.status_text(result.get('status')), result=result,
+                reverted='[已撤回文件修改]' in activity)
+        except (OSError, ValueError, RuntimeError):
+            logging.exception('Could not export project delivery')
+            self.status.set('交付记录导出失败，请检查保存位置后重试。')
+            return
+        self.status.set('已导出交付记录 · ' + destination.name)
+        return destination
+
     def search_sessions(self, anchor=None):
         anchor = anchor or (self.session_search_button if self.session_search_button.winfo_ismapped()
                             else self.sidebar_button)
+        return self._show_conversation_search(anchor)
+
+    def open_conversation_find(self):
+        if self._closing or self.current_page != 0 or not self.transcript_area.winfo_manager():
+            return False
+        self._close_active_popover()
+        self.transcript.tag_remove('search-hit', '1.0', 'end')
+        if self.chat_find is None:
+            from chat_find_bar import ChatFindBar
+
+            self.chat_find = ChatFindBar(self.chat_stack, self.transcript, self.chat_scroll.scroll,
+                                        self.close_conversation_find)
+        self.chat_find.show(self.transcript_area)
+        return True
+
+    def close_conversation_find(self, *, restore_focus=True):
+        if self.chat_find is None or not self.chat_find.close():
+            return False
+        if restore_focus:
+            self.input.focus_set()
+        return True
+
+    def _show_conversation_search(self, anchor, *, reference=None):
+        purpose = 'reference' if reference is not None else 'search'
         previous = getattr(self, '_conversation_popover', None)
         if previous is not None:
-            old_anchor, _, panel = previous
-            if isinstance(panel, ConversationSearchPopover) and panel.opened and old_anchor is anchor:
+            old_anchor, old_purpose, panel = previous
+            if old_purpose == purpose and panel.opened and old_anchor is anchor:
                 panel.dismiss()
                 return panel
             panel.destroy()
-        panel = ConversationSearchPopover(self)
-        self._conversation_popover = (anchor, None, panel)
+        panel = ConversationSearchPopover(self, reference=reference)
+        self._conversation_popover = (anchor, purpose, panel)
         panel.open(anchor)
         return panel
 
@@ -446,6 +641,140 @@ class ClientApp(ExistingActions):
         if not self.busy:
             return self._show_conversation_popover(self.sidebar.mode_button, '切换模式', workspace_mode_options,
                                                    compact=True, width=288)
+
+    def open_conversation_fork(self, *, edit_prompt=False, query=''):
+        if self.busy or self._closing or self.current_page != 0 or not self.session_id or not self.history:
+            return
+        owner = (self.ai_id, self.session_id)
+
+        def choose(message_index):
+            return self._fork_saved_message(owner, message_index, edit_prompt=edit_prompt)
+
+        has_prompt = any(message['role'] == 'user' and message['content'].strip() for message in self.history)
+        if edit_prompt:
+            if not has_prompt:
+                return
+            title, icon, roles = '选择要修改的旧提问', 'edit', ('user',)
+            footer = (('back', '返回对话分支', 'arrow_left',
+                       lambda term: self.open_conversation_fork(query=term), True),)
+        else:
+            title, icon, roles = '从消息另开对话', 'branch', ('user', 'assistant')
+            footer = (('edit-prompt', '修改旧提问', 'edit',
+                       lambda term: self.open_conversation_fork(edit_prompt=True, query=term), True),) if has_prompt else ()
+        panel = TranscriptMessagePopover(self.root, tuple(self.history), choose, title=title, icon=icon,
+                                         roles=roles, footer_actions=footer)
+        if query:
+            panel.query.set(query)
+        return self._show_message_panel(panel)
+
+    def _fork_saved_message(self, owner, message_index, *, edit_prompt=False):
+        if (self.busy or self._closing or self.current_page != 0 or owner != (self.ai_id, self.session_id)
+                or not self.flush_draft()):
+            return
+        try:
+            branch = self.sessions.fork_conversation(*owner, message_index=message_index, edit_prompt=edit_prompt)
+        except (sqlite3.Error, OSError, ValueError):
+            logging.exception('Could not create a conversation branch')
+            self.status.set('未能创建对话分支，请重试。')
+            return
+        if self.load_conversation(branch):
+            self.return_to_chat()
+        else:
+            self.refresh_recent()
+            self.status.set('分支已保存，可从侧边栏打开。')
+        return branch
+
+    def open_message_bookmarks(self):
+        if self.busy or self._closing or self.current_page != 0:
+            return
+        agent, source = self.ai_id, self.session_id
+        sessions = self.sessions
+
+        def lookup(query, cancelled):
+            return sessions.message_bookmarks(agent, query, cancel_event=cancelled)
+
+        def jump(item, query):
+            if not self.busy and self.ai_id == agent and self.current_page == 0:
+                self.choose_session(item['session_id'], message_index=item['message_index'], message_query=query)
+
+        def mark_chat():
+            if not self.busy and (agent, source) == (self.ai_id, self.session_id):
+                return self._open_bookmark_picker()
+
+        panel = MessageBookmarksPopover(self.root, lookup, jump,
+                                        mark_chat=mark_chat if source and self.history else None)
+        return self._show_message_panel(panel)
+
+    def open_training_sample_picker(self):
+        if self.busy or self.downloading or self._closing or self.current_page != 0 or not self.session_id:
+            return
+        owner = self.ai_id, self.session_id
+        title = self._conversation_titles.get(self.session_id, '对话')
+        source_label = f"{self.ai_profile['name']} · {title}"
+        history = tuple(self.history)
+        prompts = {}
+        prompt = ''
+        for index, message in enumerate(history):
+            role, content = message['role'], message['content']
+            if role == 'user':
+                prompt = content if content.strip() else ''
+            elif role == 'assistant' and prompt and content.strip() and content not in (
+                    '任务执行中。', '项目任务执行中。'):
+                prompts[index] = prompt
+        if not prompts:
+            self.status.set('这段对话还没有可用的已发送问答。')
+            return
+
+        def choose(index):
+            if (self.busy or self.downloading or self._closing or self.current_page != 0
+                    or owner != (self.ai_id, self.session_id)):
+                return
+            answer = _visible_answer(history[index]['content'])
+            self._ensure_training()
+            if self.trainer.training_chat.review_conversation_sample(prompts[index], answer, source_label=source_label):
+                self.select_page(3)
+
+        return self._show_message_panel(TranscriptMessagePopover(
+            self.root, history, choose, title='选择要审核的问答', icon='edit', roles=('assistant',), prompts=prompts))
+
+    def _open_bookmark_picker(self):
+        agent, source = self.ai_id, self.session_id
+        try:
+            marked = self.sessions.bookmarked_message_indices(agent, source)
+        except (sqlite3.Error, OSError, ValueError):
+            logging.exception('Could not load bookmarks for the current conversation')
+            self.status.set('暂时无法读取本对话的书签。')
+            return
+
+        def choose(index):
+            if self._save_message_bookmark((agent, source), index, bookmarked=index not in marked):
+                return self.open_message_bookmarks()
+
+        panel = TranscriptMessagePopover(self.root, tuple(self.history), choose, title='选择消息添加或移除书签',
+                                         icon='bookmark', marked=marked,
+                                         footer_actions=(('back', '返回书签', 'arrow_left',
+                                                          lambda _query: self.open_message_bookmarks(), True),))
+        return self._show_message_panel(panel)
+
+    def _save_message_bookmark(self, owner, index, *, bookmarked):
+        if self.busy or self._closing or self.current_page != 0 or owner != (self.ai_id, self.session_id):
+            return False
+        try:
+            self.sessions.set_message_bookmarked(*owner, index, bookmarked=bookmarked)
+        except (sqlite3.Error, OSError, ValueError):
+            logging.exception('Could not update a message bookmark')
+            self.status.set('书签未能保存，请重试。')
+            return False
+        self.status.set('已添加书签。' if bookmarked else '已移除书签。')
+        return True
+
+    def _show_message_panel(self, panel):
+        previous = getattr(self, '_conversation_popover', None)
+        if previous is not None:
+            previous[2].destroy()
+        self._conversation_popover = (self.more_button, None, panel)
+        panel.open(self.more_button)
+        return panel
 
     def _sync_workspace_mode(self, *_):
         button = self.sidebar.mode_button
@@ -476,7 +805,13 @@ class ClientApp(ExistingActions):
             footer_actions=(('browse', '浏览文件夹', 'folder', lambda _: self.project.choose_workspace(), True),))
 
     def update_chat_header(self):
+        self._sync_chat_visit_buttons()
         self._sync_archive_badge()
+        if self.current_page == 0 and self._excerpt_source and not self.busy:
+            if not self.excerpt_source_button.winfo_manager():
+                self.excerpt_source_button.pack(side='right', padx=(3, 0), before=self.header_title)
+        elif self.excerpt_source_button.winfo_manager():
+            self.excerpt_source_button.pack_forget()
         if self.current_page == 0 and (self.project.enabled.get() or self._show_empty_details
                                        or any(self._session_detail_groups().values())):
             self.details_button.pack(side='right', padx=(self.px(4), 0), before=self.header_title)
@@ -502,9 +837,12 @@ class ClientApp(ExistingActions):
         self._office_receipts = ()
         self._details_cache = {}
         self._sidebar_paths_cache = (None, ())
+        self._sidebar_project_workspace = None
+        self._sidebar_check_record = None
+        self._summary_changes = None, None, ()
         self._detail_draft_files = ()
         self._project_drawer = self._project_drawer_requested = False
-        self.project_summary = RoundedFrame(page, bg=C['surface'], radius=16, padding=16, border=C['line'])
+        self.project_summary = RoundedFrame(page, bg=C['surface'], radius=14, padding=(14, 10), border=C['card_border'])
         self.summary_scroll = ScrollArea(self.project_summary.body, bg=C['surface'], scrollbar=True)
         self.summary_scroll.pack(fill='both', expand=True)
         self.summary_content = self.summary_scroll.body
@@ -523,29 +861,54 @@ class ClientApp(ExistingActions):
         self.hero_content.pack(pady=(0, self.px(14)))
         hero_heading = tk.Frame(self.hero_content, bg=C['bg'])
         hero_heading.pack()
-        self.hero_title = label(hero_heading, '与 ' + self.ai_profile['name'] + ' 对话', size=25, bold=True, wraplength=650, justify='center')
+        self.hero_title = label(hero_heading, '与 ' + self.ai_profile['name'] + ' 对话', wraplength=650, justify='center')
+        self.hero_title.configure(font=ui_font(page, 23, bold=True, family=self._reading_family))
         self.hero_title.pack(side='left')
         self.transcript_area = tk.Frame(self.chat_stack, bg=C['bg'])
+        self.chat_find = None
         transcript_scroll = self.transcript_scroll = ttk.Scrollbar(self.transcript_area, orient='vertical')
         # The transcript expands into spare space so a short window can still fit the composer.
         self.transcript = tk.Text(self.transcript_area, bg=C['bg'], fg=C['text'], wrap='word', bd=0,
-             highlightthickness=0, padx=20, pady=12, font=ui_font(self.root, 12), spacing1=2, spacing2=6, spacing3=5,
-             selectbackground=C['selection_bg'], selectforeground=C['selection_fg'], state='disabled', height=1)
-        self.transcript.pack(side='left', fill='both', expand=True)
+             highlightthickness=0, padx=0, pady=self.px(10), font=self._reading_font,
+             spacing1=self.px(2), spacing2=self.px(3), spacing3=self.px(3),
+             selectbackground=C['selection_bg'], selectforeground=C['selection_fg'], state='disabled', height=1,
+             exportselection=False)
+        self.transcript.pack(side='left', fill='both', expand=True, padx=(self.px(19), self.px(4)))
+        self._message_tags = set()
+        self._message_menu_anchor = tk.Frame(self.transcript_area, bg=C['bg'], width=1, height=1)
+        self._message_menu_anchor.lower(self.transcript)
+        self.selection_button = FlatButton(self.transcript_area, '引用选中内容', self.open_transcript_selection,
+                                            icon='book', variant='secondary', height=29, font_size=10)
+        self.transcript.bind('<<Selection>>', self._sync_transcript_selection, add='+')
+        self.transcript.bind('<Button-3>', self._transcript_context_menu, add='+')
+        self.transcript.bind('<Shift-F10>', self._transcript_context_menu, add='+')
+        self.chat_code_actions = ChatCodeActions(self.transcript, lambda text: self._copy_transcript_text(text, '代码'))
         from chat_outline import ChatOutline
         from chat_scroll import ChatScroll
         self.chat_scroll = ChatScroll(self.transcript)
         self.chat_outline = ChatOutline(self.transcript, self.chat_scroll.scroll)
         self.transcript.configure(yscrollcommand=self._transcript_scrolled)
         transcript_scroll.configure(command=self.chat_scroll.scroll)
-        self.transcript.tag_configure('user', font=ui_font(self.root, 10, bold=True), foreground=C['accent'], spacing1=22, spacing3=10)
-        self.transcript.tag_configure('assistant', foreground=C.get('secondary', C['muted']), font=ui_font(self.root, 10, bold=True), spacing1=24, spacing3=10)
+        author_font = ui_font(self.root, 9, family=self._reading_family)
+        self.transcript.tag_configure('user', font=author_font, foreground=C['accent'],
+                                      justify='right', rmargin=self.px(8), spacing1=self.px(10), spacing3=self.px(5))
+        self.transcript.tag_configure('user_prompt', rmargin=self.px(8))
+        self.transcript.tag_configure('short_prompt', justify='right')
+        self.transcript.tag_configure('prompt_tint', background=C['prompt_bg'])
+        self.transcript.tag_configure('assistant', foreground=C.get('secondary', C['muted']),
+                                      font=author_font, spacing1=self.px(14), spacing3=self.px(5))
         self.transcript.tag_configure('md_marker', elide=True)
         self.transcript.tag_configure('cjk', wrap='char')
-        self.transcript.tag_configure('md_heading', font=ui_font(self.root, 15, bold=True), spacing1=12, spacing3=6)
-        self.transcript.tag_configure('md_bold', font=ui_font(self.root, 12, bold=True))
-        self.transcript.tag_configure('md_code', font=ui_font(self.root, 11, family='Consolas'), background=C['side'], spacing1=2, spacing3=2)
-        self.transcript.tag_configure('answer_heading', font=ui_font(self.root, 12, bold=True), spacing1=6, spacing3=5)
+        self.transcript.tag_configure('md_heading', font=ui_font(self.root, 14, bold=True, family=self._reading_family),
+                                      spacing1=self.px(8), spacing3=self.px(4))
+        self.transcript.tag_configure('md_bold', font=ui_font(self.root, 11, bold=True, family=self._reading_family))
+        code_font = ui_font(self.root, 10, family=self._code_family)
+        self.transcript.tag_configure('md_code', font=code_font,
+                                      background=C['inline_code_bg'], spacing1=self.px(2), spacing3=self.px(2))
+        self.transcript.tag_configure('md_code_block', font=code_font, background=C['side'],
+                                      lmargin1=self.px(9), lmargin2=self.px(9), rmargin=self.px(9))
+        self.transcript.tag_configure('answer_heading', font=ui_font(self.root, 10, bold=True, family=self._reading_family),
+                                      foreground=C['muted'], spacing1=self.px(4), spacing3=self.px(3))
         self.transcript.tag_configure('search-hit', background=C['selection_bg'], foreground=C['selection_fg'])
         self.transcript.tag_raise('sel')
         self.context_bar = tk.Frame(self.chat_stack, bg=C['bg'])
@@ -562,22 +925,26 @@ class ClientApp(ExistingActions):
         self.preview_attachments_button.pack(side='right')
         self.attachment_label.pack(side='left', fill='x', expand=True)
         from followup_queue_view import FollowupQueueView
-        self.followup_view = FollowupQueueView(self.composer.body, resume=self._resume_followups,
-            edit=self._edit_followup, remove=self._remove_followup, on_layout=self._schedule_composer_size)
+        self.followup_view = FollowupQueueView(self.composer.body, pause=self._pause_followups,
+            resume=self._resume_followups, edit=self._edit_followup, remove=self._remove_followup,
+            move=self._move_followup, on_layout=self._schedule_composer_size)
         self.input_frame = tk.Frame(self.composer.body, bg=C['input'])
         self.input_frame.pack(fill='x')
         self.draft_action_button = FlatButton(self.composer.body, '', self._apply_draft_action,
                                               variant='selected', height=28, font_size=10)
-        self.input = tk.Text(self.input_frame, bg=C['input'], fg=C['text'], font=ui_font(self.root, 12),
+        self.input = tk.Text(self.input_frame, bg=C['input'], fg=C['text'], font=self._reading_font,
             height=2, width=1, wrap='char', bd=0, highlightthickness=0, insertbackground=C['accent'],
             padx=3, pady=7, undo=True)
         self.input.pack(side='left', fill='both', expand=True)
+        from voice_input import ComposerDictation
+
+        self.dictation = ComposerDictation(self)
         self.composer_recall = ComposerRecall(self.input, lambda: self.history,
             blocked=lambda: bool(self.image_path or self.skill_file or getattr(self.root, '_free_ai_popover', None)))
         self.input_scrollbar = ttk.Scrollbar(self.input_frame, command=self.input.yview, orient='vertical')
         self.input.configure(yscrollcommand=self._input_view_changed)
-        self.placeholder = label(self.input, '想聊点什么？', size=12, color=C['muted'], cursor='xterm', anchor='w')
-        self.placeholder.configure(padx=0, pady=0)
+        self.placeholder = label(self.input, '想聊点什么？', color=C['muted'], cursor='xterm', anchor='w')
+        self.placeholder.configure(font=self._reading_font, padx=0, pady=0)
         self.update_placeholder()
         self.placeholder.bind('<Button-1>', lambda e: self.input.focus_set())
         self.input.bind('<<Modified>>', self._draft_text_changed)
@@ -619,20 +986,186 @@ class ClientApp(ExistingActions):
             self.transcript_scroll.pack_forget()
         self.chat_scroll.view_changed(first, last)
         self.chat_outline.view_changed(first, last)
+        self.chat_code_actions.view_changed(first, last)
 
-    def write(self, widget, value, append=False):
+    def _sync_transcript_selection(self, _event=None):
+        selected = self.session_id and self.transcript.tag_ranges('sel') and not (
+            self.busy and self._active_chat_archived)
+        if selected and not self.selection_button.winfo_manager():
+            self.selection_button.place(relx=1, rely=1, x=-self.px(18), y=-self.px(10), anchor='se')
+            self.selection_button.tk.call('raise', str(self.selection_button))
+        elif not selected and self.selection_button.winfo_manager():
+            self.selection_button.place_forget()
+
+    def _transcript_context_menu(self, event):
+        if not shortcut_available(event, self.root) or self._closing or self.current_page != 0:
+            return None
+        transcript = self.transcript
+        pointer = event.type == tk.EventType.ButtonPress
+        point = transcript.index(f'@{event.x},{event.y}' if pointer else 'insert')
+        ranges = transcript.tag_ranges('sel')
+        if ranges and (not pointer or any(transcript.compare(first, '<=', point) and
+                                          transcript.compare(point, '<', last)
+                                          for first, last in zip(ranges[::2], ranges[1::2]))):
+            self.open_transcript_selection()
+            return 'break'
+        line = transcript.dlineinfo(point)
+        if (line is None or pointer and not (line[0] <= event.x < line[0] + line[2]
+                                             and line[1] <= event.y < line[1] + line[3])):
+            return None
+        tag = next((name for name in transcript.tag_names(point) if name.startswith(MESSAGE_BODY_TAG)), None)
+        if tag is None:
+            return None
+        index = int(tag.removeprefix(MESSAGE_BODY_TAG))
+        state = self._saved_message_state(index)
+        if state is None:
+            return None
+        body = transcript.tag_ranges(tag)
+        if len(body) != 2:
+            return None
+        visible_text = transcript.get(*body)
+        if not visible_text.strip():
+            return None
+        span = self.chat_code_actions.range_at(point)
+        code = transcript.get(*span) if span else None
+        self.chat_code_actions.hide()
+
+        x, y = (event.x, event.y) if pointer else (line[0], line[1] + line[3])
+        anchor = self._message_menu_anchor
+        owner = (self.ai_id, self.session_id)
+        anchor.place(x=transcript.winfo_x() + x, y=transcript.winfo_y() + y)
+        self.root.update_idletasks()
+        if owner != (self.ai_id, self.session_id) or self.current_page != 0 or self._closing:
+            anchor.place_forget()
+            return None
+        self._show_conversation_popover(anchor, '消息操作', _saved_message_options,
+                                       build_args=(owner, index, state, visible_text, code), icon='more',
+                                       compact=True, width=288)
+        return 'break'
+
+    def _saved_message_state(self, index):
+        if not self.session_id or not 0 <= index < len(self.history):
+            return None
+        try:
+            state = self.sessions.message_action_state(self.ai_id, self.session_id, index,
+                                                        message_count=len(self.history))
+        except (sqlite3.Error, OSError):
+            logging.exception('Could not read a saved message')
+            self.status.set('暂时无法读取这条消息。')
+            return None
+        message = self.history[index]
+        if state is not None and state[:2] == (message['role'], message['content']):
+            return state
+        return None
+
+    def _run_saved_message_action(self, owner, index, expected, visible_text, action):
+        if self._closing or self.current_page != 0 or owner != (self.ai_id, self.session_id):
+            return
+        current = self._saved_message_state(index)
+        if current is None or current[:2] != expected[:2]:
+            return
+        if action in ('copy', 'copy-code'):
+            self._copy_transcript_text(visible_text, '代码' if action == 'copy-code' else '这条消息')
+        elif action == 'bookmark':
+            self._save_message_bookmark(owner, index, bookmarked=not expected[2])
+        elif action in ('fork', 'edit'):
+            return self._fork_saved_message(owner, index, edit_prompt=action == 'edit')
+
+    def _copy_transcript_text(self, content, label):
+        if self._closing or self.current_page != 0:
+            return False
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+        except tk.TclError:
+            self.status.set(f'无法复制{label}，请重试。')
+            return False
+        self.status.set(f'已复制{label}。')
+        return True
+
+    def open_transcript_selection(self):
+        ranges = self.transcript.tag_ranges('sel')
+        if self._closing or self.current_page != 0 or not self.session_id or not ranges:
+            return
+        first, last = ranges[0], ranges[-1]
+        limit_hint = '选中文本超过 6 KiB，请缩小范围。'
+        if self.transcript.compare(last, '>', f'{first} + {EXCERPT_DRAFT_LIMIT} chars'):
+            self.chat_hint.set(limit_hint)
+            return
+        text = self.transcript.get(first, last).strip('\n')
+        if not text.strip():
+            return
+        title = ' '.join(self._conversation_titles.get(self.session_id, '对话').split()) or '对话'
+        quote = '\n'.join((f'> 对话摘录 · {title}', '>', *('> ' + line for line in text.splitlines())))
+        if len(quote.encode('utf-8')) > EXCERPT_DRAFT_LIMIT:
+            self.chat_hint.set(limit_hint)
+            return
+        owner = (self.ai_id, self.session_id)
+        self._sync_transcript_selection()
+        return self._show_conversation_popover(self.selection_button, '引用选中内容', _transcript_quote_options,
+                                               build_args=(owner, quote), icon='book', compact=True, width=314)
+
+    def _use_transcript_quote(self, owner, quote, *, new_chat=False):
+        if self._closing or self.current_page != 0 or owner != (self.ai_id, self.session_id):
+            return
+        if not new_chat:
+            if not self._active_chat_archived and self.input.cget('state') != 'disabled':
+                self.append_draft_section(quote)
+            return
+        if self.busy or not self.flush_draft():
+            return
+        try:
+            identity = self.sessions.create_excerpt_conversation(*owner, quote)
+        except (sqlite3.Error, OSError, ValueError):
+            logging.exception('Could not create a conversation from selected text')
+            self.chat_hint.set('未能从选中的文字新开对话，请重试。')
+            return
+        if self.load_conversation(identity):
+            self.return_to_chat()
+        else:
+            self.refresh_recent()
+            self.status.set('新对话已保存，可从侧栏打开。')
+        return identity
+
+    def _open_excerpt_source(self):
+        if self.current_page == 0 and not self.busy and not self._closing and self._excerpt_source:
+            self.choose_session(self._excerpt_source)
+
+    def write(self, widget, value, append=False, *, tags=()):
         if widget is not getattr(self, 'transcript', None):
             return super().write(widget, value, append)
-        widget.configure(state='normal')
-        try:
+        with editable_text(widget):
             if not append:
                 self.chat_scroll.reset()
                 self.chat_outline.reset()
+                self.chat_code_actions.hide()
+                if self._message_tags:
+                    widget.tag_delete(SAVED_BODY_TAG, *self._message_tags)
+                    self._message_tags.clear()
+                self._message_menu_anchor.place_forget()
                 widget.delete('1.0', 'end')
-            widget.insert('end', value)
-        finally:
-            widget.configure(state='disabled')
+            widget.insert('end', value, tags)
         self.chat_scroll.changed(content=bool(value))
+
+    def tag_transcript_message(self, index, first, last):
+        tag = MESSAGE_BODY_TAG + str(index)
+        text = self.transcript
+        previous = text.tag_ranges(tag) if tag in self._message_tags else ()
+        for start, end in zip(previous[::2], previous[1::2]):
+            text.tag_remove(SAVED_BODY_TAG, start, end)
+            text.tag_remove(tag, start, end)
+        text.tag_add(tag, first, last)
+        text.tag_add(SAVED_BODY_TAG, first, last)
+        self._message_tags.add(tag)
+
+    def write_user_prompt(self, message, *, message_index=None):
+        tags = ('user_prompt', 'short_prompt') if '\n' not in message and len(message) <= 48 else ('user_prompt',)
+        first = self.transcript.index('end-1c')
+        self.write(self.transcript, message + '\n\n', True, tags=tags)
+        last = 'end-3c'
+        self.transcript.tag_add('prompt_tint', first, last)
+        if message_index is not None:
+            self.tag_transcript_message(message_index, first, last)
 
     def apply_text_layout(self):
         if hasattr(self, 'text_size_choice'):
@@ -647,8 +1180,8 @@ class ClientApp(ExistingActions):
     def _layout_sidebar(self, event=None):
         if event is not None and event.widget is not self.root:
             return
-        preferred = max(self.px(238), self.root.winfo_width() * .19)
-        width = round(min(self.px(302), preferred + max(0, text_scale(self.root) - self.density) * 52))
+        preferred = min(self.px(238), max(self.px(212), self.root.winfo_width() * .155))
+        width = round(preferred + max(0, text_scale(self.root) - self.density) * 52)
         if int(self.sidebar.cget('width')) != width:
             self.sidebar.configure(width=width)
 
@@ -703,7 +1236,7 @@ class ClientApp(ExistingActions):
         logical_lines = int(self.input.index('end-1c').partition('.')[0])
         counted = self.input.count('1.0', 'end-1c', 'update', 'displaylines') if logical_lines < 9 else 8
         displayed = min(9, int(counted or 0) + 1)
-        line_height = ui_font(self.input, 12).metrics('linespace')
+        line_height = self._reading_font.metrics('linespace')
 
         def vertical_pad(widget):
             padding = widget.pack_info()['pady']
@@ -763,6 +1296,14 @@ class ClientApp(ExistingActions):
         page, status = self.current_page, self.status.get()
         if page == 0 and status == self.hint_label.cget('text'):
             status = ''
+        approval = self._pending_approval_card()
+        if approval is not None:
+            status = approval.status.get()
+        showing_approval = bool(self.approval_review_button.winfo_manager())
+        if approval is not None and not showing_approval:
+            self.approval_review_button.pack(side='right')
+        elif approval is None and showing_approval:
+            self.approval_review_button.pack_forget()
         can_stop = page not in (0, 3) and self.busy and self.cancellable
         showing_stop = bool(self.stop_task_button.winfo_manager())
         if can_stop and not showing_stop:
@@ -772,11 +1313,27 @@ class ClientApp(ExistingActions):
         if self.footer_notice.cget('text') != status:
             self.footer_notice.configure(text=status)
         showing_footer = bool(self.footer.winfo_manager())
-        show_footer = page != 3 and bool(status or can_stop)
+        show_footer = approval is not None or page != 3 and bool(status or can_stop)
         if not show_footer and showing_footer:
             self.footer.pack_forget()
         elif show_footer and not showing_footer:
             self.footer.pack(side='bottom', fill='x', padx=self.px(24), pady=(self.px(2), self.px(7)), before=self.host)
+
+    def _pending_approval_card(self):
+        card = getattr(getattr(self, 'project', None), 'active', None)
+        if (self.busy and card is not None and card.identity == self.session_id and card.request
+                and not card.request['ready'].is_set() and not self.generation_cancel.is_set()):
+            return card
+        return None
+
+    def _review_pending_approval(self):
+        card = self._pending_approval_card()
+        if card is None:
+            return
+        if self.current_page != 0:
+            self.select_page(0)
+        self.chat_scroll.jump_to_latest()
+        card.arguments.focus_set()
 
     def _sync_send_button(self):
         draft = self.input.get('1.0', 'end-1c')
@@ -797,7 +1354,8 @@ class ClientApp(ExistingActions):
                 from answer_review import brief_reply
 
                 direct = bool(clock_query_kind(message) or parse_correction(message) or brief_reply(message))
-            if (message or (not project_mode and skill == 'csv_summary' and self.skill_file)) and (
+            attachment_ready = not project_mode and (self.image_path or (skill == 'csv_summary' and self.skill_file))
+            if (message or attachment_ready) and (
                     self._model_available or direct or media_request is not None):
                 state = 'normal'
         if (self.send_button.cget('icon'), self.send_button.cget('state')) != (icon, state):
@@ -808,6 +1366,8 @@ class ClientApp(ExistingActions):
             action = ('排队发送', 'clock')
         elif message and self._draft_continue_source():
             action = ('带上补充继续', 'play')
+        elif message and self._can_plan_draft():
+            action = ('先拟方案', 'checklist')
         else:
             action = None
         button = self.draft_action_button
@@ -835,10 +1395,13 @@ class ClientApp(ExistingActions):
                 and not (self.image_path or self.skill_file))
 
     def _can_queue_followup(self):
-        return (self.cancellable and not self.generation_cancel.is_set()
-                and len(self._followups) < FOLLOWUP_LIMIT and self._can_send_followup()
-                and self._conversation_task_running()
+        return (len(self._followups) < FOLLOWUP_LIMIT and self._can_arm_followups()
                 and self._draft_media_request(self.input.get('1.0', 'end-1c')) is None)
+
+    def _can_arm_followups(self):
+        return (self.cancellable and not self.generation_cancel.is_set() and self._can_send_followup()
+                and self._conversation_task_running()
+                and not getattr(self.project.active, 'plan_only', False))
 
     def _conversation_task_running(self):
         return (self.busy and self.session_id is not None and
@@ -850,8 +1413,13 @@ class ClientApp(ExistingActions):
         show = bool(self._followups)
         if show:
             active = self._armed_followups is not None
-            view.refresh(self._followups, active=active, maximum_rows=2,
-                         can_resume=not active and not self.busy and self._can_send_followup())
+            resume_text = ''
+            if not active:
+                if self.busy and self._can_arm_followups():
+                    resume_text = '恢复排队'
+                elif not self.busy and self._can_send_followup():
+                    resume_text = '继续发送'
+            view.refresh(self._followups, active=active, resume_text=resume_text, maximum_rows=2)
         if show != bool(view.winfo_manager()):
             if show:
                 view.pack(fill='x', before=self.draft_action_button if self.draft_action_button.winfo_manager()
@@ -883,6 +1451,16 @@ class ClientApp(ExistingActions):
         self._followup_editor = edit_followup(self.root, original, save, anchor=self.followup_view)
         return self._followup_editor
 
+    def _move_followup(self, followup_id, target_id=None, *, after=False):
+        try:
+            self._followups = self.sessions.move_followup(self.session_id, followup_id, target_id,
+                                                           after=after, agent_id=self.ai_id)
+        except (sqlite3.Error, OSError, ValueError):
+            self.chat_hint.set('未能调整发送顺序，请重试。')
+            return False
+        self._sync_send_button()
+        return True
+
     def _remove_followup(self, followup_id):
         try:
             self.sessions.remove_followup(self.session_id, followup_id, agent_id=self.ai_id)
@@ -897,11 +1475,20 @@ class ClientApp(ExistingActions):
         if not self._followups:
             self._armed_followups = None
 
+    def _pause_followups(self):
+        self._armed_followups = None
+        self._sync_followup_view()
+
     def _resume_followups(self):
-        if not self._followups or self.busy or not self._can_send_followup():
+        if not self._followups or not self._can_send_followup():
+            return
+        if self.busy and not self._can_arm_followups():
             return
         self._armed_followups = self._followup_context()
-        self._send_queued_followup(succeeded=True)
+        if self.busy:
+            self._sync_followup_view()
+        else:
+            self._send_queued_followup(succeeded=True)
 
     def _draft_continue_source(self):
         if (self.busy or not self._model_available or self.skill.get() != 'general' or self.tool_mode.get()
@@ -917,6 +1504,11 @@ class ClientApp(ExistingActions):
         if self.project.enabled.get() and folder and os.path.normcase(os.path.abspath(folder)) == os.path.normcase(card.workspace):
             return card
         return None
+
+    def _can_plan_draft(self):
+        return (not self.busy and self._model_available and not self._active_chat_archived
+                and hasattr(self, 'project') and self.project.enabled.get() and bool(self.project.workspace.get().strip())
+                and not (self.image_path or self.skill_file))
 
     def _apply_draft_action(self):
         draft = self.input.get('1.0', 'end-1c')
@@ -939,6 +1531,8 @@ class ClientApp(ExistingActions):
         card = self._draft_continue_source()
         if card is not None:
             self.project.resume(card)
+        elif self._can_plan_draft():
+            self.project.send(plan_only=True)
 
     def _send_queued_followup(self, *, succeeded):
         if self.busy or not self._followups or self._armed_followups is None:
@@ -1030,20 +1624,19 @@ class ClientApp(ExistingActions):
         open_drawer = self._project_drawer_requested if project_mode else self._show_conversation_details
         self._project_drawer = bool(show_details and not memory_open and not wide and open_drawer)
         aside = (0 if self._memory_drawer else memory_width) if memory_open else (
-            round(264 * scale) if show_details and wide else 0)
+            round(282 * scale) if show_details and wide else 0)
         available = page_width - aside
-        cap = round(self.px(960 if self.history else 920) * min(scale / self.density, 1.1))
-        preferred = cap
-        width = max(1, min(preferred, available - self.px(64 if available >= self.px(900) else 32)))
+        cap = round(self.px(780 if self.history else 920) * min(scale / self.density, 1.1))
+        width = max(1, min(cap, available - self.px(64 if available >= self.px(900) else 32)))
         if memory_open:
             self.project_summary.place_forget()
             if not self._memory_drawer:
                 self.memories.frame.place(relx=1, x=self._aside_x(self.memories.frame), y=8, anchor='ne', width=aside - 10,
                                           height=0, relheight=.97)
         elif aside:
-            self.project_summary.place(relx=1, x=self._aside_x(self.project_summary), y=14, anchor='ne', width=aside - 8,
-                                       height=min(max(80, self.pages[0].winfo_height() - 28),
-                                                  self.summary_content.winfo_reqheight() + self.px(40)))
+            self.project_summary.place(relx=1, x=self._aside_x(self.project_summary), y=self.px(8), anchor='ne',
+                                       width=aside - self.px(12),
+                                       height=self._project_summary_height())
         else:
             self.project_summary.place_forget()
         if hasattr(self, 'memories') and not memory_open:
@@ -1056,13 +1649,16 @@ class ClientApp(ExistingActions):
             height = min(page_height - 16, max(1, self.chat_stack.winfo_reqheight()))
             y = max(8, round((page_height - height) * .48))
         self.chat_stack.place(x=max(12, (available - width) // 2), y=y, width=width, height=height, relheight=0)
+        inset = min(self.px(132), width // 5)
+        if str(inset) != str(self.transcript.tag_cget('user_prompt', 'lmargin1')):
+            self.transcript.tag_configure('user_prompt', lmargin1=inset, lmargin2=inset)
         self.hint_label.configure(wraplength=width - 24)
         self.hero_title.configure(wraplength=max(200, width - 32))
         self.placeholder.configure(wraplength=max(180, width - 50))
         self.attachment_label.configure(wraplength=max(80, width - 140))
         if self.history:
             self.hero.pack_forget()
-            self.transcript_area.pack(fill='both', expand=True, before=composer_top, pady=(0, 16))
+            self.transcript_area.pack(fill='both', expand=True, before=composer_top, pady=(0, self.px(12)))
         else:
             self.transcript_area.pack_forget()
             if self._memory_drawer or self._project_drawer:
@@ -1072,7 +1668,7 @@ class ClientApp(ExistingActions):
         if self._memory_drawer:
             self._place_memory_drawer()
         elif self._project_drawer:
-            self._place_chat_drawer(self.project_summary, round(260 * scale))
+            self._place_chat_drawer(self.project_summary, round(282 * scale))
         variant = 'selected' if self.project_summary.winfo_manager() else 'ghost'
         if self.details_button.variant != variant:
             self.details_button.configure(variant=variant)
@@ -1084,14 +1680,17 @@ class ClientApp(ExistingActions):
     def _place_chat_drawer(self, frame, preferred_width):
         page = self.pages[0]
         width = min(preferred_width, max(160, page.winfo_width() - 24))
-        controls = self.context_bar if self.context_bar.winfo_manager() else self.composer
-        controls_top = controls.winfo_rooty() - page.winfo_rooty()
-        height = max(1, controls_top - 14)
+        height = self._project_summary_height() if frame is self.project_summary else self._chat_drawer_height()
         frame.place(relx=1, x=self._aside_x(frame), y=8, anchor='ne', width=width, height=height, relheight=0)
         frame.lift()
 
+    def _chat_drawer_height(self):
+        page = self.pages[0]
+        controls = self.context_bar if self.context_bar.winfo_manager() else self.composer
+        return max(1, controls.winfo_rooty() - page.winfo_rooty() - 14)
+
     def _aside_x(self, frame):
-        margin = 14 if frame is self.project_summary and not self._project_drawer else 10
+        margin = self.px(16) if frame is self.project_summary and not self._project_drawer else 10
         return getattr(frame, '_entry_offset', 0) - margin
 
     def animate_chat_panel(self, frame):
@@ -1241,22 +1840,28 @@ class ClientApp(ExistingActions):
             self.invalidate_session_details()
             self.refresh_project_summary()
 
-    def show_sidebar_preview(self, path, name, *, receipt=None):
+    def show_sidebar_preview(self, path, name, *, receipt=None, workspace=None, action=None):
+        self._sidebar_project_workspace = os.path.normcase(workspace) if workspace else None
+        self._sidebar_check_record = None
+        forget = None
+        if receipt is None and workspace is None and any(os.path.normcase(path) == os.path.normcase(item)
+                                                         for item in self._sidebar_paths(self.session_id)):
+            forget = lambda: self._forget_sidebar_path(path)
+        self._show_sidebar_preview_widget()
+        self._sidebar_preview.open(path, name, receipt, forget=forget, workspace=workspace, action=action)
+
+    def _show_sidebar_preview_widget(self):
         self._close_active_popover()
         self._open_session_details()
         if not hasattr(self, '_sidebar_preview'):
             self._build_project_summary()
         self.refresh_project_summary()
-        forget = None
-        if receipt is None and any(os.path.normcase(path) == os.path.normcase(item)
-                                   for item in self._sidebar_paths(self.session_id)):
-            forget = lambda: self._forget_sidebar_path(path)
         self._summary_list.grid_remove()
         self._sidebar_preview.grid()
-        self._sidebar_preview.open(path, name, receipt, forget=forget)
         self.summary_scroll.canvas.yview_moveto(0)
 
     def _close_sidebar_preview(self):
+        self._sidebar_project_workspace = self._sidebar_check_record = None
         if hasattr(self, '_sidebar_preview') and self._sidebar_preview.active is not None:
             self._sidebar_preview.clear()
             self._sidebar_preview.grid_remove()
@@ -1277,6 +1882,14 @@ class ClientApp(ExistingActions):
         if not hasattr(self, 'project'):
             return
         mode = self.project.enabled.get()
+        workspace = self.project.workspace.get() if mode else ''
+        workspace_key = os.path.normcase(workspace)
+        if self._sidebar_project_workspace is not None and self._sidebar_project_workspace != workspace_key:
+            self._close_sidebar_preview()
+        if self._sidebar_check_record is not None:
+            card, key, record = self._sidebar_check_record
+            if card.identity != self.session_id or (card.result or {}).get(key) is not record:
+                self._close_sidebar_preview()
         groups = self._session_detail_groups()
         has_details = self._show_empty_details or any(groups.values())
         layout_state = (mode, self._show_conversation_details and has_details)
@@ -1290,16 +1903,13 @@ class ClientApp(ExistingActions):
             return
         if not hasattr(self, '_summary_fields'):
             self._build_project_summary()
-        self._detail_sections.refresh(groups, self.session_id)
         if mode or has_details:
             if not self._detail_sections.winfo_manager():
                 self._detail_sections.grid()
         elif self._detail_sections.winfo_manager():
             self._detail_sections.grid_remove()
 
-        workspace = self.project.workspace.get() if mode else ''
         candidate = self.project.active
-        workspace_key = os.path.normcase(workspace)
 
         def same_workspace(card):
             return workspace_key and not card.assistant and os.path.normcase(card.workspace) == workspace_key
@@ -1307,6 +1917,7 @@ class ClientApp(ExistingActions):
         latest = candidate if candidate is not None and same_workspace(candidate) else next(
             (card for card in reversed(self.project.cards) if same_workspace(card)), None)
         self._summary_task = latest
+        self._sync_delivery_export_button()
         result = (latest.result or {}) if latest else {}
         state = result.get('task_state') or {}
         plan = state.get('plan') or []
@@ -1318,30 +1929,29 @@ class ClientApp(ExistingActions):
         snapshot = result.get('snapshot') or {}
         files = snapshot.get('files', []) if snapshot.get('status') in ('ready', 'partial') else list(
             dict.fromkeys(row['path'] for row in result.get('changes', [])))
-        paths = '\n'.join(files[:8])
-        if len(files) > 8:
-            paths += f'\n另有 {len(files) - 8} 个文件'
+        changes = ()
+        if files and result.get('snapshot_dir') and snapshot.get('status') in ('ready', 'partial'):
+            changes = self._project_change_rows(latest, snapshot)
+        notice = []
         if snapshot.get('status') == 'partial':
-            paths = (paths + '\n' if paths else '') + '快照只覆盖部分文件'
+            notice.append('快照只覆盖部分文件')
         if latest and '[已撤回文件修改]' in latest.activity:
-            paths = (paths + '\n' if paths else '') + '已执行撤回'
-        checks = []
-        check_labels = {'passed': '已通过', 'failed': '未通过', 'stopped': '已停止',
-                        'timeout': '超时', 'error': '未能执行', 'stale': '需重新运行', 'blocked': '尚未执行'}
-        for key, name in (('acceptance', '手动检查'), ('fixed_check', '固定检查')):
-            check = result.get(key)
-            if check:
-                outcome = 'stale' if check.get('stale') else check.get('status')
-                checks.append(f'{name} · {check_labels.get(outcome, "尚未确认")}')
-        if latest and not checks:
-            verification = latest.verification_summary(state)
-            if verification:
-                checks.append(verification)
+            notice.append('已撤回部分或全部改动')
+        paths = ''
+        if not changes:
+            paths = '\n'.join(files[:8])
+            if len(files) > 8:
+                paths += f'\n另有 {len(files) - 8} 个文件'
+            paths = '\n'.join(filter(None, (paths, *notice)))
+        checks = _project_check_rows(result, latest.assistant_index) if latest and not latest.plan_only else ()
+        self._detail_sections.refresh({**groups, 'changes': changes, 'checks': checks}, self.session_id,
+                                     change_notice=' · '.join(notice) if changes else '')
+        verification = latest.verification_summary(state) if latest and not latest.plan_only and not checks else ''
         values = (
             ((Path(workspace).name or workspace) if workspace else '尚未选择文件夹') if mode else '',
             (latest.status.get() if latest else '尚未开始项目任务') if mode else '',
             progress,
-            '\n'.join(checks),
+            verification,
             paths,
         )
         projection = (values, bool(workspace), latest is not None)
@@ -1368,22 +1978,30 @@ class ClientApp(ExistingActions):
         holder.grid(row=0, column=0, sticky='ew')
         holder.columnconfigure(0, weight=1)
         self._summary_fields = []
-        for row, title in ((0, '当前项目'), (2, '执行状态'), (4, '计划'), (5, '检查结果'), (6, '本轮记录的改动')):
+        headings = []
+        for row, title in enumerate(('当前项目', '执行状态', '计划', '检查结果', '本轮改动')):
             section = tk.Frame(holder, bg=C['surface'])
-            section.grid(row=row, column=0, sticky='ew', pady=(self.px(8), self.px(2)))
-            label(section, title, size=10, color=C['muted']).pack(anchor='w', pady=(0, self.px(4)))
-            detail = label(section, size=10, wraplength=self.px(154), justify='left', anchor='w')
-            detail.pack(fill='x')
+            section.grid(row=row, column=0, sticky='ew', pady=(0, self.px(8)))
+            heading = tk.Frame(section, bg=C['surface'])
+            heading.pack(fill='x')
+            heading.columnconfigure(0, weight=1)
+            label(heading, title, size=10, bold=True, anchor='w', color=C['muted']).grid(row=0, column=0, sticky='ew')
+            detail = label(section, size=11 if row == 0 else 10, bold=row == 0,
+                           wraplength=self.px(154), justify='left', anchor='w')
+            detail.pack(fill='x', pady=(self.px(2), 0))
             detail.bind('<Configure>', lambda event: event.widget.configure(wraplength=max(1, event.width)))
             self._summary_fields.append((section, detail))
+            headings.append(heading)
 
-        self._summary_folder_button = FlatButton(holder, '打开文件夹',
+        self._summary_folder_button = FlatButton(headings[0], '打开文件夹',
             lambda: self.open_project_folder(self.project.workspace.get()),
-            icon='external_link', icon_side='right', variant='ghost', height=30, font_size=10)
-        self._summary_folder_button.grid(row=1, column=0, sticky='w')
-        self._summary_jump_button = FlatButton(holder, '定位任务', self._jump_to_project_card,
-            icon='chevron_right', icon_side='right', variant='ghost', height=30, font_size=10)
-        self._summary_jump_button.grid(row=3, column=0, sticky='w')
+            icon='external_link', icon_side='right', variant='ghost', height=26, font_size=9)
+        self._summary_folder_button.grid(row=0, column=1, sticky='e')
+        self._summary_jump_button = FlatButton(headings[1], '定位任务', self._jump_to_project_card,
+            icon='chevron_right', icon_side='right', variant='ghost', height=26, font_size=9)
+        self._summary_jump_button.grid(row=0, column=1, sticky='e')
+        self._summary_export_button = FlatButton(self._summary_fields[1][0], '导出交付记录',
+            self.export_project_delivery, icon='download', variant='ghost', height=28, font_size=10)
         self.summary_content.bind('<Configure>', self._fit_project_summary, add='+')
         self.summary_scroll.bind_wheel(holder)
         from session_details_view import SessionDetailsSections
@@ -1392,20 +2010,47 @@ class ClientApp(ExistingActions):
         self._detail_sections = SessionDetailsSections(holder, self._open_session_detail,
                                                         self.summary_scroll.bind_wheel, self._fit_project_summary,
                                                         add_files=self.add_sidebar_files)
-        self._detail_sections.grid(row=7, column=0, sticky='ew')
+        self._detail_sections.grid(row=len(self._summary_fields), column=0, sticky='ew')
         self._detail_sections.grid_remove()
         self._sidebar_preview = SidebarFilePreview(self.summary_content, self, self._close_sidebar_preview)
         self._sidebar_preview.grid(row=1, column=0, sticky='ew')
         self._sidebar_preview.grid_remove()
         self.summary_scroll.bind_wheel(self._sidebar_preview)
 
-    def _fit_project_summary(self, _event=None):
-        if not self.project_summary.winfo_manager() or self._project_drawer:
+    def _delivery_export_card(self):
+        card = getattr(self, '_summary_task', None)
+        if (card is None or self.busy or self._closing or self.current_page != 0
+                or card not in self.project.cards or card.identity != self.session_id
+                or card.assistant or card.plan_only or not self.project.enabled.get()
+                or os.path.normcase(card.workspace) != os.path.normcase(self.project.workspace.get())):
+            return None
+        from project_chat import ACTIVE_STATES
+        from project_delivery_export import has_delivery_evidence
+
+        result = card.result or {}
+        return card if result.get('status') not in ACTIVE_STATES and has_delivery_evidence(result) else None
+
+    def _sync_delivery_export_button(self):
+        button = getattr(self, '_summary_export_button', None)
+        if button is None:
             return
-        height = min(max(80, self.pages[0].winfo_height() - 28),
-                     self.summary_content.winfo_reqheight() + self.px(40))
+        visible = bool(button.winfo_manager())
+        if self._delivery_export_card() is not None:
+            if not visible:
+                button.pack(anchor='w', pady=(self.px(4), 0))
+        elif visible:
+            button.pack_forget()
+
+    def _fit_project_summary(self, _event=None):
+        if not self.project_summary.winfo_manager():
+            return
+        height = self._project_summary_height()
         if str(height) != self.project_summary.place_info().get('height'):
             self.project_summary.place_configure(height=height)
+
+    def _project_summary_height(self):
+        limit = self._chat_drawer_height() if self._project_drawer else max(80, self.pages[0].winfo_height() - self.px(20))
+        return min(limit, self.summary_content.winfo_reqheight() + self.px(24))
 
     def _jump_to_project_card(self, card=None):
         card = self._summary_task if card is None else card
@@ -1414,8 +2059,133 @@ class ClientApp(ExistingActions):
                 self.select_page(0)
             self.chat_scroll.scroll(str(card.frame))
 
+    def _project_change_rows(self, card, snapshot):
+        turn = card.identity, card.assistant_index
+        previous_turn, previous_snapshot, rows = self._summary_changes
+        if turn == previous_turn and snapshot is previous_snapshot:
+            return rows
+        line_counts = snapshot.get('line_counts')
+        line_counts = line_counts if isinstance(line_counts, list) else []
+        rows = []
+        for index, path in enumerate(snapshot['files']):
+            file = Path(path)
+            details = [file.parent.as_posix()] if file.parent != Path('.') else []
+            count = line_counts[index] if index < len(line_counts) else None
+            if isinstance(count, list) and len(count) == 2 and all(type(n) is int and n >= 0 for n in count):
+                details.append(f'+{count[0]}  −{count[1]}')
+            rows.append({'title': file.name, 'description': ' · '.join(details), 'path': path,
+                         'turn': card.assistant_index})
+        rows = tuple(rows)
+        self._summary_changes = turn, snapshot, rows
+        return rows
+
+    def _open_project_sidebar_detail(self, group, row):
+        card = self._summary_task
+        if (card is None or card not in self.project.cards or card.identity != self.session_id
+                or card.assistant_index != row['turn'] or not self.project.enabled.get()
+                or os.path.normcase(card.workspace) != os.path.normcase(self.project.workspace.get())):
+            return
+        result = card.result or {}
+        if group == 'changes':
+            snapshot = result.get('snapshot') or {}
+            path, snapshot_dir = row['path'], result.get('snapshot_dir')
+            if (not snapshot_dir or snapshot.get('status') not in ('ready', 'partial')
+                    or path not in snapshot.get('files', ())):
+                return
+            agent_id = self.ai_id
+
+            def reference(diff, first, stop):
+                if (self.current_page != 0 or self._closing or self._active_chat_archived
+                        or self.ai_id != agent_id or self.session_id != card.identity or card not in self.project.cards
+                        or not self.project.enabled.get() or self.input.cget('state') == 'disabled'
+                        or os.path.normcase(self.project.workspace.get()) != os.path.normcase(card.workspace)
+                        or (card.result or {}).get('snapshot_dir') != snapshot_dir):
+                    return
+                from agent_review import format_diff_reference
+
+                try:
+                    text = format_diff_reference(path, diff, first, stop)
+                except ValueError as exc:
+                    self.chat_hint.set(str(exc))
+                    return
+                self.append_draft_section(text)
+
+            self._show_sidebar_preview_widget()
+            self._sidebar_check_record = None
+            self._sidebar_preview.open_change(path, path, workspace=card.workspace, snapshot_dir=snapshot_dir,
+                                              on_reference=None if self._active_chat_archived else reference)
+        else:
+            check = result.get(row['key'])
+            if not check:
+                return
+            self._show_sidebar_preview_widget()
+            record = self._sidebar_check_record = card, row['key'], check
+            self._render_sidebar_check(row['title'], record)
+        self._sidebar_project_workspace = os.path.normcase(card.workspace)
+
+    def _task_experience(self, card):
+        if card.assistant_index is None:
+            return None
+        try:
+            source = self.sessions.project_experience_source(card.identity, card.assistant_index, self.ai_id)
+            return self.personal_memory.project_experience(agent_id=self.ai_id, workspace=card.workspace,
+                                                           session_id=card.identity, reply_id=source['reply_id'])
+        except (OSError, sqlite3.Error, ValueError):
+            return None
+
+    def _render_sidebar_check(self, title, record, experience=None):
+        from project_experience import passed_check
+        from project_verification import format_verification_details
+
+        card, _, check = record
+        action = None
+        if check.get('status') == 'failed' and not self._active_chat_archived:
+            action = ('带入修复草稿', 'edit', lambda: self._draft_check_repair(record))
+        elif check.get('status') == 'passed':
+            experience = experience or self._task_experience(card)
+            if experience:
+                action = ('查看任务经验', 'memory', lambda: self._open_check_experience(record, experience['id']))
+            elif card.assistant_index is not None and not self._active_chat_archived:
+                canonical = passed_check(card.result)
+                if canonical is check or _same_project_check(canonical, check):
+                    action = ('记为经验', 'memory', lambda: self._save_check_experience(title, record))
+        self._sidebar_preview.open_record(title, format_verification_details(check), action=action)
+
+    def _is_current_sidebar_check(self, record):
+        card, key, check = record
+        return (self._sidebar_check_record is record and card in self.project.cards and card.identity == self.session_id
+                and self.project.enabled.get() and os.path.normcase(card.workspace) == os.path.normcase(
+                    self.project.workspace.get()) and (card.result or {}).get(key) is check)
+
+    def _save_check_experience(self, title, record):
+        if not self._is_current_sidebar_check(record) or self._active_chat_archived:
+            return
+        experience = self.project.save_experience(record[0])
+        if experience and self._is_current_sidebar_check(record):
+            self._render_sidebar_check(title, record, experience)
+
+    def _open_check_experience(self, record, memory_id):
+        if self._is_current_sidebar_check(record):
+            self._close_sidebar_preview()
+            self.memories.show_experiences(memory_id=memory_id)
+
+    def _draft_check_repair(self, record):
+        if (not self._is_current_sidebar_check(record) or self._active_chat_archived
+                or record[2].get('status') != 'failed'):
+            return
+        from project_verification import format_verification_context
+
+        evidence = format_verification_context(record[2])
+        request = ('请根据这次项目检查的报错排查问题。先核对当前代码与测试，修复确认的原因，然后验证修复。'
+                   '\n\n检查记录\n' + evidence)
+        self._close_sidebar_preview()
+        if self.append_draft_section(request):
+            self.status.set('修复请求已带入草稿，可编辑后发送。')
+
     def _open_session_detail(self, group, row, anchor):
-        if group == 'files':
+        if group in ('changes', 'checks'):
+            self._open_project_sidebar_detail(group, row)
+        elif group == 'files':
             self.show_sidebar_preview(row['path'], row['title'])
         elif group == 'sources':
             import webbrowser
@@ -1475,10 +2245,12 @@ class ClientApp(ExistingActions):
                     self.input.edit_separator()
                 return 'break'
             return None
-        if self.busy:
-            self.chat_hint.set(BUSY_DRAFT_HINT)
-        else:
+        if not self.busy:
             self.send_chat()
+        elif self._can_queue_followup():
+            self._apply_draft_action()
+        else:
+            self.chat_hint.set(BUSY_DRAFT_HINT)
         return 'break'
 
     def _draft_text_changed(self, _event=None):
@@ -1524,9 +2296,19 @@ class ClientApp(ExistingActions):
         self.update_placeholder()
         self._schedule_composer_size()
 
+    def append_draft_section(self, text):
+        draft = self.input.get('1.0', 'end-1c')
+        if text not in draft:
+            self.input.insert('end-1c', ('\n\n' if draft.strip() else '') + text)
+            self.input.mark_set('insert', 'end-1c')
+            self.input.see('insert')
+        self.input.focus_set()
+        return self.flush_draft()
+
     def _refresh_draft_attachments(self, *, refresh_sidebar=True):
         names = []
-        for title, path in (('图片', self.image_path), ('CSV', self.skill_file)):
+        media = '视频' if is_video_path(self.image_path) else '图片'
+        for title, path in ((media, self.image_path), ('CSV', self.skill_file)):
             if path:
                 name = Path(path).name
                 names.append(f'{title}：{name[:32] + "…" if len(name) > 32 else name}')
@@ -1548,8 +2330,8 @@ class ClientApp(ExistingActions):
         text, self.image_path, self.skill_file, skill_id = draft
         if skill_id is None and self.skill.get() == 'csv_summary' and not self.skill_file:
             skill_id = 'general'
-        if skill_id in {entry['id'] for entry in skill_catalog()}:
-            self.skill.set(skill_id)
+        if skill_id is not None:
+            self.skill.set(skill_id if skill_id in {entry['id'] for entry in skill_catalog()} else 'general')
         self.draft_session_id = identity
         self.draft_ai_id = self.ai_id
         self._replace_draft_text(text)
@@ -1609,13 +2391,127 @@ class ClientApp(ExistingActions):
     def attachment_menu(self):
         return self._show_conversation_popover(self.add_button, '附件与媒体', attachment_options, icon='plus')
 
-    def choose_attachment(self, *, office_only=False):
+    def _project_experience_draft_scope(self):
+        if (self.busy or self._closing or self.current_page != 0 or self._active_chat_archived
+                or not self.project.enabled.get()):
+            return None
+        if folder := self.project.workspace.get().strip():
+            return self.ai_id, self.session_id, folder
+        return None
+
+    def open_project_experiences(self):
+        scope = self._project_experience_draft_scope()
+        if scope is None:
+            return
+        from experience_plugin import ProjectExperiencePicker, project_experience_reference
+        from shared_experience import experience_source
+
+        agent_id, _, workspace = scope
+
+        def load_reference(memory_id):
+            try:
+                row = self.personal_memory.get(memory_id)
+                text = project_experience_reference(row, agent_id=agent_id, workspace=workspace)
+                return text, experience_source(row) if text else None
+            except (OSError, sqlite3.Error, ValueError):
+                return '', None
+
+        def preview(row):
+            if scope != self._project_experience_draft_scope():
+                return
+            memory_id = row['id']
+            text, source = load_reference(memory_id)
+            if not text or source is None:
+                self.status.set('这条项目经验已不可引用。')
+                return
+            source_session, source_reply = source['session'], int(source['reply'])
+
+            def insert():
+                if scope != self._project_experience_draft_scope():
+                    return
+                updated, current_source = load_reference(memory_id)
+                if (not current_source or updated != text
+                        or (current_source['session'], current_source['reply']) != (source_session, source['reply'])):
+                    self.status.set('这条经验已变化，请重新选择并预览。')
+                    return
+                if self.append_draft_section(text):
+                    self.status.set('经验已加入当前草稿。')
+
+            def open_original():
+                if scope == self._project_experience_draft_scope():
+                    self.memories.open_source_reference(source_session, source_reply, notice=self.status)
+
+            try:
+                has_source = (self.sessions.session_agent(source_session) == agent_id
+                              and self.sessions.assistant_message_index(source_session, source_reply) is not None)
+            except (OSError, sqlite3.Error, ValueError, OverflowError):
+                has_source = False
+            self._conversation_popover[2].destroy()
+            panel = ConversationExcerptPopover(self.root, text, insert, open_source=open_original if has_source else None)
+            self._conversation_popover = (self.add_button, None, panel)
+            panel.open(self.add_button)
+            return panel
+
+        self._close_active_popover()
+        if previous := getattr(self, '_conversation_popover', None):
+            previous[2].destroy()
+        panel = ProjectExperiencePicker(self.root, self.personal_memory, agent_id, workspace, preview)
+        self._conversation_popover = (self.add_button, None, panel)
+        panel.open(self.add_button)
+        return panel
+
+    def open_conversation_reference(self):
+        if self.busy or self._closing or self.current_page != 0:
+            return
+        agent_id, current_session = owner = (self.ai_id, self.session_id)
+
+        def can_use_draft():
+            return (not self.busy and not self._closing and self.current_page == 0
+                    and owner == (self.ai_id, self.session_id))
+
+        def preview(source, message_id, query):
+            if not can_use_draft():
+                return
+            try:
+                excerpt = self.sessions.conversation_excerpt(agent_id, source, message_id=message_id,
+                                                              exclude_session_id=current_session, query=query)
+            except (sqlite3.Error, OSError, ValueError):
+                logging.exception('Could not load the conversation excerpt')
+                self.chat_hint.set('暂时无法读取这段对话。')
+                return
+            text = ''
+            if excerpt:
+                title, messages = excerpt
+                title = ' '.join(title.split()) or '旧对话'
+                lines = [f'> 对话引用 · {title}', '> 以下是旧对话摘录，仅供本轮参考。']
+                for message in messages:
+                    lines.extend(('>', '> 你' if message['role'] == 'user' else '> AI'))
+                    lines.extend('> ' + line if line else '>' for line in message['content'].strip().splitlines())
+                text = '\n'.join(lines)
+
+            def insert():
+                if can_use_draft():
+                    self.fill_prompt(text)
+
+            self._conversation_popover[2].destroy()
+            panel = ConversationExcerptPopover(self.root, text, insert)
+            self._conversation_popover = (self.add_button, None, panel)
+            panel.open(self.add_button)
+            return panel
+
+        return self._show_conversation_search(self.add_button, reference=preview)
+
+    def choose_attachment(self, *, office_only=False, image_only=False):
         if self.busy:
             return
-        from attachment_preview import ALL_FILE_FILTER, FILE_FILTERS, OFFICE_FILE_FILTER
+        from attachment_preview import ALL_FILE_FILTER, FILE_FILTERS, IMAGE_FILE_FILTER, OFFICE_FILE_FILTER
 
-        filters = [OFFICE_FILE_FILTER, ALL_FILE_FILTER] if office_only else FILE_FILTERS
-        selected = filedialog.askopenfilename(parent=self.root, title='选择要预览的文件', filetypes=filters)
+        if image_only:
+            filters = [IMAGE_FILE_FILTER]
+        else:
+            filters = [OFFICE_FILE_FILTER, ALL_FILE_FILTER] if office_only else FILE_FILTERS
+        selected = filedialog.askopenfilename(parent=self.root, filetypes=filters,
+                                             title='选择要识别的图片' if image_only else '选择要预览的文件')
         if not selected:
             return
         path = Path(selected)
@@ -1631,8 +2527,28 @@ class ClientApp(ExistingActions):
         self.select_page(0)
         self.root.after_idle(show_preview)
 
+    def choose_image(self):
+        return self.choose_attachment(image_only=True)
+
+    def _image_model_problem(self, api_client=None):
+        if self.backend == 'api':
+            if api_client is None:
+                from remote_api import api_supports_vision
+
+                profile = self.api_settings.public()
+                supported = api_supports_vision(profile['base_url'], profile['model'])
+            else:
+                supported = getattr(api_client, 'supports_vision', False) is True
+            return '' if supported else '请将 API 模型切换为 DeepSeek Flash，或选用本地看图模型。'
+        if not self.manager.catalog.get(self.selected_model, {}).get('supports_vision'):
+            return '请在输入框旁选择 Qwen3.5 4B，或连接 DeepSeek Flash API。'
+        if not self.manager.ready('vision'):
+            return '请到「模型与扩展 → 扩展能力」下载「看图与截图问答」。'
+        return ''
+
     def preview_draft_attachments(self):
-        files = tuple((name, Path(path)) for name, path in (('图片', self.image_path), ('CSV', self.skill_file)) if path)
+        media = '视频' if is_video_path(self.image_path) else '图片'
+        files = tuple((name, Path(path)) for name, path in ((media, self.image_path), ('CSV', self.skill_file)) if path)
         if files:
             return self._open_attachment_preview(self.preview_attachments_button, files)
 
@@ -1642,7 +2558,7 @@ class ClientApp(ExistingActions):
         previous = getattr(self, '_attachment_preview', None)
         if previous is not None:
             previous.destroy()
-        panel = self._attachment_preview = AttachmentPreview(self.root, files, add=add)
+        panel = self._attachment_preview = AttachmentPreview(self.root, files, add=add, manager=self.manager)
         panel.open(anchor)
         return panel
 
@@ -1651,13 +2567,30 @@ class ClientApp(ExistingActions):
             return
         if result.can_insert_text:
             self.fill_prompt(result.draft_text())
-        elif result.can_attach_image:
+        elif result.can_attach_video or result.can_attach_image:
             self.image_path = str(result.path)
-            if self.backend != 'local' or not self.manager.catalog.get(self.selected_model, {}).get('supports_vision'):
-                self.chat_hint.set('发送图片前，请在输入框旁切换到本地看图模型。')
+            if result.can_attach_video:
+                self.chat_hint.set(self._video_problem() or '可直接发送识别视频，也可以输入具体问题。')
+            elif self.project.enabled.get():
+                self.chat_hint.set('切回聊天模式后即可识别这张图片。')
+            else:
+                hint = self._image_model_problem()
+                if not hint:
+                    hint = ('发送时图片将交给 DeepSeek，可直接发送或输入问题。' if self.backend == 'api' else
+                            '可直接发送识别图片，也可以输入具体问题。')
+                self.chat_hint.set(hint)
             self._refresh_draft_attachments()
             self._schedule_draft_save()
             self.input.focus_set()
+
+    def _video_problem(self):
+        if self.project.enabled.get() or self.tool_mode.get() or self.skill.get() != 'general':
+            return '请切回普通聊天，并关闭工具任务后识别视频。'
+        if not self.manager.ready('video-decoder'):
+            return '请在「模型与扩展 → 扩展能力」下载「视频识别解码器」。'
+        if self.backend != 'local' or not self.manager.catalog.get(self.selected_model, {}).get('supports_vision'):
+            return '视频识别在本机处理，请在输入框旁选用 Qwen3.5 4B。'
+        return self._image_model_problem()
 
     def _quick_action_key(self, event):
         if (self.current_page == 0 and key_modifiers(event) in (0, SHIFT)
@@ -1671,10 +2604,12 @@ class ClientApp(ExistingActions):
             self.open_quick_actions(draft_marker=(self.ai_id, self.session_id))
 
     def open_quick_actions(self, *, draft_marker=None):
-        if self.current_page != 0 or self._closing:
+        in_chat = self.current_page == 0
+        if self._closing or (draft_marker is not None and not in_chat):
             return False
+        anchor = self.input if in_chat else self.sidebar_button
         query_sections = None if draft_marker is None else lambda text: self._slash_media_options(text, draft_marker)
-        return self._show_conversation_popover(self.input, '快捷操作', quick_action_options,
+        return self._show_conversation_popover(anchor, '快捷操作', quick_action_options,
             build_args=(draft_marker,), search='搜索操作', width=440,
             empty_message='没有找到该操作', compact=True, query_sections=query_sections)
 
@@ -1697,10 +2632,10 @@ class ClientApp(ExistingActions):
         return (('', (ActionOption('media-command', title, request.prompt[:100], icon, invoke),)),)
 
     def run_quick_action(self, command, draft_marker):
-        if self.current_page != 0:
+        if self._closing:
             return
         if draft_marker is not None:
-            if (draft_marker != (self.ai_id, self.session_id)
+            if (self.current_page != 0 or draft_marker != (self.ai_id, self.session_id)
                     or self.input.get('1.0', 'end-1c') != '/'):
                 return
             self.input.delete('1.0', 'end-1c')
@@ -1723,19 +2658,22 @@ class ClientApp(ExistingActions):
         if self.input.get(start, end) == '@':
             self.open_project_files((start, end))
 
-    def open_project_files(self, typed_range=None):
+    def open_project_files(self, typed_range=None, *, preview=False):
         workspace = self.project.workspace.get().strip()
         if self.current_page != 0 or not self.project.enabled.get() or not workspace:
             return None
         owner = self.ai_id, self.session_id, workspace
-        start, end = typed_range or (self.input.index('insert'),) * 2
+        original_range = typed_range or (self.input.index('insert'),) * 2
 
-        def choose(path):
+        def in_context():
+            return (self.current_page == 0 and self.project.enabled.get()
+                    and owner == (self.ai_id, self.session_id, self.project.workspace.get().strip()))
+
+        def insert(path):
             from project_file_picker import file_reference
 
-            if (self.current_page != 0 or not self.project.enabled.get()
-                    or owner != (self.ai_id, self.session_id, self.project.workspace.get().strip())
-                    or (typed_range and self.input.get(start, end) != '@')):
+            start, end = (self.input.index('insert'),) * 2 if preview else original_range
+            if not in_context() or (typed_range and self.input.get(start, end) != '@'):
                 return
             before = self.input.get(start + ' -1c', start)
             after = self.input.get(end, end + ' +1c')
@@ -1746,10 +2684,15 @@ class ClientApp(ExistingActions):
             self.input.focus_set()
             self.input.see('insert')
 
+        def choose_preview(path):
+            if in_context():
+                self.show_sidebar_preview(path, path, workspace=workspace,
+                                          action=('引用到草稿', 'file', lambda: insert(path)))
+
         previous = getattr(self, '_conversation_popover', None)
         if previous is not None:
             previous[2].destroy()
-        panel = ProjectFilePopover(self.root, workspace, choose)
+        panel = ProjectFilePopover(self.root, workspace, choose_preview if preview else insert, preview=preview)
         self._conversation_popover = (self.input, None, panel)
         panel.open(self.input)
         return panel
@@ -1887,6 +2830,18 @@ class ClientApp(ExistingActions):
     def skill_menu(self):
         return self._show_conversation_popover(self.more_button, '选择技能', skill_options,
             icon='sparkle', subtitle='按当前任务选择合适的技能。', search='搜索技能', placement='right')
+
+    def on_skill_library_changed(self, removed=None):
+        self._close_active_popover()
+        if removed is not None:
+            if self.skill.get() == removed:
+                self.skill.set('general')
+                self.chat_hint.set('')
+                self._schedule_draft_save()
+            if self.sessions.get('client_skill') == removed:
+                self.sessions.set('client_skill', 'general')
+        if self.cap_section == 'skills':
+            self.refresh_capabilities()
 
     def select_skill(self, identity):
         if self.busy:
@@ -2047,6 +3002,7 @@ class ClientApp(ExistingActions):
     def refresh_recent(self):
         self._sidebar_rows = self.sessions.sidebar_rows(self.ai_id, active_id=self.session_id)
         archived = self.sessions.archived_rows(self.ai_id, active_id=self.session_id)
+        self._unread_sessions = self.sessions.unread_sessions(self.ai_id)
         self.recent_rows = [(identity, title) for identity, title, _, _ in self._sidebar_rows]
         titles = {identity: title for identity, title, _, _ in archived}
         self._active_chat_archived = self.session_id in titles
@@ -2070,48 +3026,191 @@ class ClientApp(ExistingActions):
         if self.busy:
             self.status.set('先停止当前回答，再切换对话。')
             return
-        if not self.load_conversation(identity, message_index=message_index):
+        reuse = identity is not None and identity == self.session_id
+        if reuse and message_index is not None:
+            reuse = bool(self.transcript.tag_ranges(MESSAGE_BODY_TAG + str(message_index)))
+        if reuse:
+            self._close_active_popover()
+            if identity in self._unread_sessions:
+                self.set_chat_unread(identity, False)
+        elif not self.load_conversation(identity, message_index=message_index, mark_read=True):
             return
-        self.select_page(0)
+        if not reuse or self.current_page != 0:
+            self.select_page(0)
         if message_index is not None:
             marker = self._search_jump = object()
-            self.root.after_idle(self._jump_to_message, marker, message_query)
+            self.root.after_idle(self._jump_to_message, marker, message_query, message_index)
+        return True
 
-    def _jump_to_message(self, marker, query):
-        text = self.transcript
-        if (self.current_page != 0 or self._search_jump is not marker
-                or 'search-message-start' not in text.mark_names()):
+    def open_recent_chat(self, index):
+        if self.busy or self._closing or not 0 <= index < len(self.recent_rows):
+            return False
+        if not self.choose_session(self.recent_rows[index][0]):
+            return False
+        self.input.focus_set()
+        return True
+
+    def set_chat_unread(self, identity, unread):
+        if self._closing or not identity:
+            return False
+        try:
+            self.sessions.set_session_unread(identity, unread, agent_id=self.ai_id)
+        except (sqlite3.Error, OSError, ValueError):
+            self.status.set('暂时无法更新未读标记。')
+            return False
+        self.refresh_recent()
+        return True
+
+    def mark_current_chat_unread(self):
+        if self.current_page != 0 or self._active_chat_archived:
+            return False
+        return self.set_chat_unread(self.session_id, True)
+
+    def next_unread_session(self):
+        return next((identity for identity in self._unread_sessions if identity != self.session_id), None)
+
+    def open_next_unread_chat(self):
+        if self.busy or self._closing:
+            return False
+        identity = self.next_unread_session()
+        return bool(identity and self.choose_session(identity))
+
+    def _sync_chat_visit_buttons(self):
+        back, forward = self._chat_visits.get(self.ai_id, ((), ()))
+        show = self.current_page == 0 and bool(back or forward)
+        for button, visits in ((self.chat_back_button, back), (self.chat_forward_button, forward)):
+            state = 'normal' if visits and not self.busy else 'disabled'
+            if button.cget('state') != state:
+                button.configure(state=state)
+            if show and not button.winfo_manager():
+                button.pack(side='left', before=self.header_title)
+            elif not show and button.winfo_manager():
+                button.pack_forget()
+
+    def navigate_conversation(self, *, forward=False):
+        if self.current_page != 0 or self.busy or self._closing:
+            return False
+        back, ahead = self._chat_visits.get(self.ai_id, ([], []))
+        source, destination = (ahead, back) if forward else (back, ahead)
+        current = self.session_id
+        while source:
+            target = source[-1]
+            if target == current:
+                source.pop()
+                continue
+            if self.load_conversation(target, agent_id=self.ai_id, remember_visit=False, mark_read=True):
+                source.pop()
+                destination.append(current)
+                self._sync_chat_visit_buttons()
+                self.input.focus_set()
+                return True
+            try:
+                if target is None or self.sessions.has_session(target):
+                    break
+            except (sqlite3.Error, OSError):
+                break
+            source.pop()
+            self.status.set('这段对话已不存在。')
+        self._sync_chat_visit_buttons()
+        return False
+
+    def _jump_to_message(self, marker, query, message_index):
+        if self._closing or self.current_page != 0 or self._search_jump is not marker:
             return
-        start, end = 'search-message-start', 'search-message-end'
+        self._search_jump = None
+        text = self.transcript
+        marks = 'search-message-start', 'search-message-end'
+        body = text.tag_ranges(MESSAGE_BODY_TAG + str(message_index))
+        if body:
+            start, end = body[0], body[-1]
+        elif marks[0] in text.mark_names():
+            start, end = marks
+        else:
+            return
+        text.tag_remove('search-hit', '1.0', 'end')
         length = tk.IntVar(self.root)
         match = text.search(query, start, stopindex=end, exact=True, nocase=True, count=length) if query else ''
         if match:
             text.tag_add('search-hit', match, f'{match} + {length.get()} chars')
         self.chat_scroll.scroll(match or start)
-        text.mark_unset(start, end)
-        self._search_jump = None
+        text.mark_unset(*marks)
 
-    def load_conversation(self, identity, *, agent_id=None, message_index=None):
+    def _visible_reading_position(self):
+        if self.chat_scroll.following or self.chat_scroll.at_bottom():
+            return None
+        text = self.transcript
+        top = text.index('@0,0')
+        body = text.tag_prevrange(SAVED_BODY_TAG, f'{top} + 1 indices')
+        if not body or text.compare(top, '>=', body[1]):
+            # A heading or tool card may sit above the next message body.
+            next_body = text.tag_nextrange(SAVED_BODY_TAG, top)
+            if next_body and (not body or text.dlineinfo(next_body[0])):
+                body = next_body
+        if not body:
+            return None
+        start, end = body
+        tag = next(name for name in text.tag_names(start) if name.startswith(MESSAGE_BODY_TAG))
+        if text.compare(top, '>', start):
+            if text.compare(top, '>=', end):
+                top = text.index(f'{end} - 1 chars')
+            offset = (text.count(start, top, 'chars') or (0,))[0]
+        else:
+            offset = 0
+        return int(tag.removeprefix(MESSAGE_BODY_TAG)), offset
+
+    def _save_reading_position(self):
+        if self.current_page != 0 or not self.session_id or not self.chat_scroll.can_capture_position():
+            return
+        position = self._visible_reading_position()
+        if position != self._saved_reading_position:
+            try:
+                self.sessions.save_reading_position(self.session_id, position)
+                self._saved_reading_position = position
+            except (sqlite3.Error, OSError):
+                logging.exception('Could not save conversation reading position')
+
+    def _restore_reading_position(self):
+        if self._saved_reading_position is None:
+            return
+        index, offset = self._saved_reading_position
+        body = self.transcript.tag_ranges(MESSAGE_BODY_TAG + str(index))
+        if body:
+            start, end = body[0], body[-1]
+            length = self.transcript.count(start, end, 'chars')[0]
+            self.chat_scroll.restore_position(f'{start} + {min(offset, length - 1)} chars')
+
+    def load_conversation(self, identity, *, agent_id=None, message_index=None, remember_visit=True, mark_read=False):
         self._close_active_popover()
         if not self.flush_draft():
             return False
+        self._save_reading_position()
+        previous_session = self.session_id
         try:
             target_ai = self.sessions.session_agent(identity) if identity else agent_id or self.ai_id
+            if agent_id is not None and target_ai != agent_id:
+                return False
             if target_ai != self.ai_id and not self.can_change_ai():
                 return False
             profile = self.sessions.ai_profile(target_ai)
             knowledge = self.knowledge_for_ai(target_ai)
             draft = self.sessions.draft(identity, agent_id=target_ai)
             followups = self.sessions.followups(identity, agent_id=target_ai)
+            excerpt_source = self.sessions.excerpt_conversation_source(target_ai, identity) if identity else None
             history = self.sessions.messages(identity) if identity else []
             reasoning_rows = self.sessions.reasoning(identity) if identity else {}
             memory_notices = self.sessions.memory_notices(identity) if identity else {}
-            self.sessions.set(ACTIVE_DRAFT_SESSION, identity if identity is not None else '')
-            self.sessions.set('client_active_ai', target_ai)
-            self.sessions.set('client_ai_session:' + target_ai, identity if identity is not None else '')
+            active_ai_session = 'client_ai_session:' + target_ai
+            if target_ai != self.ai_id and target_ai in self._chat_visits:
+                previous_session = self.sessions.get(active_ai_session) or None
+            self.sessions.set_many({
+                ACTIVE_DRAFT_SESSION: identity if identity is not None else '',
+                'client_active_ai': target_ai,
+                active_ai_session: identity if identity is not None else '',
+            })
         except (sqlite3.Error, OSError, ValueError):
             self.status.set('无法读取对话草稿，当前输入仍保留。')
             return False
+        self.close_conversation_find(restore_focus=False)
         changed_ai = self.ai_id != target_ai
         changed_conversation = changed_ai or self.session_id != identity
         if changed_conversation:
@@ -2129,7 +3228,12 @@ class ClientApp(ExistingActions):
                 automation._store = None
             if self.trainer is not None:
                 self.trainer.switch_knowledge(knowledge)
-        self.session_id = identity
+        self.session_id, self._excerpt_source = identity, excerpt_source
+        try:
+            self._saved_reading_position = self.sessions.reading_position(identity) if identity else None
+        except (sqlite3.Error, OSError):
+            self._saved_reading_position = None
+            logging.exception('Could not read conversation reading position')
         self._details_cache = {}
         self._office_receipts = ()
         self._followups = followups
@@ -2146,7 +3250,7 @@ class ClientApp(ExistingActions):
         self.last_answer = ''
         self._restore_draft(identity, draft)
         project_rows = self.project.load(identity)
-        from deliverables_panel import office_by_answer, render_office_deliveries
+        from deliverables_panel import office_by_answer
         try:
             office_rows = office_by_answer(self, target_ai, identity)
         except (sqlite3.Error, OSError, ValueError):
@@ -2161,54 +3265,77 @@ class ClientApp(ExistingActions):
         self._search_jump = None
         self.transcript.mark_unset('search-message-start', 'search-message-end')
         self.transcript.tag_remove('search-hit', '1.0', 'end')
-        self.write(self.transcript, '')
-        for index, message in enumerate(self.history):
-            user_message = message['role'] == 'user'
-            if user_message:
-                self.append_heading('你', 'user', prompt=message['content'])
-            else:
-                self.append_heading(self.ai_profile['name'], 'assistant')
-                notice, mark = memory_notices.get(index), None
-                if index in project_rows:
-                    card = self.project.restore(project_rows[index])
-                    notice, mark = card.result.get('memory_notice'), card.answer_mark
-                elif index in reasoning_rows:
-                    panel = self._mount_reasoning_view()
-                    panel.set_text(reasoning_rows[index])
-                    panel.finish()
-                content = message['content']
-                if notice is None and (suffix := LEGACY_MEMORY_NOTICE.search(content.rstrip('\r\n'))):
-                    content = content[:suffix.start()]
-                self.last_answer = content
-                self.start_answer(mark)
-            if index == message_index:
-                self.transcript.mark_set('search-message-start', 'end-1c')
-                self.transcript.mark_gravity('search-message-start', 'left')
-            if user_message:
-                self.write(self.transcript, message['content'] + '\n\n', True)
-            else:
-                self.finish_answer(content)
-            if index == message_index:
-                self.transcript.mark_set('search-message-end', 'end-1c')
-                self.transcript.mark_gravity('search-message-end', 'left')
-            if not user_message:
-                render_office_deliveries(self, index, office_rows.get(index))
+        self._render_saved_history(project_rows, reasoning_rows, memory_notices, office_rows, message_index)
+        self.project.finish_restoring_cards()
         if identity and self.project.cards:
             last_card = self.project.cards[-1]
             if last_card.assistant_index == len(self.history) - 1:
                 self.set_context_usage(identity, (last_card.result or {}).get('context_usage'))
         self.update_placeholder()
+        if mark_read and identity and (changed_ai or identity in self._unread_sessions):
+            try:
+                self.sessions.set_session_unread(identity, False, agent_id=self.ai_id)
+            except (sqlite3.Error, OSError, ValueError):
+                self.status.set('对话已打开，未读标记暂时未能清除。')
         self.refresh_recent()
         self.invalidate_session_details()
         self.layout_chat()
         self.refresh_project_summary()
         self.format_transcript()
+        if message_index is None:
+            self._restore_reading_position()
         self._sync_send_button()
         self.refresh_ai_identity()
         self._refresh_memory_activity()
+        if target_ai not in self._chat_visits:
+            self._chat_visits[target_ai] = ([], [])
+        elif remember_visit and previous_session != identity:
+            back, ahead = self._chat_visits[target_ai]
+            back.append(previous_session)
+            del back[:-CHAT_VISIT_LIMIT]
+            ahead.clear()
+        self._sync_chat_visit_buttons()
         if changed_conversation and self.pages[0].winfo_viewable():
             settle_page(self.pages[0], dy=self.px(8))
         return True
+
+    def _render_saved_history(self, project_rows, reasoning_rows, memory_notices, office_rows, message_index):
+        from deliverables_panel import render_office_deliveries
+
+        with editable_text(self.transcript) as text:
+            self.write(text, '')
+            for index, message in enumerate(self.history):
+                card = None
+                user_message = message['role'] == 'user'
+                if user_message:
+                    self.append_heading('你', 'user', prompt=message['content'])
+                else:
+                    self.append_heading(self.ai_profile['name'], 'assistant')
+                    notice, mark = memory_notices.get(index), None
+                    if index in project_rows:
+                        card = self.project.restore(project_rows[index])
+                        notice, mark = card.result.get('memory_notice'), card.answer_mark
+                    elif index in reasoning_rows:
+                        panel = self._mount_reasoning_view()
+                        panel.set_text(reasoning_rows[index])
+                        panel.finish()
+                    content = _visible_answer(message['content'], notice)
+                    self.last_answer = content
+                    self.start_answer(mark)
+                if index == message_index:
+                    text.mark_set('search-message-start', 'end-1c')
+                    text.mark_gravity('search-message-start', 'left')
+                if user_message:
+                    self.write_user_prompt(message['content'], message_index=index)
+                else:
+                    self.finish_answer(content, message_index=index)
+                if index == message_index:
+                    text.mark_set('search-message-end', 'end-1c')
+                    text.mark_gravity('search-message-end', 'left')
+                if card is not None:
+                    card.mount_changes()
+                if index in office_rows and not user_message:
+                    render_office_deliveries(self, index, office_rows[index])
 
     def _mount_reasoning_view(self, index='end-1c'):
         from reasoning_view import ReasoningPanel
@@ -2227,11 +3354,10 @@ class ClientApp(ExistingActions):
 
         panel.bind('<Configure>', fit_height, add='+')
         self._reasoning_views.append((wrapper, panel))
-        self.transcript.configure(state='normal')
-        position = self.transcript.index(index)
-        self.transcript.window_create(position, window=wrapper)
-        self.transcript.insert(position + ' + 1 chars', '\n')
-        self.transcript.configure(state='disabled')
+        with editable_text(self.transcript) as text:
+            position = text.index(index)
+            text.window_create(position, window=wrapper)
+            text.insert(position + ' + 1 chars', '\n')
         self.chat_scroll.changed(content=True)
         return panel
 
@@ -2288,7 +3414,7 @@ class ClientApp(ExistingActions):
         if panel:
             panel.finish()
         self.last_answer = (self.streamed.rstrip() + '\n\n' if self.streamed else '') + '[' + reason + ']'
-        self.finish_answer(self.last_answer, streamed=True)
+        self.finish_answer(self.last_answer, streamed=True, message_index=len(self.history))
         self.sessions.append(self.pending_chat, 'assistant', self.last_answer,
                              reasoning=panel.text if panel else None, memory_notice='')
         self.history.append({'role': 'assistant', 'content': self.last_answer})
@@ -2297,48 +3423,66 @@ class ClientApp(ExistingActions):
 
     def format_transcript(self, start='1.0'):
         # Style the existing text in place: copying, persistence and undo still use its exact source.
+        self.chat_code_actions.hide()
         text = self.transcript
         start = text.index(f'{start} linestart')
-        for tag in ('md_marker', 'md_heading', 'md_bold', 'md_code', 'cjk'):
+        ranges = {tag: [] for tag in ('md_marker', 'md_heading', 'md_bold', 'md_code', 'md_code_block', 'cjk')}
+        for tag in ranges:
             text.tag_remove(tag, start, 'end')
         assistant_lines = {int(str(index).split('.')[0]) for index in text.tag_ranges('assistant')[::2]}
         user_lines = {int(str(index).split('.')[0]) for index in text.tag_ranges('user')[::2]}
-        assistant, code = False, False
+        answer_headings = {int(str(index).split('.')[0]) for index in text.tag_ranges('answer_heading')[::2]}
+        assistant, fence = False, None
+        fence_has_code = False
         lines = text.get(start, 'end-1c').split('\n')
         for number, line in enumerate(lines, int(start.split('.')[0])):
-            if re.search(r'[\u3400-\u9fff]', line) and not code:
-                text.tag_add('cjk', f'{number}.0', f'{number}.end')
+            if fence is None and re.search(r'[\u3400-\u9fff]', line):
+                ranges['cjk'].extend((f'{number}.0', f'{number}.end'))
             if number in user_lines or number in assistant_lines:
-                assistant, code = number in assistant_lines, False
+                assistant, fence = number in assistant_lines, None
                 continue
-            if 'answer_heading' in text.tag_names(f'{number}.0'):
+            if number in answer_headings or not assistant:
                 continue
-            if not assistant:
+            line_start = f'{number}.0'
+            match = MARKDOWN_FENCE.fullmatch(line)
+            if fence is not None:
+                opening, delimiter, message_tag = fence
+                if (match and match[1][0] == delimiter[0] and len(match[1]) >= len(delimiter)
+                        and not match[2].strip()):
+                    ranges['md_marker'].extend((line_start, f'{number + 1}.0'))
+                    if fence_has_code and message_tag and message_tag in text.tag_names(line_start):
+                        ranges['md_code_block'].extend((f'{opening + 1}.0', line_start))
+                    fence = None
+                else:
+                    fence_has_code = fence_has_code or bool(line.strip())
+                    ranges['md_code'].extend((line_start, f'{number}.end'))
                 continue
-            if line.strip().startswith('```'):
-                text.tag_add('md_marker', f'{number}.0', f'{number + 1}.0')
-                code = not code
-                continue
-            if code:
-                text.tag_add('md_code', f'{number}.0', f'{number}.end')
+            if match and (match[1][0] == '~' or '`' not in match[2]):
+                message_tag = next((name for name in text.tag_names(line_start)
+                                    if name.startswith(MESSAGE_BODY_TAG)), None)
+                fence = number, match[1], message_tag
+                fence_has_code = False
+                ranges['md_marker'].extend((line_start, f'{number + 1}.0'))
                 continue
             heading = re.match(r'^(#{1,6})\s+', line)
             if heading:
-                text.tag_add('md_marker', f'{number}.0', f'{number}.{heading.end()}')
-                text.tag_add('md_heading', f'{number}.{heading.end()}', f'{number}.end')
+                ranges['md_marker'].extend((f'{number}.0', f'{number}.{heading.end()}'))
+                ranges['md_heading'].extend((f'{number}.{heading.end()}', f'{number}.end'))
             for pattern, tag, delimiter in ((r'\*\*(.+?)\*\*', 'md_bold', 2), (r'`([^`]+)`', 'md_code', 1)):
                 for match in re.finditer(pattern, line):
-                    start, end = match.span()
-                    text.tag_add('md_marker', f'{number}.{start}', f'{number}.{start + delimiter}')
-                    text.tag_add('md_marker', f'{number}.{end - delimiter}', f'{number}.{end}')
-                    text.tag_add(tag, f'{number}.{start + delimiter}', f'{number}.{end - delimiter}')
+                    first, last = match.span()
+                    left, right = f'{number}.{first + delimiter}', f'{number}.{last - delimiter}'
+                    ranges['md_marker'].extend((f'{number}.{first}', left, right, f'{number}.{last}'))
+                    ranges[tag].extend((left, right))
+        for tag, indices in ranges.items():
+            for offset in range(0, len(indices), 1024):
+                text.tag_add(tag, *indices[offset:offset + 1024])
 
     def append_heading(self, text, role, *, prompt=None):
         if prompt is not None:
             self.chat_outline.add(prompt)
-        self.transcript.configure(state='normal')
-        self.transcript.insert('end', text + '\n', role)
-        self.transcript.configure(state='disabled')
+        with editable_text(self.transcript) as transcript:
+            transcript.insert('end', text + '\n', role)
         self.chat_scroll.changed(content=True)
 
     def start_answer(self, mark=None, *, title='回答', thinking=False):
@@ -2369,13 +3513,15 @@ class ClientApp(ExistingActions):
         if text.get(start, end) != '回答':
             text.replace(start, end, '回答', 'answer_heading')
 
-    def finish_answer(self, content, *, memory_notice='', streamed=False):
+    def finish_answer(self, content, *, memory_notice='', streamed=False, message_index=None):
         text = self.transcript
         content = content.strip('\r\n')
-        text.configure(state='normal')
-        try:
+        first = None
+        with editable_text(text):
             if streamed:
                 self._show_plain_answer_title()
+            if message_index is not None:
+                first = text.index('plain_answer_start' if streamed else 'end-1c')
             if streamed and self.streamed != content:
                 text.delete('plain_answer_start', 'end-1c')
             if not streamed or self.streamed != content:
@@ -2383,8 +3529,8 @@ class ClientApp(ExistingActions):
             if streamed:
                 text.mark_unset('plain_answer_start', 'reasoning_insert')
             text.insert('end', '\n\n', ())
-        finally:
-            text.configure(state='disabled')
+        if first is not None:
+            self.tag_transcript_message(message_index, first, 'end-3c')
         if memory_notice:
             self.record_memory_activity(memory_notice)
         self.chat_scroll.changed(content=True)
@@ -2399,6 +3545,7 @@ class ClientApp(ExistingActions):
             return
         super().stop_generation()
         if self.busy:
+            self._sync_footer()
             self._armed_followups = None
             self._sync_send_button()
             if self.pending_chat:
@@ -2494,6 +3641,10 @@ class ClientApp(ExistingActions):
         if followup is None and correction_target is None and not review_requested:
             if request := self._draft_media_request(raw_message):
                 return self._invoke_media_request(request)
+        video = is_video_path(self.image_path)
+        if video and (problem := self._video_problem()):
+            self.chat_hint.set(problem)
+            return
         if self.project.enabled.get():
             if followup is not None:
                 return self.project.send(followup=followup)
@@ -2513,6 +3664,8 @@ class ClientApp(ExistingActions):
                                '或选择“表格统计”；不需要表格时可在 + 菜单移除。')
             return
         message = raw_message.strip()
+        if not message and self.image_path and not direct_tool:
+            message = DEFAULT_VIDEO_PROMPT if video else DEFAULT_IMAGE_PROMPT
         if skill_id == 'csv_summary':
             if not skill_file:
                 self.chat_hint.set('先点击 +，选择要统计的 CSV 文件，然后发送。')
@@ -2565,13 +3718,17 @@ class ClientApp(ExistingActions):
             self.require_chat_model()
             return
         if self.image_path and not Path(self.image_path).is_file():
-            self.chat_hint.set('找不到上次选择的图片。请重新选择或移除图片，当前草稿仍保留。')
+            self.chat_hint.set('找不到上次选择的视频。当前草稿仍保留。' if video else
+                               '找不到上次选择的图片。请重新选择或移除图片，当前草稿仍保留。')
             return
-        if self.image_path and (direct_tool or use_api or not self.manager.catalog[self.selected_model].get('supports_vision', False)):
-            self.chat_hint.set('本版 API 仅支持文字；当前技能或模型不支持这张图片。请切换本地看图模型，或在 + 菜单移除图片。输入仍保留。')
+        if self.image_path and direct_tool:
+            self.chat_hint.set('当前技能只处理文字或表格。切回日常对话即可识别图片。')
             return
         if self.tool_mode.get() and self.image_path:
             self.chat_hint.set('图片问答请先在 + 菜单关闭“工具任务”。图片仍保留。')
+            return
+        if self.image_path and (problem := self._image_model_problem(api_client)):
+            self.chat_hint.set(problem)
             return
         history = list(self.history)
         picture, context = self.image_path, CONTEXTS[self.context.get()]
@@ -2579,6 +3736,8 @@ class ClientApp(ExistingActions):
         personal_options = self.memories.snapshot(self.backend)
         if review_requested:
             personal_options['write'] = False
+        if video:
+            personal_options.update(read=False, write=False)
         routed_writing = personal_options['write'] and routing_configured(self.manager)
         memory_workspace = self.project.workspace.get()
         model_id = self.selected_model
@@ -2608,13 +3767,14 @@ class ClientApp(ExistingActions):
         self.history.append({'role': 'user', 'content': message})
         self._plain_format_start = self.transcript.index('end-1c')
         self.append_heading('你', 'user', prompt=message)
-        self.write(self.transcript, message + '\n\n', True)
+        self.write_user_prompt(message, message_index=len(self.history) - 1)
         self.append_heading(ai_profile['name'], 'assistant')
         self._plain_reasoning_current = None
         self._plain_reasoning_buffer = ''
         self.transcript.mark_set('reasoning_insert', 'end-1c')
         self.transcript.mark_gravity('reasoning_insert', 'left')
-        title = '正在更正记忆' if correction is not None else '正在执行本机技能' if direct_tool else '正在准备回答'
+        title = ('正在提取视频画面' if video else '正在更正记忆' if correction is not None else
+                 '正在执行本机技能' if direct_tool else '正在准备回答')
         self.start_answer('plain_answer_start', title=title + '…' if direct_tool else title,
                           thinking=not direct_tool)
         self.layout_chat()
@@ -2682,17 +3842,28 @@ class ClientApp(ExistingActions):
                 review = dict(answer_review=AnswerReview(ARTIFACTS, ai_id, identity,
                                     force=review_requested, read_method=not use_api),
                               on_review_stage=lambda: self.events.put(('update', self._begin_plain_review, None)))
-            result = chat(message, history, memory_store=knowledge, return_details=True, context=context,
-                        image_path=picture, model_id=model_id, skill_id=skill_id, cancel_event=self.generation_cancel,
-                        api_client=api_client, api_use_memory=api_memory,
-                        personal_memory=self.personal_memory, read_personal_memory=personal_options['read'],
-                        write_personal_memory=personal_options['write'] and not routed_writing,
-                        memory_workspace=memory_workspace,
-                        memory_evidence='对话：' + identity,
-                        memory_agent_id=ai_id, ai_identity=ai_profile,
-                        on_memory_stage=lambda: self.events.put(('update', lambda _: self.chat_hint.set('回答已生成，正在整理可长期记住的信息…'), None)),
-                        on_reasoning=lambda value: self.events.put(('stream', self._show_plain_reasoning, value)),
-                        on_token=lambda value: self.events.put(('stream', token, value)), **review)
+            request = nullcontext((message, picture))
+            if video:
+                from qwen_chat import runtime
+                from video_recognition import video_question
+
+                def stage(text):
+                    self.events.put(('update', self.chat_hint.set, text))
+
+                request = video_question(picture, message, self.manager, runtime().transcribe,
+                                         self.generation_cancel, stage, context=context)
+            with request as (prompt, visual):
+                result = chat(prompt, history, memory_store=knowledge, return_details=True, context=context,
+                              image_path=visual, model_id=model_id, skill_id=skill_id, cancel_event=self.generation_cancel,
+                              api_client=api_client, api_use_memory=api_memory, use_memory=not video,
+                              personal_memory=self.personal_memory, read_personal_memory=personal_options['read'],
+                              write_personal_memory=personal_options['write'] and not routed_writing,
+                              memory_workspace=memory_workspace,
+                              memory_evidence='对话：' + identity,
+                              memory_agent_id=ai_id, ai_identity=ai_profile,
+                              on_memory_stage=lambda: self.events.put(('update', lambda _: self.chat_hint.set('回答已生成，正在整理可长期记住的信息…'), None)),
+                              on_reasoning=lambda value: self.events.put(('stream', self._show_plain_reasoning, value)),
+                              on_token=lambda value: self.events.put(('stream', token, value)), **review)
             if routed_writing and not picture and not skill_file and result['answer'].strip():
                 result['memory_route'] = self.classify_turn_memory(raw_message, context)
             return result
@@ -2738,7 +3909,8 @@ class ClientApp(ExistingActions):
                         self.sessions.set_memory_notice(identity, message_id, memory_notice)
                     except (sqlite3.Error, OSError, ValueError):
                         logging.exception('Unable to persist shared experience notice')
-            self.finish_answer(self.last_answer, memory_notice=memory_notice, streamed=True)
+            self.finish_answer(self.last_answer, memory_notice=memory_notice, streamed=True,
+                               message_index=len(self.history))
             self.history.append({'role': 'assistant', 'content': self.last_answer})
             self.format_transcript(self._plain_format_start)
             self.pending_chat = None
@@ -2909,7 +4081,7 @@ class ClientApp(ExistingActions):
                 label(self.cap_cards, '下载大小包含尚未安装的基础组件。内存建议按日常短对话估算，长对话会占用更多。',
                       size=11, color=C['muted'], wraplength=800, justify='left').pack(anchor='w', pady=(0, 12))
             else:
-                identities = ['engine-cuda', 'vision', 'speech-model', 'image-model']
+                identities = ['engine-cuda', 'vision', 'video-decoder', 'speech-model', 'image-model']
             for identity in identities:
                 row = self.package_rows[identity]
                 is_model = is_chat_model(self.manager.catalog, identity)
@@ -3094,24 +4266,34 @@ class ClientApp(ExistingActions):
 
     def _appearance_palette(self, theme):
         base = {'light': CLIENT_LIGHT_COLORS, 'dark': DARK_COLORS, 'cyberpunk': CYBER_COLORS}[theme]
-        return accent_palette(base, theme, self.accent_preference)
+        palette = accent_palette(base, theme, self.accent_preference)
+        return neutral_palette(palette, theme, self.neutral_preference)
 
     def save_accent(self, _event=None):
-        choice = ACCENT_CHOICES.get(self.accent_choice.get())
-        if choice is None or choice == self.accent_preference:
-            return
-        try:
-            self.sessions.set('client_accent', choice)
-        except (OSError, sqlite3.Error):
-            self.accent_choice.set(next(name for name, value in ACCENT_CHOICES.items() if value == self.accent_preference))
-            self.status.set('强调色设置未能保存。')
-            return
-        self.accent_preference = choice
+        self.accent_preference = self._save_color_choice(
+            'client_accent', self.accent_choice, ACCENT_CHOICES, self.accent_preference, '强调色')
         apply_theme(self.root, self.theme, palette=self._appearance_palette(self.theme))
+
+    def save_neutral(self, _event=None):
+        self.neutral_preference = self._save_color_choice(
+            'client_neutral', self.neutral_choice, NEUTRAL_CHOICES, self.neutral_preference, '非强调色')
+        apply_theme(self.root, self.theme, palette=self._appearance_palette(self.theme))
+
+    def _save_color_choice(self, key, variable, choices, current, title):
+        choice = choices.get(variable.get(), current)
+        if choice == current:
+            return current
+        try:
+            self.sessions.set(key, choice)
+        except (OSError, sqlite3.Error):
+            variable.set(next(name for name, value in choices.items() if value == current))
+            self.status.set(f'{title}设置未能保存。')
+            return current
+        return choice
 
     def _sync_skin_decorations(self):
         if self.theme == 'cyberpunk':
-            self._header_circuit.pack(fill='x', padx=24, pady=(0, 2), after=self.header)
+            self._header_circuit.pack(fill='x', padx=self.px(10), pady=(0, self.px(2)), after=self.workspace_header_rule)
             self._hero_grid.place(x=0, y=0, relwidth=1, relheight=1)
             self._hero_grid.tk.call('lower', self._hero_grid._w)
             paint_circuit(self._header_circuit)
@@ -3166,8 +4348,10 @@ class ClientApp(ExistingActions):
     def _sync_task_controls(self):
         self._sync_composer_activity()
         self.update_chat_header()
+        self._sync_transcript_selection()
         self.ai_button.configure(state='disabled' if self.busy else 'normal')
         self.project.sync_busy()
+        self._sync_delivery_export_button()
         if hasattr(self, 'settings_panel'):
             self.settings_panel.sync_busy()
         if hasattr(self, 'hf_model_panel'):
@@ -3213,6 +4397,7 @@ class ClientApp(ExistingActions):
                 chunks.clear()
 
         try:
+            self.task_tray.poll()
             for _ in range(128):
                 try:
                     kind, handler, payload = self.events.get_nowait()
@@ -3279,7 +4464,9 @@ class ClientApp(ExistingActions):
             self.status.set('正在停止，请稍候再关闭。')
             return
         self._closing = True
+        self._save_reading_position()
         self._system_theme_watcher.stop()
+        self.close_conversation_find(restore_focus=False)
         self.chat_outline.dispose()
         self.chat_scroll.dispose()
         self.memory_automation.dispose()

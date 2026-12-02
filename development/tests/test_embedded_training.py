@@ -182,6 +182,338 @@ class NativeEmbeddedTrainingScenario(unittest.TestCase):
         self.assertEqual(app.transcript.get('1.0', 'end-1c'), transcript)
         self.assertFalse(self.callback_errors, self.callback_errors)
 
+    def test_local_dataset_preview_pages_searches_and_discards_a_previous_folder(self):
+        import json
+
+        from training_desktop import FILES
+
+        app = self.app
+        folder = Path(os.environ['AI_TRAINING_DATA']) / 'preview-fixture'
+        folder.mkdir()
+        rows = [{'id': f'练习-{index:02}', 'prompt': f'问题 {index}',
+                 'response': '独有的回答词' if index == 12 else f'参考回答 {index}'} for index in range(13)]
+        validation = {'id': '检查-01', 'prompt': '验证这个案例', 'response': '核对验证结果'}
+        for split, samples in ((FILES[0], rows), (FILES[1], [validation])):
+            (folder / split).write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in samples),
+                                        encoding='utf-8')
+        before = {path.name: path.read_bytes() for path in folder.iterdir()}
+
+        app.open_training()
+        trainer = app.trainer
+        trainer.dataset.set(str(folder))
+        trainer.select_training_data_source('local', animate=False)
+        preview = trainer.local_dataset_preview
+        preview.toggle_button.invoke()
+        self.wait_for(lambda: not trainer.busy and preview.notice.get() == '第 1 页 · 12 条')
+        self.assertEqual(len(preview.tree.get_children()), 12)
+        self.assertIn('练习-00', preview.detail.get('1.0', 'end-1c'))
+        preview.more.invoke()
+        self.wait_for(lambda: not trainer.busy and preview.notice.get() == '第 2 页 · 1 条')
+        self.assertIn('练习-12', preview.detail.get('1.0', 'end-1c'))
+        preview.previous.invoke()
+        self.wait_for(lambda: not trainer.busy and preview.notice.get() == '第 1 页 · 12 条')
+        preview.query.set('独有的回答词')
+        preview.search_button.invoke()
+        self.wait_for(lambda: not trainer.busy and preview.notice.get() == '第 1 页 · 1 条')
+        self.assertIn('练习-12', preview.detail.get('1.0', 'end-1c'))
+
+        preview.query.set('')
+        preview.split.current(1)
+        preview.split.event_generate('<<ComboboxSelected>>')
+        self.wait_for(lambda: not trainer.busy and '检查-01' in preview.detail.get('1.0', 'end-1c'))
+        preview.split.current(3)
+        preview.split.event_generate('<<ComboboxSelected>>')
+        self.wait_for(lambda: not trainer.busy and '缺少' in preview.notice.get())
+        self.assertFalse(preview.tree.get_children())
+
+        second_folder = folder.parent / 'preview-next-fixture'
+        second_folder.mkdir()
+        started, release = threading.Event(), threading.Event()
+
+        def delayed_preview(*_args, **_kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError('preview fixture was not released')
+            return [rows[0]], False
+
+        with patch('local_dataset_panel.read_local_preview', side_effect=delayed_preview):
+            preview.search_button.invoke()
+            try:
+                self.assertTrue(started.wait(2))
+                trainer.dataset.set(str(second_folder))
+            finally:
+                release.set()
+            self.wait_for(lambda: not trainer.busy)
+        self.assertIn('数据文件夹已变更', preview.notice.get())
+        self.assertFalse(preview.tree.get_children())
+
+        started.clear()
+        release.clear()
+        with patch('local_dataset_panel.read_local_preview', side_effect=delayed_preview):
+            preview.search_button.invoke()
+            try:
+                self.assertTrue(started.wait(2))
+                trainer.stop_training()
+                self.assertTrue(trainer.cancel_event.is_set())
+            finally:
+                release.set()
+            self.wait_for(lambda: not trainer.busy and '已停止' in preview.notice.get())
+        self.assertFalse(preview.tree.get_children())
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, before)
+
+    def test_edit_saved_training_sample_keeps_original_target_and_rejects_conflicts(self):
+        import json
+
+        from training_desktop import FILES
+
+        app = self.app
+        root = Path(os.environ['AI_TRAINING_DATA'])
+        original, other = root / 'editable-fixture', root / 'edit-other-fixture'
+        original.mkdir()
+        other.mkdir()
+        first = {'id': '训练-01', 'prompt': '  长问题' + '甲' * 1250 + '  ',
+                 'response': '原回答', 'source': '手工样本'}
+        second = {'id': '训练-02', 'prompt': '同组另一题', 'response': '另一题的回答'}
+        holdout = {'id': '验证-01', 'prompt': '检查集中的问题', 'response': '检查用回答'}
+        train = original / FILES[0]
+
+        def write_rows(path, *rows):
+            path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows), encoding='utf-8')
+
+        def read_train():
+            return [json.loads(line) for line in train.read_text(encoding='utf-8').splitlines()]
+
+        write_rows(train, first, second)
+        write_rows(original / FILES[1], holdout)
+        for index, filename in enumerate(FILES[2:], 2):
+            write_rows(original / filename, {'id': f'检查-{index}', 'prompt': f'其他检查问题 {index}', 'response': '检查回答'})
+        write_rows(other / FILES[0], first)
+        before_other = (other / FILES[0]).read_bytes()
+        before_holdout = (original / FILES[1]).read_bytes()
+
+        app.open_training()
+        trainer = app.trainer
+        trainer.dataset.set(str(original))
+        trainer.select_training_data_source('local', animate=False)
+        preview = trainer.local_dataset_preview
+        preview.toggle_button.invoke()
+        self.wait_for(lambda: not trainer.busy and preview.notice.get() == '第 1 页 · 2 条')
+        preview.split.current(1)
+        preview.split.event_generate('<<ComboboxSelected>>')
+        self.wait_for(lambda: not trainer.busy and '验证-01' in preview.detail.get('1.0', 'end-1c'))
+        self.assertFalse(preview.row_actions.winfo_manager())
+        preview.split.current(0)
+        preview.split.event_generate('<<ComboboxSelected>>')
+
+        def open_editor():
+            self.wait_for(lambda: not trainer.busy and preview.edit_button.cget('state') == 'normal')
+            preview.edit_button.invoke()
+            self.wait_for(lambda: not trainer.busy and bool(preview.editor.winfo_manager()))
+
+        open_editor()
+        self.assertEqual(preview.edit_prompt.get('1.0', 'end-1c'), first['prompt'])
+        preview.edit_prompt.replace('1.0', 'end-1c', holdout['prompt'])
+        preview.save_button.invoke()
+        self.wait_for(lambda: not trainer.busy and '检查' in preview.edit_notice.get())
+        self.assertEqual(read_train(), [first, second])
+
+        preview.edit_prompt.replace('1.0', 'end-1c', first['prompt'])
+        preview.edit_response.replace('1.0', 'end-1c', '人工修正后的回答')
+        trainer.dataset.set(str(other))
+        self.assertIn(str(original), preview.edit_source.get())
+        preview.save_button.invoke()
+        self.wait_for(lambda: not trainer.busy and not preview.editor.winfo_manager())
+        updated = {**first, 'response': '人工修正后的回答'}
+        self.assertEqual(read_train(), [updated, second])
+        self.assertEqual((other / FILES[0]).read_bytes(), before_other)
+
+        trainer.dataset.set(str(original))
+        preview.search_button.invoke()
+        open_editor()
+        preview.edit_response.replace('1.0', 'end-1c', '尚未保存的修改')
+        outside = {**updated, 'response': '另一个窗口的版本'}
+        write_rows(train, outside, second)
+        preview.save_button.invoke()
+        self.wait_for(lambda: not trainer.busy and '已变化' in preview.edit_notice.get())
+        self.assertEqual(read_train(), [outside, second])
+        self.assertEqual(preview.edit_response.get('1.0', 'end-1c'), '尚未保存的修改')
+        preview.cancel_button.invoke()
+        self.assertFalse(preview.editor.winfo_manager())
+
+        trainer.check_data()
+        self.wait_for(lambda: not trainer.busy and trainer.checked_dataset == str(original))
+        self.assertTrue(trainer.data_check_panel.winfo_viewable())
+        preview.search_button.invoke()
+        open_editor()
+        preview.edit_response.replace('1.0', 'end-1c', '本轮最终版本')
+        preview.save_button.invoke()
+        self.wait_for(lambda: not trainer.busy and '本轮最终版本' in preview.detail.get('1.0', 'end-1c'))
+        self.assertIsNone(trainer.checked_dataset)
+        self.assertFalse(trainer.data_check_panel.winfo_manager())
+        self.assertEqual(read_train(), [{**outside, 'response': '本轮最终版本'}, second])
+        self.assertEqual((original / FILES[1]).read_bytes(), before_holdout)
+
+    def test_data_check_reports_all_splits_and_duplicate_locations_before_approval(self):
+        import json
+
+        from training_desktop import FILES
+
+        app = self.app
+        folder = Path(os.environ['AI_TRAINING_DATA']) / 'audit-fixture'
+        folder.mkdir()
+
+        def record(key, question):
+            return json.dumps({'id': key, 'prompt': question, 'response': '已核对的参考回答'}, ensure_ascii=False) + '\n'
+
+        (folder / FILES[0]).write_text(record('same', '重复的题') + '{bad\n', encoding='utf-8')
+        (folder / FILES[1]).write_text(record('same', '重复的题'), encoding='utf-8')
+        (folder / FILES[2]).write_text('\n', encoding='utf-8')
+        before = {path.name: path.read_bytes() for path in folder.iterdir()}
+
+        app.open_training()
+        trainer = app.trainer
+        trainer.dataset.set(str(folder))
+        trainer.select_training_data_source('local', animate=False)
+        panel = trainer.data_check_panel
+        trainer.check_data_button.invoke()
+        self.wait_for(lambda: not trainer.busy and panel.summary.cget('text') == '发现 5 项问题')
+        self.assertTrue(panel.winfo_viewable())
+        self.assertIsNone(trainer.checked_dataset)
+        self.assertEqual(panel.split_counts[FILES[0]].cget('text'), '1 道 · 1 项问题')
+        self.assertEqual(panel.split_counts[FILES[1]].cget('text'), '1 道 · 2 项问题')
+        self.assertEqual(len(panel.tree.get_children()), 5)
+
+        def select_problem(text):
+            item = next(row for row in panel.tree.get_children() if text in panel.tree.item(row, 'values')[1])
+            panel.tree.selection_set(item)
+            self.root.update()
+
+        select_problem('JSON')
+        panel.view_line_button.invoke()
+        self.wait_for(lambda: not trainer.busy and panel.raw_text.get('1.0', 'end-1c') == '{bad')
+        self.assertFalse(panel.edit_actions.winfo_manager())
+
+        select_problem('问题重复')
+        details = panel.detail.get('1.0', 'end-1c')
+        self.assertIn(f'{FILES[1]} · 第 1 行', details)
+        self.assertIn(f'首次出现于 {FILES[0]} · 第 1 行', details)
+        panel.view_line_button.invoke()
+        self.wait_for(lambda: not trainer.busy and FILES[1] in panel.line_title.cget('text'))
+        self.assertIn('重复的题', panel.raw_text.get('1.0', 'end-1c'))
+        self.assertFalse(panel.edit_actions.winfo_manager())
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, before)
+
+        (folder / FILES[0]).write_text(record('same', '重复的题'), encoding='utf-8')
+        panel.view_first_button.invoke()
+        self.wait_for(lambda: not trainer.busy and '重新检查' in panel.line_notice.get())
+        self.assertFalse(panel.line_panel.winfo_manager())
+        trainer.check_data_button.invoke()
+        self.wait_for(lambda: not trainer.busy and panel.summary.cget('text') == '发现 4 项问题')
+        select_problem('问题重复')
+        panel.view_first_button.invoke()
+        self.wait_for(lambda: not trainer.busy and bool(panel.edit_actions.winfo_manager()))
+        self.assertIn(f'{FILES[0]} · 第 1 行', panel.line_title.cget('text'))
+
+        panel.edit_button.invoke()
+        preview = trainer.local_dataset_preview
+        self.wait_for(lambda: not trainer.busy and bool(preview.editor.winfo_manager()))
+        self.assertEqual(preview.edit_prompt.get('1.0', 'end-1c'), '重复的题')
+        preview.edit_prompt.replace('1.0', 'end-1c', '修正练习题中的重复提问')
+        panel.edit_button.invoke()
+        self.root.update()
+        self.assertEqual(preview.edit_prompt.get('1.0', 'end-1c'), '修正练习题中的重复提问')
+        preview.save_button.invoke()
+        self.wait_for(lambda: not trainer.busy and not panel.winfo_manager() and not preview.editor.winfo_manager())
+        self.assertEqual((folder / FILES[1]).read_bytes(), before[FILES[1]])
+        self.assertEqual(json.loads((folder / FILES[0]).read_text(encoding='utf-8'))['prompt'], '修正练习题中的重复提问')
+        trainer.check_data_button.invoke()
+        self.wait_for(lambda: not trainer.busy and panel.summary.cget('text') == '发现 3 项问题')
+
+        for index, filename in enumerate(FILES):
+            (folder / filename).write_text(record(str(index), f'修正后的问题 {index}'), encoding='utf-8')
+        trainer.check_data_button.invoke()
+        self.wait_for(lambda: not trainer.busy and trainer.checked_dataset == str(folder))
+        self.assertEqual(panel.summary.cget('text'), '数据检查通过')
+        self.assertFalse(panel.problems.winfo_manager())
+        self.assertTrue(all(count.cget('text') == '1 道' for count in panel.split_counts.values()))
+        trainer.dataset.set(str(folder.parent / 'different-dataset'))
+        self.assertFalse(panel.winfo_manager())
+        self.assertIsNone(trainer.checked_dataset)
+
+    def test_copy_dataset_saves_an_independent_folder_and_switches_only_on_request(self):
+        from training_desktop import FILES
+
+        app = self.app
+        root = Path(os.environ['AI_TRAINING_DATA'])
+        source, destination = root / '第一轮数据', root / '实验副本'
+        source.mkdir()
+        destination.mkdir()
+        training_bytes = b'\xef\xbb\xbf{"id":"train-1","prompt":"A","response":"B"}\r\n'
+        validation_bytes = b'{unfinished\n'
+        (source / FILES[0]).write_bytes(training_bytes)
+        (source / FILES[1]).write_bytes(validation_bytes)
+        (source / 'notes.txt').write_text('个人备注', encoding='utf-8')
+        original = {path.name: path.read_bytes() for path in source.iterdir()}
+
+        app.open_training()
+        trainer = app.trainer
+        trainer.dataset.set(str(source))
+        trainer.select_training_data_source('local', animate=False)
+        with patch('trainer_app.filedialog.askdirectory', side_effect=['', str(destination)]) as choose:
+            trainer.copy_dataset_button.invoke()
+            self.root.update()
+            self.assertFalse(trainer.busy)
+            self.assertFalse(list(destination.iterdir()))
+            trainer.copy_dataset_button.invoke()
+            self.wait_for(lambda: not trainer.busy and trainer.dataset_copy_panel.winfo_viewable())
+            self.assertTrue(choose.call_args.kwargs['mustexist'])
+
+        copy, = destination.iterdir()
+        self.assertTrue(copy.is_dir())
+        self.assertEqual({path.name: path.read_bytes() for path in copy.iterdir()},
+                         {FILES[0]: training_bytes, FILES[1]: validation_bytes})
+        self.assertEqual(trainer.dataset.get(), str(source))
+        self.assertIn(str(copy), trainer.dataset_copy_label.cget('text'))
+        self.assertEqual({path.name: path.read_bytes() for path in source.iterdir()}, original)
+
+        trainer.use_dataset_copy_button.invoke()
+        self.root.update()
+        self.assertEqual(trainer.dataset.get(), str(copy))
+        self.assertFalse(trainer.dataset_copy_panel.winfo_manager())
+        self.assertIsNone(trainer.checked_dataset)
+        (copy / FILES[0]).write_bytes(b'{"id":"changed","prompt":"C","response":"D"}\n')
+        self.assertEqual((source / FILES[0]).read_bytes(), training_bytes)
+
+    def test_qlora_plugin_opens_training_without_installing(self):
+        import training_extension as extension
+        from ui_kit import FlatButton
+
+        app = self.app
+        app.show_plugins('discover')
+        center = app.plugins_panel
+        center.query.set('QLoRA')
+        pending = list(center.area.body.winfo_children())
+        actions = []
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            if isinstance(widget, FlatButton):
+                actions.append(widget)
+        self.assertEqual([button.cget('text') for button in actions], ['打开训练工作台'])
+        with patch.object(extension, 'install_qlora') as install:
+            actions[0].invoke()
+            self.root.update()
+            install.assert_not_called()
+        trainer = app.trainer
+        self.assertEqual(trainer.training_method.get(), 'qlora')
+        self.assertEqual(app.sessions.get('trainer_method'), 'qlora')
+        self.assertEqual(trainer.tools_button.cget('text'), '安装 QLoRA 组件')
+        self.assertFalse(trainer.start_button.winfo_manager())
+        trainer.training_method_buttons['lora'].invoke()
+        self.assertEqual(trainer.training_method.get(), 'lora')
+        self.assertEqual(trainer.tools_button.cget('text'), '准备训练工具')
+        self.assertFalse(self.callback_errors, self.callback_errors)
+
     def test_embedded_training_follows_host_theme_without_rebuilding(self):
         from tkinter import ttk
 

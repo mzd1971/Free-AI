@@ -5,10 +5,46 @@ from unittest.mock import MagicMock, Mock, patch
 
 from development.tests.test_training_memory import load_worker
 import training_extension
+from training_desktop import training_command
 from training_options import normalize_training_options
 
 
 class TrainingAdvancedWorkerTests(unittest.TestCase):
+    def test_qlora_install_probes_only_the_pinned_optional_package(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            python = root / 'training-tools/Scripts/python.exe'
+            site = python.parent.parent / 'Lib/site-packages'
+            package = site / 'bitsandbytes'
+            package.mkdir(parents=True)
+            (package / '__init__.py').touch()
+            distribution = site / f'bitsandbytes-{training_extension.QLORA_VERSION}.dist-info'
+            distribution.mkdir()
+            (distribution / 'METADATA').touch()
+            with (patch.object(training_extension, 'ARTIFACTS', root),
+                  patch.object(training_extension, 'training_python', return_value=python),
+                  patch.object(training_extension, '_run_command') as command):
+                self.assertFalse(training_extension.qlora_ready(python))
+                command.side_effect = [None, None, RuntimeError('CUDA missing')]
+                with self.assertRaisesRegex(RuntimeError, 'QLoRA 组件未通过检查'):
+                    training_extension.install_qlora(Mock())
+                self.assertFalse(training_extension.qlora_ready(python))
+                install = command.call_args_list[1].args[0]
+                self.assertIn('--no-deps', install)
+                self.assertIn('#sha256=', install[-1])
+                command.reset_mock(side_effect=True)
+                self.assertEqual(training_extension.install_qlora(Mock()), str(python))
+                self.assertTrue(training_extension.qlora_ready(python))
+                training_extension.install_qlora(Mock())
+                self.assertEqual(command.call_count, 3)
+
+    def test_qlora_flag_is_opt_in(self):
+        args = ('samples', 1, 0.0001, '', False, 'stop.flag')
+        with patch('training_desktop.inspect_data'):
+            original = training_command(*args)
+            self.assertNotIn('--method', original)
+            self.assertEqual(training_command(*args, method='qlora'), [*original, '--method', 'qlora'])
+
     def test_structured_prepare_adds_only_optional_tools_to_existing_environment(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as scratch:
             root = Path(scratch)

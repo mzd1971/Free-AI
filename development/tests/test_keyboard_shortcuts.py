@@ -5,7 +5,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from test_client_settings import BUNDLED_PYTHON, ROOT
 
@@ -122,6 +122,12 @@ class NativeShortcutScenario(unittest.TestCase):
             search.assert_called_once_with()
         self.assertEqual(draft(), '先保留草稿\n')
 
+        with patch.object(app, 'navigate_conversation', return_value=True) as navigate:
+            press(app.input, '<Control-KeyPress-bracketleft>')
+            press(app.input, '<Control-KeyPress-bracketright>')
+            self.assertEqual(navigate.call_args_list, [call(forward=False), call(forward=True)])
+            self.assertEqual(draft(), '先保留草稿\n')
+
         identity = app.sessions.create()
         app.choose_session(identity)
         app.input.insert('1.0', '上一段对话的草稿')
@@ -225,13 +231,53 @@ class NativeShortcutScenario(unittest.TestCase):
         press(app.input, '<Control-z>')
         self.assertEqual(draft(), '')
 
+        other_agent = app.sessions.create_ai('测试另一位助手')['id']
+        other_chat = app.sessions.create(other_agent)
+        archived = app.sessions.create()
+        app.sessions.set_session_archived(archived, True)
+        second = app.sessions.create()
+        app.sessions.append(second, 'user', '最近对话快捷键')
+        app.refresh_recent()
+        recent = [chat for chat, _, _, _ in app._sidebar_rows]
+        self.assertEqual(set(recent), {identity, second})
+        self.assertEqual(len(recent), 2)
+        self.assertFalse(app.open_recent_chat(5))
+        app.input.insert('1.0', '当前对话草稿')
+        destination = next(chat for chat in recent if chat != app.session_id)
+        index = recent.index(destination)
+        shortcut_sequence = f'<Control-Alt-KeyPress-{index + 1}>'
+        app.busy = True
+        press(app.input, shortcut_sequence)
+        self.assertEqual(app.session_id, identity)
+        self.assertEqual(draft(), '当前对话草稿')
+        app.busy = False
+        press(app.input, shortcut_sequence)
+        self.assertEqual(app.session_id, destination)
+        self.assertEqual(draft(), '')
+        app.input.insert('1.0', '另一条草稿')
+        with patch('ui_popover._monitor_work_area', return_value=(0, 0, 5000, 5000)):
+            chooser = app.search_sessions(anchor=app.input)
+            root.update()
+        self.assertTrue(chooser.opened)
+        self.assertEqual([row.option.status for row in chooser.rows.values()], ['Ctrl+Alt+1', 'Ctrl+Alt+2'])
+        press(chooser.search_entry, f'<Control-Alt-KeyPress-{recent.index(identity) + 1}>')
+        self.assertFalse(chooser.opened)
+        self.assertEqual(app.session_id, identity)
+        self.assertEqual(draft(), '当前对话草稿')
+        self.assertEqual(app.sessions.draft(destination)[0], '另一条草稿')
+        self.assertTrue(app.select_ai(other_agent))
+        self.assertTrue(app.open_recent_chat(0))
+        self.assertEqual(app.session_id, other_chat)
+        self.assertFalse(app.open_recent_chat(1))
+
 
 class KeyboardShortcutTests(unittest.TestCase):
     def test_new_bindings_preserve_existing_custom_keys(self):
         from keyboard_shortcuts import DEFAULT_SHORTCUTS, load_shortcut_preferences
 
         old_keys = {key: value for key, value in DEFAULT_SHORTCUTS.items()
-                    if key not in ('quick_actions', 'find_chat', 'activity_view')}
+                    if key not in ('quick_actions', 'find_chat', 'find_project_file', 'activity_view', 'chat_back', 'chat_forward',
+                                   'mark_unread', 'next_unread')}
         old_keys['sidebar'] = 'Ctrl+Shift+P'
         old_keys['memory'] = 'F5'
         old_keys['workspace'] = 'Ctrl+Shift+F'
@@ -240,7 +286,53 @@ class KeyboardShortcutTests(unittest.TestCase):
         send_key, bindings = load_shortcut_preferences(sessions)
         self.assertEqual(send_key, 'Ctrl+Enter')
         self.assertEqual(bindings, {**old_keys, 'quick_actions': 'Ctrl+Shift+K', 'find_chat': 'Ctrl+Shift+G',
-                                    'activity_view': 'Ctrl+Alt+U'})
+                                    'find_project_file': 'Ctrl+P',
+                                    'activity_view': 'Ctrl+Alt+U', 'chat_back': 'Ctrl+[', 'chat_forward': 'Ctrl+]',
+                                    'mark_unread': 'Ctrl+Shift+U', 'next_unread': 'Ctrl+Alt+A'})
+
+        old_keys['activity_view'] = 'Ctrl+Shift+U'
+        _, bindings = load_shortcut_preferences(sessions)
+        self.assertEqual(bindings['activity_view'], 'Ctrl+Shift+U')
+        self.assertEqual(bindings['mark_unread'], 'Ctrl+Shift+J')
+        self.assertEqual(bindings['memory'], 'F5')
+
+        old_keys.pop('recent_chat_1')
+        old_keys['memory'] = 'Ctrl+Alt+1'
+        _, bindings = load_shortcut_preferences(sessions)
+        self.assertEqual(bindings['memory'], 'Ctrl+Alt+1')
+        self.assertNotEqual(bindings['recent_chat_1'], 'Ctrl+Alt+1')
+
+    def test_chat_navigation_keys_are_configurable_and_respect_input_guards(self):
+        from keyboard_shortcuts import CONTROL, DEFAULT_SHORTCUTS, install_shortcuts, validate_shortcut_keys
+
+        root = Mock()
+        root.tk.call.return_value = ''
+        app = SimpleNamespace(root=root, shortcut_keys=DEFAULT_SHORTCUTS.copy(), navigate_conversation=Mock())
+        widget = Mock()
+        widget.winfo_toplevel.return_value = root
+        install_shortcuts(app)
+        handle = root.bind.call_args.args[1]
+
+        with patch('keyboard_shortcuts.is_ime_event', return_value=False) as ime:
+            back = SimpleNamespace(widget=widget, keysym='bracketleft', state=CONTROL)
+            forward = SimpleNamespace(widget=widget, keysym='bracketright', state=CONTROL)
+            self.assertEqual(handle(back), 'break')
+            self.assertEqual(handle(forward), 'break')
+            ime.return_value = True
+            self.assertIsNone(handle(back))
+            ime.return_value = False
+            root.tk.call.return_value = '.modal'
+            self.assertIsNone(handle(forward))
+            root.tk.call.return_value = ''
+            widget.winfo_toplevel.return_value = Mock()
+            self.assertIsNone(handle(back))
+            self.assertEqual(app.navigate_conversation.call_args_list, [call(forward=False), call(forward=True)])
+
+            widget.winfo_toplevel.return_value = root
+            app.shortcut_keys = validate_shortcut_keys({'chat_back': ' f2 ', 'chat_forward': ' ctrl + ] '})
+            self.assertIsNone(handle(back))
+            self.assertEqual(handle(SimpleNamespace(widget=widget, keysym='F2', state=0)), 'break')
+            app.navigate_conversation.assert_called_with(forward=False)
 
     def test_activity_view_uses_windows_alt_and_leaves_composition_alone(self):
         from keyboard_shortcuts import DEFAULT_SHORTCUTS, install_shortcuts

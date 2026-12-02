@@ -8,6 +8,8 @@ Windows x64 采用 `deepseek-harness-runtime-bin==0.2.2rc2`，对应 CLI `0.2.2-
 
 点击安装后才下载至应用数据目录暂存，先检查大小/哈希、解包范围和链接，再实际探测 ACP 新建与恢复。探测成功才发布组件目录，失败和取消不替换已有组件。官方项目及 wheel 遵循其 MIT 和随附第三方许可。
 
+「检查连接」会用独立临时目录验证新建、关闭、恢复和会话列表。HTTP MCP 和图片输入显示为组件声明的能力，连接检查本身无需模型。选路径时请使用支持 ACP 的 SDK 运行程序，也可以直接选用 Free AI 安装的固定版本组件。
+
 当前 Windows 发行版的原生加载对进程启动盘符敏感：从 D 盘目录启动可导致 `koffi.node` 找不到。适配器使用 `SystemRoot` 作为启动目录；执行组件、`DSH_HOME`、资源缓存、TEMP/TMP、项目目录仍在用户选择的非 C 盘位置。此策略已用实际官方 EXE 验证，未修补其二进制。
 
 来源：[固定版运行时](https://pypi.org/project/deepseek-harness-runtime-bin/0.2.2rc2/)、[Python 运行时说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.2/python/sdk-runtime/README.md)。

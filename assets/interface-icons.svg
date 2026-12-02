@@ -21,8 +21,17 @@
       <path d="M12 7v14" />
       <path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" />
     </symbol>
+    <symbol id="bookmark" viewBox="0 0 24 24">
+      <path d="M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4-6 4z" />
+    </symbol>
     <symbol id="check" viewBox="0 0 24 24">
       <path d="M20 6 9 17l-5-5" />
+    </symbol>
+    <symbol id="branch" viewBox="0 0 24 24">
+      <circle cx="6" cy="5" r="2.5" />
+      <circle cx="6" cy="19" r="2.5" />
+      <circle cx="18" cy="5" r="2.5" />
+      <path d="M6 7.5v9M6 16.5v-.5a4 4 0 0 1 4-4h4a4 4 0 0 0 4-4v-.5" />
     </symbol>
     <symbol id="checklist" viewBox="0 0 24 24">
       <path d="m3 17 2 2 4-4" />
@@ -99,6 +108,9 @@
       <path d="M12 3v18" />
       <path d="M3 12h18" />
       <rect x="3" y="3" width="18" height="18" rx="2" />
+    </symbol>
+    <symbol id="grip_vertical" viewBox="0 0 24 24">
+      <path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" stroke-width="3.5"/>
     </symbol>
     <symbol id="home" viewBox="0 0 24 24">
       <path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />

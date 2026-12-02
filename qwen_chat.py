@@ -31,8 +31,8 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
          read_personal_memory=False, write_personal_memory=False, memory_workspace='',
          memory_agent_id='freeai', memory_evidence='', on_memory_stage=None, on_reasoning=None,
          ai_identity=None, answer_review=None, on_review_stage=None):
-    if api_client is not None and image_path:
-        raise ValueError('API 模式目前只支持文字，请移除图片后再发送。')
+    if api_client is not None and image_path and getattr(api_client, 'supports_vision', False) is not True:
+        raise ValueError('当前 API 模型不支持图片输入，请切换到 DeepSeek Flash 或本地看图模型。')
     if api_client is not None and legacy:
         raise ValueError('API 模式与本地训练模型模式不能同时使用。')
     if not isinstance(memory_agent_id, str) or not memory_agent_id:
@@ -128,6 +128,8 @@ def chat(message, history=None, use_base=False, agent_model=False, use_memory=Tr
         if stream and on_reasoning is not None and getattr(backend, 'supports_reasoning_callback', False) is True:
             callbacks['on_reasoning'] = on_reasoning
         if api_client is not None:
+            if image_path:
+                callbacks['image_path'] = image_path
             answer = backend.generate(prompt, history=turns, context=context,
                 cancel_event=cancel_event, **callbacks)
         else:

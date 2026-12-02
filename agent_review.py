@@ -11,6 +11,8 @@ MAX_INPUT = 2 * 1024 * 1024
 MAX_FILE_LINES = 1600
 MAX_TOTAL_LINES = 6000
 MAX_BUDGET = 96 * 1024
+_DIFF_REFERENCE_LIMIT = 6 * 1024
+_HUNK_START = re.compile(r'^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 
 
@@ -90,6 +92,52 @@ def _text_diff(path, original, revised, budget):
         else:
             clipped = True
     return ''.join(pieces), added, removed, clipped
+
+
+def _line_range(numbers):
+    if not numbers:
+        return '—'
+    return str(numbers[0]) if numbers[0] == numbers[-1] else f'{numbers[0]}–{numbers[-1]}'
+
+
+def format_diff_reference(path, diff, first_line, stop_line):
+    """Quote selected unified diff lines with their ranges in both file versions."""
+    lines = diff.split('\n')
+    if (type(first_line) is not int or type(stop_line) is not int
+            or not 0 <= first_line < stop_line <= len(lines)):
+        raise ValueError('请选择有效的差异行。')
+
+    hunks = []
+    old_line = new_line = None
+    for index, line in enumerate(lines[:stop_line]):
+        if match := _HUNK_START.match(line):
+            old_line, new_line = map(int, match.groups())
+            old_selected, new_selected = [], []
+            hunks.append((old_selected, new_selected))
+            continue
+        prefix = line[:1]
+        if old_line is None or prefix not in (' ', '-', '+'):
+            continue
+        if prefix != '+':
+            if index >= first_line:
+                old_selected.append(old_line)
+            old_line += 1
+        if prefix != '-':
+            if index >= first_line:
+                new_selected.append(new_line)
+            new_line += 1
+
+    ranges = [f'旧行 {_line_range(old)} · 新行 {_line_range(new)}' for old, new in hunks if old or new]
+    if not ranges:
+        raise ValueError('请选择至少一行增删或上下文内容。')
+    selected = lines[first_line:stop_line]
+    if stop_line == len(lines) and not selected[-1]:
+        selected.pop()  # split('\n') includes the empty position after a final newline.
+    text = '\n'.join((f'文件差异节选 · {path}', *ranges, *selected))
+    reference = ''.join('> ' + line for line in text.splitlines(keepends=True))
+    if len(reference.encode('utf-8')) > _DIFF_REFERENCE_LIMIT:
+        raise ValueError('引用内容超过 6 KiB，请选择更小的差异片段。')
+    return reference
 
 
 def review_changes(runs_root, run_dir, workspace, budget=24000):

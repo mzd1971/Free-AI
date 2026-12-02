@@ -1,12 +1,27 @@
 """Small, dependency-free desktop components shared by the two Free AI apps."""
 import sys
 import tkinter as tk
+from contextlib import contextmanager
 from tkinter import font as tkfont, ttk
 from weakref import WeakSet
 
 from ui_motion import animate
 from ui_preferences import DEFAULT_TEXT_SIZE, TEXT_SCALE
 from ui_vectors import disc_image, icon_image
+
+
+@contextmanager
+def editable_text(text):
+    """Temporarily enable edits without resetting the state of a nested batch."""
+    readonly = text.cget('state') == tk.DISABLED
+    if readonly:
+        text.configure(state=tk.NORMAL)
+    try:
+        yield text
+    finally:
+        if readonly:
+            text.configure(state=tk.DISABLED)
+
 
 LIGHT_COLORS = {
     'bg': '#f7f9fc', 'side': '#f3f5f9', 'surface': '#ffffff', 'input': '#ffffff',
@@ -29,13 +44,15 @@ CLIENT_LIGHT_COLORS = {
     'brand': '#202937', 'secondary': '#526176',
 }
 DARK_COLORS = {
-    'bg': '#161719', 'side': '#202226', 'surface': '#282b30', 'input': '#353940',
-    'text': '#f5f6f8', 'muted': '#c2c8d1', 'line': '#686f7b',
-    'accent': '#b5d1f8', 'tint': '#4b617e', 'success': '#a5dbb0',
-    'hover': '#515967', 'primary_bg': '#f5f6f8', 'primary_fg': '#17191d',
-    'primary_hover': '#cddcf0', 'disabled_bg': '#343841', 'disabled_fg': '#949ba7',
-    'focus': '#a9cbff', 'selection_bg': '#506989', 'selection_fg': '#ffffff',
-    'card_border': '#616873',
+    'bg': '#0d1117', 'side': '#161b22', 'surface': '#21262d', 'input': '#282c31',
+    'text': '#e6edf3', 'muted': '#a1aab5', 'line': '#383f48',
+    'accent': '#58a6ff', 'link': '#9dc1fb', 'tint': '#192b42', 'success': '#85d39a',
+    'hover': '#30363d', 'primary_bg': '#2f65bd', 'primary_fg': '#ffffff',
+    'primary_hover': '#2855a1', 'disabled_bg': '#2b3037', 'disabled_fg': '#8d96a0',
+    'focus': '#58a6ff', 'selection_bg': '#264e80', 'selection_fg': '#f6fafe',
+    'card_border': '#30363d', 'selected_bg': '#273242', 'selected_fg': '#dce8f8',
+    'selected_hover': '#2e3d51', 'brand': '#f0f6fc', 'secondary': '#b1bac5',
+    'prompt_bg': '#173e76', 'inline_code_bg': '#282c31',
 }
 CYBER_COLORS = {
     'bg': '#050909', 'side': '#091315', 'surface': '#0b191c', 'input': '#10282d',
@@ -55,7 +72,8 @@ def _theme_colors(theme, palette=None):
     values = dict(_PALETTES[theme])
     if palette:
         values.update(palette)
-    for role, fallback in (('selected_bg', 'line'), ('selected_fg', 'text'), ('brand', 'text'), ('secondary', 'muted')):
+    for role, fallback in (('selected_bg', 'line'), ('selected_fg', 'text'), ('brand', 'text'), ('secondary', 'muted'),
+                           ('link', 'accent'), ('prompt_bg', 'bg'), ('inline_code_bg', 'side')):
         values.setdefault(role, values[fallback])
     values.setdefault('danger', '#a13243' if theme == 'light' else '#ff8c9b')
     # Tk retains #rrrrggggbbbb in cget(), while Windows displays the upper byte of each channel.
@@ -174,7 +192,11 @@ def setup_theme(root, title, size=(1320, 880), theme='light', *,
     set_text_size(root, text_size)
     try:
         from paths import ROOT
-        root.iconbitmap(str(ROOT / 'assets/free-ai.ico'))
+        icon = str(ROOT / 'assets' / 'free-ai.ico')
+        root.iconbitmap(icon)
+        if sys.platform == 'win32':
+            # Independent dialogs otherwise inherit Tk's window-class icon.
+            root.iconbitmap(default=icon)
     except (OSError, tk.TclError):
         pass
     if sys.platform == 'win32':
@@ -347,6 +369,11 @@ def _set_windows_titlebar_theme(root):
     import ctypes
     from ctypes import wintypes
 
+    DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+    DWMWA_BORDER_COLOR = 34
+    DWMWA_CAPTION_COLOR = 35
+    DWMWA_TEXT_COLOR = 36
+
     try:
         get_parent = ctypes.windll.user32.GetParent
         get_parent.argtypes = (wintypes.HWND,)
@@ -356,9 +383,21 @@ def _set_windows_titlebar_theme(root):
         set_attribute.restype = ctypes.c_long
         window = root.winfo_id()
         frame = get_parent(window) or window
-        if frame:
-            dark = wintypes.BOOL(root._free_ai_theme != 'light')
-            set_attribute(frame, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        if not frame:
+            return
+        dark = wintypes.BOOL(root._free_ai_theme != 'light')
+        set_attribute(frame, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark), ctypes.sizeof(dark))
+        if not getattr(root, '_free_ai_match_caption', False):
+            return
+        colors = root._free_ai_colors
+        for attribute, role in ((DWMWA_CAPTION_COLOR, 'side'), (DWMWA_TEXT_COLOR, 'text'),
+                                (DWMWA_BORDER_COLOR, 'card_border')):
+            red, green, blue = root.winfo_rgb(colors[role])
+            color = wintypes.DWORD((red >> 8) | ((green >> 8) << 8) | ((blue >> 8) << 16))
+            result = set_attribute(frame, attribute, ctypes.byref(color), ctypes.sizeof(color))
+            if result != 0 and attribute == DWMWA_CAPTION_COLOR:
+                # Windows without these color attributes keeps its native dark/light caption.
+                break
     except (AttributeError, OSError, tk.TclError):
         pass
 
@@ -508,11 +547,13 @@ class FlatButton(tk.Canvas):
 
     def __init__(self, parent, text='', command=None, variant='secondary', width=None, height=40,
                  radius=12, font_size=12, anchor='center', state='normal', *, max_width=None,
-                 icon=None, icon_side='left', **kwargs):
+                 icon=None, icon_side='left', press_outline=False, **kwargs):
         self.value, self.command, self.variant = text, command, variant
         self.button_state, self.radius, self.font_size, self.align = state, radius, font_size, anchor
         self.icon, self.icon_side = icon, icon_side
         self.hovered = False
+        self._press_outline = press_outline
+        self._pointer_outline = None
         self._base_width, self._base_height = width, height
         self._max_width = max_width
         self._display_scale = display_scale(parent)
@@ -530,7 +571,7 @@ class FlatButton(tk.Canvas):
         self.bind('<Return>', self._activate)
         self.bind('<space>', self._activate)
         self.bind('<FocusIn>', self.draw)
-        self.bind('<FocusOut>', self.draw)
+        self.bind('<FocusOut>', self._reset_pointer_outline)
         self.bind('<Destroy>', lambda e: self._root()._free_ai_buttons.discard(self))
 
     def _requested_size(self):
@@ -569,9 +610,21 @@ class FlatButton(tk.Canvas):
 
     def _focus_on_click(self, event):
         if self.button_state != 'disabled':
+            if self._press_outline:
+                self._pointer_outline = True
             self.focus_set()
+            if self._press_outline:
+                self.draw()
+
+    def _reset_pointer_outline(self, event):
+        self._pointer_outline = None
+        self.draw()
 
     def _activate(self, event):
+        if self._pointer_outline is not None:
+            # Keyboard activation returns to the keyboard focus indicator.
+            self._pointer_outline = False if event.num == 1 else None
+            self.draw()
         self.invoke()
         return 'break'
 
@@ -656,12 +709,17 @@ class FlatButton(tk.Canvas):
                 'link': background(self.master), 'selected': COLORS.get('selected_bg', COLORS['line']),
                 'accent': COLORS['tint']}.get(self.variant, COLORS['side'])
         if self.hovered and not disabled:
-            fill = COLORS['primary_hover'] if self.variant == 'primary' else COLORS['hover']
+            if self.variant == 'primary':
+                fill = COLORS['primary_hover']
+            elif self.variant == 'selected':
+                fill = COLORS.get('selected_hover', COLORS['hover'])
+            else:
+                fill = COLORS['hover']
         foreground = COLORS['primary_fg'] if self.variant == 'primary' else COLORS['text']
         if self.variant == 'selected':
             foreground = COLORS.get('selected_fg', COLORS['text'])
         elif self.variant == 'link':
-            foreground = COLORS['accent']
+            foreground = COLORS['link']
         if disabled:
             foreground = COLORS['disabled_fg']
             if self.variant == 'primary':
@@ -698,7 +756,8 @@ class FlatButton(tk.Canvas):
                 text += '…'
             self.create_text(round(16 * scale) if self.align == 'w' else w/2, h/2, text=text,
                              anchor=self.align, fill=foreground, font=self._font)
-        if self.focus_get() == self and not disabled:
+        outlined = self.focus_get() == self if self._pointer_outline is None else self._pointer_outline
+        if outlined and not disabled:
             focus = COLORS['focus']
             if self.variant == 'primary' and (cyberpunk or self.icon):
                 focus = COLORS['primary_fg']

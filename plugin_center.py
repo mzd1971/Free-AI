@@ -26,14 +26,16 @@ _SEARCH_LABELS = {'installed': '搜索本机能力', 'discover': '搜索目录',
 _CHAT_TOOLS = (
     _Plugin('web', '网页搜索与阅读', '搜索公开网页，并读取页面内容作为回答参考。联网权限随对话保存。',
             'globe', '管理联网权限', '联网 浏览器 网站 web'),
-    _Plugin('skills', '技能库', '查看写作、翻译和代码审查技能，以及计算、JSON 检查和 CSV 统计工具。',
-            'sparkle', '打开技能库', '任务 方法 Agent Skills skill'),
+    _Plugin('skills', '技能库', '在聊天中选用内置技能，或导入自己的 SKILL.md。',
+            'sparkle', '打开技能库', '任务 方法 导入 Agent Skills skill'),
     _Plugin('office-authoring', 'Office 文件', '读取 Word、Excel 和 PowerPoint 文件。回答可另存为 Office 文件。',
             'file', '添加 Office 文件', 'office 文档 表格 演示 docx xlsx pptx'),
 )
 _PROJECT_TOOLS = (
     _Plugin('execution', '项目执行工具', '配置项目助手使用的执行方式、编辑器和终端。',
             'terminal', '打开编程工具', '项目 文件 命令 执行 引擎 代码 code'),
+    _Plugin('verified-experience', '验收经验', '浏览已通过项目检查的做法和原始验收记录。',
+            'memory', '查看共同经历', '经验 记忆 验收 来源'),
     _Plugin('ai-migration', 'AI 迁移与项目证据', '预览和导出当前 AI，也可选择带走项目验收证据。',
             'file', '打开迁移', '导入 导出 备份 记忆 经验 Hermes'),
     _Plugin('training', '训练工作台', '准备训练数据、训练模型并查看训练记录和验收结果。',
@@ -45,14 +47,18 @@ _MODELS = _Plugin('models', '聊天模型', '查找并下载可在本机使用�
                   'memory', '浏览模型', '本机 本地 Hugging Face LLM 下载')
 _LOCAL_MODELS = _Plugin('local-model-services', '本机模型服务', '连接 LM Studio、Ollama 或 Jan，读取可用模型。',
                         'memory', '配置本机连接', '本机 本地 模型 推理 localhost LM Studio Ollama Jan')
-_MEDIA = _Plugin('media', '媒体扩展', '按需添加看图、语音识别和图片生成组件。',
-                 'image', '浏览媒体扩展', '语音 转文字 图片 音频 多模态 下载')
-_COMFY_MEDIA = _Plugin('comfy-media', '图像与视频', '本机画图，或连接 ComfyUI 运行 H3 等图像与视频工作流。',
-                       'image', '打开生成面板', '画图 图片 视频 H3 MiniMax ComfyUI 图生视频')
+_MEDIA = _Plugin('media', '媒体扩展', '按需添加图片理解、视频识别和图片生成组件。',
+                 'image', '浏览媒体扩展', '图片 视频 抽帧 视觉 多模态 下载')
+_DICTATION = _Plugin('dictation', '麦克风输入', '本机识别录音，把文字加入当前草稿。',
+                     'microphone', '使用麦克风', '语音 听写 录音 Whisper 转文字')
+_COMFY_MEDIA = _Plugin('comfy-media', '图像与视频', '本机画图、文生视频和自定义 ComfyUI 工作流。',
+                       'image', '打开生成面板', '画图 图片 视频 Wan H3 MiniMax ComfyUI 图生视频')
 _OFFICE_PREVIEW = _Plugin('office-preview', 'Office 预览与转换', '生成 PDF 预览或转换格式，也可重新计算 Excel 公式。',
                          'file', '下载插件', 'office 文档 表格 预览 转换 pdf 重算')
+_QLORA = _Plugin('training-qlora', '4-bit QLoRA 训练', '以 4-bit NF4 加载训练基座，降低 NVIDIA CUDA 训练的显存占用。',
+                 'memory', '打开训练工作台', 'qlora bitsandbytes 本地训练 微调 量化')
 _DISCOVERY = (
-    ('可选扩展', (_HARNESS, _MEDIA, _COMFY_MEDIA, _OFFICE_PREVIEW)),
+    ('可选扩展', (_HARNESS, _MEDIA, _DICTATION, _COMFY_MEDIA, _OFFICE_PREVIEW, _QLORA)),
     ('DeepSeek Harness 官方资源', (
         _Plugin('official_plugins', 'DeepSeek Harness 插件指南', '在浏览器查看 DSH 的插件索引和安装说明。',
                 'globe', '查看官方指南', 'dsh 原生 第三方 市场 marketplace'),
@@ -238,18 +244,22 @@ class PluginCenter(tk.Frame):
         except OSError:
             pass
         from office_preview import ready as office_preview_ready
+        from training_extension import qlora_ready
 
         if office_preview_ready():
             downloaded.append(_Plugin(_OFFICE_PREVIEW.key, _OFFICE_PREVIEW.title, _OFFICE_PREVIEW.description,
                                       _OFFICE_PREVIEW.icon, '打开插件', _OFFICE_PREVIEW.keywords))
+        if qlora_ready():
+            downloaded.append(_QLORA)
         packages = getattr(self.app, 'package_rows', {})
         installed = {key: package for key, package in packages.items() if package.get('installed')}
         model_count = sum(package.get('kind') == 'model' for package in installed.values())
         models = _Plugin(_MODELS.key, _MODELS.title, f'已有 {model_count} 个本机模型。查找、下载或切换模型。',
                          _MODELS.icon, '管理模型', _MODELS.keywords) if model_count else _MODELS
+        if 'speech-model' in installed:
+            downloaded.append(_DICTATION)
         media = '、'.join(name for key, name in (
-            ('vision', '看图'), ('speech-model', '语音识别'), ('image-model', '图片生成'),
-        ) if key in installed)
+            ('vision', '看图'), ('video-decoder', '视频解码'), ('image-model', '图片生成')) if key in installed)
         if media:
             downloaded.append(_Plugin('media', _MEDIA.title, f'已下载 {media}。',
                                       _MEDIA.icon, '管理媒体扩展', _MEDIA.keywords))

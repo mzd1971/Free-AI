@@ -9,7 +9,7 @@ import stat
 import threading
 import time
 
-from agent_task_state import NAMED_SECRET, PRIVATE_KEY, SECRET_OPTION, URL_CREDENTIAL, _clean
+from agent_task_state import HIDDEN, NAMED_SECRET, PRIVATE_KEY, SECRET_OPTION, URL_CREDENTIAL, _clean
 from agent_memory import SECRET
 from project_agent import (
     OUTPUT_LIMIT, SCAN_LIMIT, ProjectAgent, ToolError,
@@ -206,3 +206,70 @@ def format_verification_context(result):
         + str(result.get('message', '')) + '\n' + output,
         3200,
     )
+
+
+def _display_verification_argv(argv):
+    if (not isinstance(argv, (list, tuple)) or not argv or len(argv) > 64
+            or not all(isinstance(arg, str) for arg in argv)):
+        return ''
+    safe = []
+    hide_value = False
+    for arg in argv:
+        if hide_value:
+            safe.append(HIDDEN)
+            hide_value = False
+        elif SECRET_OPTION.fullmatch(arg):
+            option, separator, _ = arg.partition('=')
+            safe.append(_clean(option, 8192, strip=False) + (separator + HIDDEN if separator else ''))
+            hide_value = not separator
+        else:
+            safe.append(_clean(arg, 8192, strip=False))
+    return json.dumps(safe, ensure_ascii=False)
+
+
+def format_verification_details(result):
+    """Format the saved check for human review without evaluating its command."""
+    if not isinstance(result, dict) or not result:
+        return '无法读取这条检查记录。'
+    source = '项目固定检查' if result.get('source') == 'fixed' else '手动检查'
+    status = result.get('status')
+    states = {'passed': '已通过', 'failed': '未通过', 'error': '未能完成检查', 'timeout': '超时',
+              'stopped': '已停止', 'stale': '已过期', 'blocked': '检查未执行', 'not_run': '尚未检查'}
+    outcome = states.get(status, '状态未知') if isinstance(status, str) else '状态未知'
+    details = [f'{source} · {outcome}']
+    if result.get('stale') is True or status == 'stale':
+        details.append('记录已过期，请按当前项目文件重新检查。')
+    elif result.get('historical') is True or result.get('current') is not True:
+        details.append('历史记录，当前项目状态未核实。')
+    else:
+        details.append('检查结果对应当时的项目文件。')
+    duration = result.get('duration')
+    if type(duration) in (int, float) and 0 <= duration < float('inf'):
+        elapsed = f'{duration:.2f}' if isinstance(duration, float) else str(duration)
+        details.append(f'用时 · {elapsed} 秒')
+    cwd = _clean(result.get('cwd'), 16384, strip=False).replace('\n', '\\n').replace('\t', '\\t')
+    if cwd:
+        details.append(f'工作目录 · {cwd}')
+    argv = _display_verification_argv(result.get('argv'))
+    if argv:
+        details.append(f'命令参数 · {argv}')
+    code = result.get('returncode')
+    if type(code) is int:
+        details.append(f'退出码 · {code}')
+    message = _clean(result.get('message'), 1500)
+    if message:
+        details.append(message)
+
+    stdout = _clean(result.get('stdout'), OUTPUT_LIMIT)
+    stderr = _clean(result.get('stderr'), OUTPUT_LIMIT)
+    if stdout:
+        details.append(f'\n标准输出 (stdout)\n{stdout}')
+    if stderr:
+        details.append(f'\n标准错误 (stderr)\n{stderr}')
+    if not stdout and not stderr:
+        output = _clean(result.get('output'), OUTPUT_LIMIT)
+        if output:
+            details.append(f'\n已记录的输出\n{output}')
+    if result.get('output_truncated') is True:
+        details.append('\n部分输出已截断。')
+    return '\n'.join(details)

@@ -5,7 +5,8 @@ import tkinter as tk
 from ui_kit import COLORS as C, FlatButton, display_scale, label, ui_font
 
 
-_HEADINGS = {'deliverables': '交付文件', 'subagents': '子智能体', 'files': '文件与图片', 'sources': '网页来源'}
+_HEADINGS = {'checks': '检查结果', 'changes': '本轮改动', 'deliverables': '交付文件', 'subagents': '子智能体',
+             'files': '文件与图片', 'sources': '网页来源'}
 _PREVIEW_ROWS = 3
 _PAGE_ROWS = 6
 
@@ -15,11 +16,11 @@ def _caption(row):
 
 
 class _DetailButton(FlatButton):
-    def __init__(self, parent, caption, command):
+    def __init__(self, parent, caption, command, *, variant='ghost'):
         title, self.description, icon = caption
         self._description_font = ui_font(parent, 9)
-        super().__init__(parent, title, command, icon=icon, variant='ghost', anchor='w',
-                         width=32, max_width=252, radius=8, height=30, font_size=10)
+        super().__init__(parent, title, command, icon=icon, variant=variant, anchor='w',
+                         width=32, max_width=252, radius=8, height=28, font_size=10)
 
     def set_caption(self, caption):
         title, description, icon = caption
@@ -31,7 +32,7 @@ class _DetailButton(FlatButton):
         width, height = super()._requested_size()
         if self.description:
             height = max(height, self._font.metrics('linespace') + self._description_font.metrics('linespace')
-                         + round(10 * self._display_scale))
+                         + round(8 * self._display_scale))
         return width, height
 
     def _draw_icon_content(self, width, height, color):
@@ -41,7 +42,7 @@ class _DetailButton(FlatButton):
         scale = self._display_scale
         title_height = self._font.metrics('linespace')
         description_height = self._description_font.metrics('linespace')
-        gap = round(2 * scale)
+        gap = round(scale)
         top = max(0, (height - title_height - description_height - gap) / 2)
         main_height = title_height + 2 * top
         super()._draw_icon_content(width, main_height, color)
@@ -63,11 +64,12 @@ class _DetailButton(FlatButton):
                 text = text[:-1]
             text += '…'
         y = top + title_height + gap + description_height / 2
-        self.create_text(x, y, text=text, anchor='w', font=self._description_font, fill=C['muted'])
+        description_color = C['disabled_fg'] if self.button_state == 'disabled' else C['muted']
+        self.create_text(x, y, text=text, anchor='w', font=self._description_font, fill=description_color)
 
 
 class SessionDetailsSections(tk.Frame):
-    """Render the nonempty groups, reusing buttons as the conversation updates."""
+    """Keep file access visible and reuse the rows as the conversation updates."""
 
     def __init__(self, parent, open_row, bind_wheel, on_layout, *, add_files):
         super().__init__(parent, bg=parent.cget('bg'))
@@ -78,6 +80,7 @@ class SessionDetailsSections(tk.Frame):
         self._items = {group: () for group in _HEADINGS}
         self._limits = dict.fromkeys(_HEADINGS, _PREVIEW_ROWS)
         self._frames = {}
+        self._counts = {}
         self._rows = {}
         self._footers = {}
         self.item_buttons = {}
@@ -87,33 +90,45 @@ class SessionDetailsSections(tk.Frame):
         scale = display_scale(self)
         for index, (group, heading) in enumerate(_HEADINGS.items()):
             section = self._frames[group] = tk.Frame(self, bg=self.cget('bg'))
-            section.grid(row=index, column=0, sticky='ew', pady=(round(8 * scale), round(2 * scale)))
+            section.grid(row=index, column=0, sticky='ew', pady=(round(5 * scale), 0))
             if group != 'files':
                 section.grid_remove()
-            tk.Frame(section, bg=C['line'], height=max(1, round(scale))).pack(fill='x', pady=(0, round(8 * scale)))
+            tk.Frame(section, bg=C['card_border'], height=max(1, round(scale))).pack(
+                fill='x', pady=(0, round(4 * scale)))
             header = tk.Frame(section, bg=self.cget('bg'))
-            header.pack(fill='x', pady=(0, round(3 * scale)))
+            header.pack(fill='x', pady=(0, round(2 * scale)))
             if group == 'files':
-                FlatButton(header, '添加', add_files, icon='plus', variant='ghost',
-                           height=26, font_size=9).pack(side='right')
-            label(header, heading, size=10, color=C['muted'], anchor='w').pack(side='left', fill='x', expand=True)
-            rows = self._rows[group] = tk.Frame(section, bg=self.cget('bg'))
-            rows.pack(fill='x')
+                FlatButton(header, '添加', add_files, icon='plus', variant='link', width=28,
+                           height=24, font_size=9).pack(side='right')
+            label(header, heading, size=10, bold=True).pack(side='left')
+            self._counts[group] = label(header, size=9, color=C['muted'])
+            if group == 'changes':
+                self._change_notice = label(section, size=9, color=C['muted'], justify='left', anchor='w')
+                self._change_notice.bind('<Configure>', lambda event: event.widget.configure(
+                    wraplength=max(1, event.width)))
+            self._rows[group] = tk.Frame(section, bg=self.cget('bg'))
             footer = self._footers[group] = tk.Frame(section, bg=self.cget('bg'))
             self.item_buttons[group] = []
             self.more_buttons[group] = FlatButton(footer, '', lambda key=group: self._show_more(key),
                                                   icon='chevron_down', icon_side='right', variant='ghost',
-                                                  height=26, font_size=9)
+                                                  height=24, font_size=9)
             self.collapse_buttons[group] = FlatButton(footer, '收起', lambda key=group: self._collapse(key),
-                                                      variant='ghost', width=36, height=26, font_size=9)
+                                                      variant='ghost', width=36, height=24, font_size=9)
         self._bind_wheel(self)
 
-    def refresh(self, groups, session_id):
+    def refresh(self, groups, session_id, *, change_notice=''):
         switched = session_id != self._session_id
         if switched:
             self._session_id = session_id
             self._limits = dict.fromkeys(_HEADINGS, _PREVIEW_ROWS)
-        changed = False
+        changed = change_notice != self._change_notice.cget('text')
+        if changed:
+            self._change_notice.configure(text=change_notice)
+            if change_notice:
+                rows = self._rows['changes']
+                self._change_notice.pack(fill='x', before=rows if rows.winfo_manager() else None)
+            else:
+                self._change_notice.pack_forget()
         for group in _HEADINGS:
             items = tuple(groups.get(group, ()))
             if not switched and items == self._items[group]:
@@ -152,7 +167,8 @@ class SessionDetailsSections(tk.Frame):
                 if buttons[index].cget('state') != state:
                     buttons[index].configure(state=state)
                 continue
-            button = _DetailButton(self._rows[group], caption, lambda pos=index: self._open_at(group, pos))
+            button = _DetailButton(self._rows[group], caption, lambda pos=index: self._open_at(group, pos),
+                                   variant='link' if group == 'sources' else 'ghost')
             if state == 'disabled':
                 button.configure(state=state)
             button.pack(fill='x')
@@ -160,6 +176,15 @@ class SessionDetailsSections(tk.Frame):
             buttons.append(button)
 
         section, footer = self._frames[group], self._footers[group]
+        count, rows = self._counts[group], self._rows[group]
+        if visible:
+            count.configure(text=str(len(items)))
+            count.pack(side='left', padx=(round(6 * display_scale(self)), 0))
+            if not rows.winfo_manager():
+                rows.pack(fill='x')
+        else:
+            count.pack_forget()
+            rows.pack_forget()
         if visible or group == 'files':
             section.grid()
         else:

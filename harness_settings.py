@@ -53,6 +53,8 @@ def checked_executable(value):
         raise ValueError('执行组件尚未准备好。请到设置 → 编程工具选择组件并检查连接；草稿已保留。')
     _workspace(path.parent)
     _checked_stat(path)
+    if path.name.casefold() == 'deepseek harness.exe' and (path.parent / 'resources' / 'app.asar').is_file():
+        raise ValueError('选中的是 DeepSeek Harness 桌面程序。请点击“安装执行组件”，或选择支持 ACP 的 SDK 运行程序。')
     return str(path)
 
 
@@ -90,10 +92,14 @@ def initialize(client, cancel_event=None):
     return result
 
 
-def supports_resume(initialized):
+def _capability_group(initialized, name):
     capabilities = initialized.get('agentCapabilities', {})
-    session = capabilities.get('sessionCapabilities', {}) if isinstance(capabilities, dict) else {}
-    return isinstance(session, dict) and isinstance(session.get('resume'), dict)
+    group = capabilities.get(name) if isinstance(capabilities, dict) else None
+    return group if isinstance(group, dict) else {}
+
+
+def supports_resume(initialized):
+    return isinstance(_capability_group(initialized, 'sessionCapabilities').get('resume'), dict)
 
 
 def probe(executable, cancel_event=None, *, mcp_servers=None):
@@ -125,8 +131,30 @@ def probe(executable, cancel_event=None, *, mcp_servers=None):
                     client.request('session/resume', {'sessionId': identity, 'cwd': str(workspace), 'mcpServers': connectors},
                                    timeout=30, cancel_event=cancel_event)
                     client.request('session/close', {'sessionId': identity}, timeout=15, cancel_event=cancel_event)
-                return {'version': str(initialized.get('agentInfo', {}).get('version', '未知'))[:80],
-                        'resume': resumable, 'message': '已验证新建、关闭及支持的恢复流程；未调用模型。'}
+                # ACP lists only inactive sessions. Verify it after the final close,
+                # using the same disposable workspace as the filter.
+                session_list = None
+                if isinstance(_capability_group(initialized, 'sessionCapabilities').get('list'), dict):
+                    try:
+                        listing = client.request('session/list', {'cwd': str(workspace)}, timeout=15,
+                                                 cancel_event=cancel_event)
+                        listed = listing.get('sessions') if isinstance(listing, dict) else None
+                        session_list = isinstance(listed, list) and any(
+                            isinstance(row, dict) and row.get('sessionId') == identity for row in listed)
+                    except ACPCancelled:
+                        raise
+                    except ACPError:
+                        session_list = False
+                agent = initialized.get('agentInfo')
+                version = agent.get('version') if isinstance(agent, dict) else None
+                return {
+                    'version': version[:80] if isinstance(version, str) and version else '未知',
+                    'resume': resumable,
+                    'session_list': session_list,
+                    'http_mcp': _capability_group(initialized, 'mcpCapabilities').get('http') is True,
+                    'image_prompt': _capability_group(initialized, 'promptCapabilities').get('image') is True,
+                    'message': '已验证新建和关闭会话，未调用模型。',
+                }
         except ACPCancelled:
             raise
         except ACPError:

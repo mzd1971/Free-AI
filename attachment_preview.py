@@ -1,5 +1,6 @@
 """Bounded, local inspection of files selected in the chat composer."""
 
+import base64
 import codecs
 from dataclasses import dataclass
 from io import BytesIO
@@ -10,20 +11,25 @@ import stat
 import sys
 from zipfile import BadZipFile, ZipFile
 
+from delimited_preview import DelimitedTable, read_table
 from office_documents import FORMATS, read_office
+from video_recognition import MAX_FILE_BYTES, VIDEO_SUFFIXES, is_video_path, preview_video
 
 
 ALL_FILE_FILTER = ('所有文件', '*.*')
 OFFICE_FILE_FILTER = ('办公文档', '*.pdf *.docx *.xlsx *.pptx *.doc *.xls *.ppt')
+IMAGE_FILE_FILTER = ('图片', '*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff *.ico *.avif')
 FILE_FILTERS = [
     ALL_FILE_FILTER,
-    ('图片', '*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff *.ico *.avif'),
+    IMAGE_FILE_FILTER,
+    ('视频', ' '.join('*' + suffix for suffix in sorted(VIDEO_SUFFIXES))),
     OFFICE_FILE_FILTER,
     ('文字和数据', '*.txt *.md *.csv *.tsv *.json *.jsonl *.xml *.yaml *.yml *.log'),
 ]
 MAX_TEXT = 10_000
 MAX_HEADER = 64 * 1024
 MAX_DOCUMENT = 16 * 1024 * 1024
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
 PDF_WHEEL = Path(__file__).resolve().parent / 'third_party' / 'pdf' / 'pypdf-7.2.0-py3-none-any.whl'
 TEXT_SUFFIXES = frozenset('txt md markdown rst csv tsv json jsonl ndjson yaml yml toml ini cfg conf log '
@@ -45,6 +51,8 @@ class FilePreview:
     png: bytes = b''
     can_attach_image: bool = False
     can_insert_text: bool = False
+    table: DelimitedTable | None = None
+    can_attach_video: bool = False
 
     def draft_text(self):
         scope = '（节选）' if self.truncated else ''
@@ -78,8 +86,6 @@ def _pillow():
 
 
 def _image_preview(path, size, kind, image_box):
-    from local_runtime import MAX_IMAGE_BYTES
-
     if size > MAX_DOCUMENT:
         return FilePreview(path, kind, size, note='图片超过 16 MiB，缩小后即可预览。')
     Image, ImageOps = _pillow()
@@ -103,11 +109,11 @@ def _image_preview(path, size, kind, image_box):
     return FilePreview(path, kind + ' 图片', size, note=note, png=png, can_attach_image=compatible)
 
 
-def vision_png(path):
+def _vision_png(raw, kind):
     """Convert an additional supported image format using its first frame."""
     Image, ImageOps = _pillow()
     try:
-        with Image.open(path, formats=[CONVERTED_IMAGES[path.suffix.lower()]]) as image:
+        with Image.open(BytesIO(raw), formats=[kind]) as image:
             if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise ValueError('图片超过 2400 万像素，请缩小后再试。')
             converted = ImageOps.exif_transpose(image)
@@ -117,6 +123,31 @@ def vision_png(path):
                 return buffer.getvalue()
     except OSError as error:
         raise ValueError('无法载入图片，请确认格式和文件完整性。') from error
+
+
+def vision_image_content(image_path, *, allow_bmp=True):
+    path = Path(image_path)
+    suffix = path.suffix.lower()
+    allowed = CONVERTED_IMAGES.get(suffix) or next(
+        (kind for kind, suffixes in VISION_SUFFIXES.items() if suffix in suffixes), None)
+    if allowed is None:
+        raise ValueError('请选择 PNG、JPG、BMP、GIF、WebP、TIFF、ICO 或 AVIF 图片。')
+    if not path.is_file():
+        raise ValueError('选择的图片不存在，请重新选择。')
+    with path.open('rb') as stream:
+        raw = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError('图片超过 15 MiB，请缩小图片后再试。')
+    kind = _image_format(raw[:16])
+    if kind != allowed:
+        raise ValueError('图片的实际格式与文件名不符，请重新选择。')
+    mime = {'PNG': 'image/png', 'JPEG': 'image/jpeg', 'BMP': 'image/bmp'}.get(kind)
+    if mime is None or (kind == 'BMP' and not allow_bmp):
+        raw, mime = _vision_png(raw, kind), 'image/png'
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError('图片超过 15 MiB，请缩小图片后再试。')
+    encoded = base64.b64encode(raw).decode('ascii')
+    return {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{encoded}'}}
 
 
 def _pdf_preview(path, size):
@@ -193,7 +224,8 @@ def _text_preview(path, size, header):
         kind = kind or (suffix.upper() + ' 文本' if suffix in TEXT_SUFFIXES else '纯文本')
         return FilePreview(path, kind, size, text=text[:MAX_TEXT],
                            note=name.upper() if text.strip() else '文件中没有可加入的文字。',
-                           truncated=len(text) > MAX_TEXT or size > len(header), can_insert_text=bool(text.strip()))
+                           truncated=len(text) > MAX_TEXT or size > len(header), can_insert_text=bool(text.strip()),
+                           table=read_table(text, path.suffix.lower(), incomplete=size > len(header)))
     return None
 
 
@@ -216,7 +248,7 @@ def _binary_kind(path, header):
     return None
 
 
-def inspect_file(path, image_box=(800, 500)):
+def inspect_file(path, image_box=(800, 500), *, manager=None):
     path = Path(path)
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
@@ -240,6 +272,11 @@ def inspect_file(path, image_box=(800, 500)):
             return _zip_preview(path, size)
         if header.startswith(b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1') and suffix in OFFICE_LEGACY:
             return FilePreview(path, OFFICE_LEGACY[suffix], size, note='请在 Office 转换插件中转换为新版格式。')
+        if is_video_path(path) and size and not header.startswith(b'MZ'):
+            if size > MAX_FILE_BYTES:
+                raise ValueError('单次识别最多支持 2 GiB。请先截成较短片段。')
+            png, note = preview_video(path, manager, image_box=image_box)
+            return FilePreview(path, suffix[1:].upper() + ' 视频', size, note=note, png=png, can_attach_video=True)
     except (BadZipFile, ImportError, OSError, RuntimeError, ValueError) as error:
         return FilePreview(path, suffix.lstrip('.').upper() or '文件', size,
                            note='无法读取预览。' + (str(error) if isinstance(error, ValueError) else '文件可能已损坏或缺少读取组件。'))

@@ -16,6 +16,85 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 
+def exercise_experience_reference(test, scenario, workspace, row, original):
+    from conversation_popovers import ConversationExcerptPopover
+    from memory_policy import user_text_blocks
+
+    app = scenario.app
+    fresh = app.sessions.create(app.ai_id)
+    app.sessions.set_project_settings(fresh, {'enabled': True, 'workspace': str(workspace)})
+    app.choose_session(fresh)
+    test.assertTrue(app.project.enabled.get())
+    test.assertEqual(app.project.workspace.get(), str(workspace))
+    draft = '引用相关经验前，请保留这段补充。'
+    attachment = workspace.parent / 'reference-fixture.csv'
+    attachment.write_text('copies,pages\n3,12\n', encoding='utf-8')
+    scenario.put(app.input, draft)
+    app.skill_file = str(attachment)
+    app._refresh_draft_attachments()
+    scenario.update()
+
+    def find_preview(query):
+        menu = app.attachment_menu()
+        test.assertIn('project-experience', menu.rows)
+        picker = menu.rows['project-experience'].invoke()
+        test.assertTrue(picker.opened)
+        picker.query.set(query)
+        scenario.wait_for(lambda: row['id'] in picker.rows)
+        picker.rows[row['id']].invoke()
+        scenario.wait_for(lambda: isinstance(app._conversation_popover[-1], ConversationExcerptPopover)
+                          and app._conversation_popover[-1].opened)
+        return app._conversation_popover[-1]
+
+    popover = find_preview(row['title'])
+    quotation = popover.preview.get('1.0', 'end-1c')
+    test.assertTrue(any(line.startswith('> ') and row['title'] in line for line in quotation.splitlines()))
+    test.assertIn('multiply copies by pages per book', quotation)
+    test.assertIn('退出码 0', quotation)
+    test.assertEqual(popover.source_button.cget('text'), '查看原任务')
+    test.assertEqual(scenario.draft(), draft)
+    test.assertEqual(app.history, [])
+    test.assertEqual(app.skill_file, str(attachment))
+
+    popover.insert_button.invoke()
+    scenario.update()
+    inserted = scenario.draft()
+    test.assertTrue(inserted.startswith(draft))
+    test.assertIn(quotation, inserted)
+    test.assertEqual(list(user_text_blocks(inserted)), [draft])
+    test.assertEqual(app.skill_file, str(attachment))
+    test.assertEqual(app.session_id, fresh)
+    test.assertEqual(app.history, [])
+    test.assertEqual(app.sessions.messages(fresh), [])
+    test.assertFalse(app.busy)
+
+    popover = find_preview('multiply copies by')
+    popover.insert_button.invoke()
+    scenario.update()
+    test.assertEqual(scenario.draft(), inserted)
+
+    find_preview(row['title']).source_button.invoke()
+    scenario.wait_for(lambda: app.session_id == original)
+    test.assertTrue(app.project.cards[0].expanded)
+    app.choose_session(fresh)
+    scenario.update()
+    test.assertEqual(scenario.draft(), inserted)
+    test.assertEqual(app.skill_file, str(attachment))
+
+    another = workspace.parent / 'OtherProject'
+    another.mkdir()
+    app.project.select_workspace(another)
+    scenario.update()
+    picker = app.open_project_experiences()
+    test.assertTrue(picker.opened)
+    picker.query.set(row['title'])
+    scenario.wait_for(lambda: picker._search_job is None and picker._result_job is None)
+    test.assertTrue(picker.opened)
+    test.assertEqual(picker.empty_message, picker._missing_message)
+    test.assertNotIn(row['id'], picker.rows)
+    picker.dismiss()
+
+
 def exercise(test, report=None):
     from ai_migration import collect_bundle, import_bundle
     from app_state import Sessions
@@ -67,40 +146,70 @@ def exercise(test, report=None):
                 'The source was the original project task and its passing check with exit code 0.')
     title = 'PageCounter total_pages verification'
     if report is None:
+        from ui_kit import FlatButton
+
+        scenario.put(app.input, '保存这条项目草稿。')
+        app.show_current_files()
+        scenario.update()
+        checks = app._detail_sections.item_buttons['checks']
+        checks[0].invoke()
+        preview = app._sidebar_preview
+
+        def sidebar_action(caption):
+            return next(button for section in preview.content.winfo_children()
+                        for button in section.winfo_children()
+                        if isinstance(button, FlatButton) and button.cget('text') == caption)
+
+        save_button = sidebar_action('记为经验')
         with patch('project_chat.ExperienceReview', return_value=SimpleNamespace(result=None)):
-            card.experience_button.invoke()
+            save_button.invoke()
         test.assertFalse(app.personal_memory.list(agent_id=owner, workspace=str(workspace)))
-        with patch('project_chat.ExperienceReview', return_value=SimpleNamespace(result=(title, proposal))) as review:
-            card.experience_button.invoke()
-            card.experience_button.invoke()
-        test.assertIn('退出码 0', review.call_args.args[-1])
     else:
-        from project_experience import ExperienceReview
+        save_button = card.experience_button
+    from project_experience import ExperienceReview
 
-        displayed_proof = []
+    displayed_proof = []
 
-        def confirm_dialog():
-            dialog = next((child for child in root.winfo_children() if isinstance(child, ExperienceReview)), None)
-            if dialog is None or not hasattr(dialog, 'summary'):
-                root.after(20, confirm_dialog)
-                return
-            displayed_proof.append(dialog.draft[2])
-            dialog.heading.delete(0, 'end')
-            dialog.heading.insert(0, title)
-            scenario.put(dialog.summary, proposal)
-            dialog.ok()
+    def confirm_dialog():
+        dialog = next((child for child in root.winfo_children() if isinstance(child, ExperienceReview)), None)
+        if dialog is None or not hasattr(dialog, 'summary'):
+            root.after(20, confirm_dialog)
+            return
+        displayed_proof.append(dialog.draft[2])
+        dialog.heading.delete(0, 'end')
+        dialog.heading.insert(0, title)
+        scenario.put(dialog.summary, proposal)
+        dialog.ok()
 
-        timer = root.after(20, confirm_dialog)
-        card.experience_button.invoke()
-        root.after_cancel(timer)
-        test.assertTrue(displayed_proof and '退出码 0' in displayed_proof[0], displayed_proof)
+    timer = root.after(20, confirm_dialog)
+    save_button.invoke()
+    root.after_cancel(timer)
+    test.assertTrue(displayed_proof and '退出码 0' in displayed_proof[0], displayed_proof)
     row, = app.personal_memory.list(agent_id=owner, workspace=str(workspace))
     test.assertEqual(row['title'], title)
     test.assertTrue(row['verified'])
     test.assertIn(original, row['evidence'])
+    if report is None:
+        sidebar_action('查看任务经验').invoke()
+        scenario.update()
+        test.assertEqual(app.memories.identity, row['id'])
+        test.assertEqual(app.memories.conversation_button.cget('text'), '回到原任务')
+        test.assertEqual(scenario.draft(), '保存这条项目草稿。')
+        app.memories.toggle()
+        app.load_conversation(original)
+        app.show_current_files()
+        scenario.update()
+        test.assertEqual(checks[0].description, '需重新运行')
+        checks[0].invoke()
+        sidebar_action('查看任务经验').invoke()
+        scenario.update()
+        test.assertEqual(app.memories.identity, row['id'])
+        app.memories.toggle()
     other = app.sessions.create_ai('另一个 AI', '')['id']
     test.assertEqual(app.personal_memory.list(agent_id=other, workspace=str(workspace)), [])
     test.assertEqual(app.personal_memory.list(agent_id=owner), [])
+    if report is None:
+        exercise_experience_reference(test, scenario, workspace, row, original)
 
     app.new_conversation()
     app.project.workspace.set(str(workspace))
@@ -137,8 +246,35 @@ def exercise(test, report=None):
     test.assertRegex(answer.casefold(), r'multipl|\bcopies\s*\*|相乘|乘以')
     test.assertRegex(answer.casefold(), r'\b(?:exit|return)\s+code\b[^.;\n\d]{0,26}\b0\b|退出码[^。\d]{0,10}0')
     panel = app.memories
-    panel.show()
-    panel._switch_view('experiences')
+    if report is None:
+        followup = app.session_id
+        app.sessions.append(followup, 'user', 'Apply the verified PageCounter procedure again.')
+        cited = {**result, 'status': 'completed', 'memory_ids': [row['id'], row['id'], None]}
+        app.sessions.append_project_reply(followup, cited, str(workspace), '')
+        app.sessions.append(followup, 'user', 'Run a check in a different project.')
+        app.sessions.append_project_reply(followup, cited, str(workspace.parent), '')
+        test.assertTrue(app.load_conversation(followup))
+        scenario.update()
+        referenced, unrelated = app.project.cards
+        unrelated.toggle()
+        test.assertFalse(unrelated.citations_button.winfo_manager())
+        referenced.toggle()
+        scenario.update()
+        test.assertEqual(referenced.citations_button.cget('text'), '本轮参考经验 · 1',
+                         (referenced.expanded, referenced.workspace, referenced.result, row))
+        popover = referenced.citations_button.invoke()
+        if popover is None:
+            popover = app._conversation_popover[-1]
+        citation, = popover.rows.values()
+        test.assertEqual(citation.option.title, title)
+        test.assertIn('当时验收通过 · 退出码 0', citation.option.description)
+        citation.invoke()
+        scenario.update()
+        test.assertEqual(app.session_id, original)
+        test.assertTrue(app.project.cards[0].expanded)
+        app.choose_session(followup)
+    app.open_plugin_action('verified-experience')
+    test.assertEqual(panel._view, 'experiences')
     position = next(i for i, item in enumerate(panel.rows) if item['id'] == row['id'])
     panel.listbox.selection_clear(0, 'end')
     panel.listbox.selection_set(position)

@@ -9,7 +9,7 @@ from conversation_popovers import ActionOption
 from keyboard_shortcuts import is_ime_event
 from ui_kit import COLORS as C, FlatButton, ScrollArea, label, ui_font
 from ui_popover import Popover
-from ui_vectors import brand_image, icon_image
+from ui_vectors import brand_image, disc_image, icon_image
 
 
 ACTIVITY_VIEW_KEY = 'client_sidebar_activity_view'
@@ -54,6 +54,7 @@ def _clip(text, width, font):
 class _ChatRow(FlatButton):
     def __init__(self, parent, title, choose, actions, *, height=34):
         self.actions = actions
+        self.unread = False
         super().__init__(parent, title, choose, icon='file', variant='ghost',
                          anchor='w', height=height, font_size=10, radius=9)
         self.bind('<Button-3>', self._open_actions)
@@ -72,10 +73,19 @@ class _ChatRow(FlatButton):
         return super()._activate(event)
 
     def _draw_icon_content(self, width, height, color):
-        super()._draw_icon_content(self._actions_start(width), height, color)
+        super()._draw_icon_content(self._content_end(width), height, color)
         self._draw_actions(width, height / 2, color)
 
+    def _content_end(self, width):
+        end = self._actions_start(width)
+        return end - round(13 * self._display_scale) if self.unread else end
+
     def _draw_actions(self, width, y, color):
+        if self.unread:
+            size = round(7 * self._display_scale)
+            x = self._actions_start(width) - round(6 * self._display_scale)
+            self.create_image(x, y, image=disc_image(self, size, size, C['accent']),
+                              tags='unread-dot')
         if self.hovered or self.focus_get() == self or self.variant == 'selected':
             size = round(16 * self._display_scale)
             self.create_image((self._actions_start(width) + width) / 2, y,
@@ -96,7 +106,7 @@ class _ActivityChatRow(_ChatRow):
     def _draw_icon_content(self, width, height, color):
         scale = self._display_scale
         left, gap = round(10 * scale), round(7 * scale)
-        end = self._actions_start(width)
+        end = self._content_end(width)
         usable = end - left
         if usable <= 0:
             return
@@ -139,15 +149,17 @@ class ConversationSidebar(tk.Frame):
     def __init__(self, app):
         self.app = app
         px = self.px = app.px
-        super().__init__(app.root, bg=C['side'], width=px(260))
+        super().__init__(app.root, bg=C['side'], width=px(226))
         self.pack_propagate(False)
         tk.Frame(self, bg=C['card_border'], width=px(1)).pack(side='right', fill='y')
         brand = tk.Frame(self, bg=C['side'])
-        brand.pack(fill='x', padx=px(10), pady=(px(17), px(12)))
-        self.search_button = FlatButton(brand, '', app.search_sessions, icon='search',
+        brand.pack(fill='x', padx=px(8), pady=(px(12), px(9)))
+        actions = tk.Frame(self, bg=C['side'])
+        actions.pack(fill='x', padx=px(10))
+        self.search_button = FlatButton(actions, '', app.search_sessions, icon='search',
                                         variant='ghost', width=34, height=34, font_size=10)
         self.search_button.pack(side='right')
-        self.activity_button = FlatButton(brand, '', app.toggle_activity_view, icon='activity',
+        self.activity_button = FlatButton(actions, '', app.toggle_activity_view, icon='activity',
                                           variant='ghost', width=34, height=34, radius=17, font_size=10)
         self.activity_button.pack(side='right', padx=(0, px(2)))
         self._activity_hint = label(self, size=9, color=C['text'], padx=px(8), pady=px(4))
@@ -160,11 +172,11 @@ class ConversationSidebar(tk.Frame):
                                       icon_side='right', variant='ghost', height=36, font_size=12, radius=9)
         self.mode_button.pack(side='left')
 
-        self.new_chat_button = FlatButton(self, '新对话', app.new_conversation,
-            icon='plus', variant='accent', anchor='w', height=40, font_size=11, radius=10)
-        self.new_chat_button.pack(fill='x', padx=px(12))
+        self.new_chat_button = FlatButton(actions, '新对话', app.new_conversation,
+            icon='plus', variant='secondary', anchor='w', height=36, font_size=11, radius=9)
+        self.new_chat_button.pack(side='left', fill='x', expand=True, padx=(0, px(4)))
         self.history = ScrollArea(self, bg=C['side'], scrollbar=True)
-        self.history.pack(fill='both', expand=True, padx=(px(12), px(5)), pady=(px(9), px(8)))
+        self.history.pack(fill='both', expand=True, padx=(px(10), px(5)), pady=(px(8), px(8)))
         self.rows = {}
         self.project_headers = {}
         self.section_headers = {}
@@ -205,19 +217,23 @@ class ConversationSidebar(tk.Frame):
         active = self.app.session_id
         self._archived = tuple(archived)
         view = (self.app.ai_id, self.activity_view)
+        unread_ids = self.app._unread_sessions
+        unread = set(unread_ids)
         running, today = None, None
         if self.activity_view:
             rows = self.app.sessions.activity_rows(self.app.ai_id, active_id=active)
             running = active if self.app._conversation_task_running() else None
             today = datetime.now().astimezone().date()
         self._pinned = {row[0] for row in rows if row[3]}
-        rendered = (view, tuple(rows), self._archived if not self.activity_view else (), running, today)
+        unread_priority = tuple(identity for identity in unread_ids
+                                if identity != running and identity not in self._pinned) if self.activity_view else ()
+        rendered = (view, tuple(rows), self._archived if not self.activity_view else (), running, today, unread_priority)
         if rendered != self._rendered:
             if self._rendered is not None:
                 self._scroll_positions[self._rendered[0]] = self.history.canvas.yview()[0]
             first = self._scroll_positions.get(view, 0)
             self._rendered = rendered
-            self._rebuild(rows, running=running, today=today)
+            self._rebuild(rows, running=running, today=today, unread_priority=unread_priority)
             self.history.canvas.yview_moveto(first)
             rebuild = True
         else:
@@ -232,8 +248,13 @@ class ConversationSidebar(tk.Frame):
                     for key in self._row_groups[active]:
                         if key in self._collapsed:
                             self._toggle_group(key)
+        for identity, row in self.rows.items():
+            marked = identity in unread and self._row_groups[identity][0] != 'archived'
+            if marked != row.unread:
+                row.unread = marked
+                row.draw()
 
-    def _rebuild(self, rows, *, running=None, today=None):
+    def _rebuild(self, rows, *, running=None, today=None, unread_priority=()):
         for child in self.history.body.winfo_children():
             child.destroy()
         self.rows.clear()
@@ -242,7 +263,7 @@ class ConversationSidebar(tk.Frame):
         self._groups.clear()
         self._row_groups.clear()
         if self.activity_view:
-            self._build_activity(rows, running, today)
+            self._build_activity(rows, running, today, unread_priority)
             self.history.bind_wheel(self.history.body)
             return
         pinned, recent, projects = [], [], {}
@@ -272,17 +293,21 @@ class ConversationSidebar(tk.Frame):
                 anchor='w', padx=self.px(12), pady=self.px(6))
         self.history.bind_wheel(self.history.body)
 
-    def _build_activity(self, rows, running, today):
+    def _build_activity(self, rows, running, today, unread_priority):
         groups = {}
         priority = []
+        unread_rows = dict.fromkeys(unread_priority)
         for row in rows:
             identity, _, _, pinned, updated, _ = row
             if identity == running:
                 priority.insert(0, row)
             elif pinned:
                 priority.append(row)
+            elif identity in unread_rows:
+                unread_rows[identity] = row
             else:
                 groups.setdefault(_activity_date(updated, today), []).append(row)
+        priority.extend(row for row in unread_rows.values() if row is not None)
         if priority:
             self._activity_group('activity-priority', '优先事项', priority, running)
         for (day, title), items in groups.items():
@@ -382,8 +407,11 @@ class ConversationSidebar(tk.Frame):
                                         lambda: self._set_archive(identity, False)))
         else:
             pinned = identity in self._pinned
+            unread = identity in app._unread_sessions
             actions.extend((ActionOption('pin', '取消置顶' if pinned else '置顶对话', '', 'pin',
                                          lambda: self._set_pin(identity, not pinned)),
+                            ActionOption('unread', '标为已读' if unread else '标为未读', '',
+                                         'check' if unread else 'eye', lambda: self._set_unread(identity, not unread)),
                             ActionOption('archive', '归档对话', '', 'archive',
                                          lambda: self._set_archive(identity, True))))
         return (('', actions),)
@@ -423,6 +451,13 @@ class ConversationSidebar(tk.Frame):
             self.app.status.set('未能保存置顶状态，请重试。')
             return
         self._refresh_chat(identity)
+
+    def _set_unread(self, identity, unread):
+        previous = self.rows.get(identity)
+        if self.app.set_chat_unread(identity, unread):
+            row = self.rows.get(identity)
+            if row is not previous:
+                (row or self.search_button).focus_set()
 
     def _refresh_chat(self, identity):
         self.app.refresh_recent()

@@ -19,7 +19,9 @@ class FilePreviewTests(unittest.TestCase):
             path = Path(directory) / '核对.csv'
             path.write_text('商品,价格\n模型,16', encoding='utf-8-sig')
             receipt = {**inspect_file(path.name, workspace=directory), 'workspace': directory}
-            self.assertEqual(read_preview(path.name, receipt).content, '商品,价格\n模型,16')
+            preview = read_preview(path.name, receipt)
+            self.assertEqual(preview.content, '商品,价格\n模型,16')
+            self.assertEqual(preview.table.rows, (('商品', '价格'), ('模型', '16')))
             path.write_text('其他版本', encoding='utf-8')
             self.assertIn('已修改', read_preview(path.name, receipt).content)
             self.assertEqual(read_preview(path.name).kind, 'notice')
@@ -43,7 +45,9 @@ class FilePreviewTests(unittest.TestCase):
 def native_scenario():
     import time
     import tkinter as tk
+    from tkinter import ttk
 
+    from delimited_preview import DelimitedPreview
     from test_client_composer import NativeComposerScenario
     from ui_kit import FlatButton
 
@@ -72,15 +76,34 @@ def native_scenario():
                 time.sleep(.01)
             raise AssertionError((app._sidebar_preview.title.cget('text'), scenario.errors))
 
-        def preview_text(widget):
-            return next((child for frame in widget.content.winfo_children() for child in frame.winfo_children()
-                         if child.winfo_class() == 'Text'), None)
+        def find_child(widget, kind):
+            for child in widget.winfo_children():
+                if isinstance(child, kind):
+                    return child
+                match = find_child(child, kind)
+                if match is not None:
+                    return match
+            return None
+
+        def check_table(widget):
+            wait(lambda: find_child(widget, ttk.Treeview) is not None)
+            table_view = find_child(widget, DelimitedPreview)
+            tree = find_child(table_view, ttk.Treeview)
+            assert tree.winfo_viewable()
+            assert tuple(tree.item(item, 'values') for item in tree.get_children()) == (('项目', '数量'), ('照片', '2'))
+            table_view.toggle.invoke()
+            source = find_child(table_view, tk.Text)
+            assert source.get('1.0', 'end-1c') == '项目,数量\n照片,2'
+            assert source.cget('state') == 'disabled'
+            table_view.toggle.invoke()
+            assert find_child(table_view, ttk.Treeview) is not None
 
         with patch('client_app.filedialog.askopenfilenames', return_value=(str(picture), str(table))):
             app.add_sidebar_files()
         wait(lambda: app._sidebar_preview._image is not None)
         preview = app._sidebar_preview
         assert preview.winfo_viewable() and not app._project_drawer
+        assert preview.heading_icon.cget('icon') == 'image'
         assert app.input.get('1.0', 'end-1c') == ''
         assert 100 < preview._image.width() < 640
         preview.back_button.invoke()
@@ -88,8 +111,19 @@ def native_scenario():
         buttons = app._detail_sections.item_buttons['files']
         assert len(buttons) == 2 and buttons[1].winfo_viewable()
         buttons[1].invoke()
-        wait(lambda: preview_text(preview) is not None)
-        assert preview_text(preview).get('1.0', 'end-1c') == '项目,数量\n照片,2'
+        check_table(preview)
+        assert preview.heading_icon.cget('icon') == 'grid'
+        assert not preview.location.winfo_manager()
+
+        app.input.insert('1.0', '当前草稿')
+        confirmed = []
+        with patch('ui_popover._monitor_work_area', return_value=(0, 0, 16000, 16000)):
+            attachment = app._open_attachment_preview(app.input, (('报价', table),), add=confirmed.append)
+            check_table(attachment)
+            assert app.input.get('1.0', 'end-1c') == '当前草稿'
+            assert confirmed == []
+            attachment.insert_button.invoke()
+            assert len(confirmed) == 1 and confirmed[0].text == '项目,数量\n照片,2'
 
         width, height = root.minsize()
         root.geometry(f'{width}x{height}+9000+9000')
@@ -118,13 +152,12 @@ def native_scenario():
         action = next(child for child in actions.winfo_children()
                       if isinstance(child, FlatButton) and child.cget('text') == '侧栏预览')
         action.invoke()
-        wait(lambda: preview_text(preview) is not None)
-        assert preview_text(preview).get('1.0', 'end-1c') == '项目,数量\n照片,2'
+        check_table(preview)
 
         app.new_conversation()
         with patch('client_app.filedialog.askopenfilenames', return_value=(str(table),)):
             app.add_sidebar_files()
-        wait(lambda: preview_text(preview) is not None)
+        check_table(preview)
         app.select_skill('calculator')
         app.input.insert('1.0', '1 + 1')
         with patch.object(app, 'submit'):

@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import hashlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -192,6 +193,39 @@ class AgentMemoryTests(unittest.TestCase):
             self.store.remember('不能全局化', '尝试跨助手。', scope='global')
         with self.assertRaises(ValueError):
             self.store.remember('缺少项目', '没有工作区。', scope='project')
+
+    def test_project_experience_lookup_matches_the_exact_verified_source_and_workspace(self):
+        first, second = self.root / 'first', self.root / 'second'
+        first.mkdir()
+        second.mkdir()
+        source = {'agent_id': 'Writer', 'workspace': first, 'session_id': 'session', 'reply_id': 7}
+        original, saved = self.store.save_project_experience('同名做法', '更早核验的原记录。', **source)
+        self.assertTrue(saved)
+        self.assertEqual(original['id'], hashlib.sha256(b'["writer", "session", "7"]').hexdigest())
+        later_source = {**source, 'reply_id': 8}
+        later, saved = self.store.save_project_experience('同名做法', '后来核验的独立记录。', **later_source)
+        self.assertTrue(saved)
+        shared = self.store.remember_shared_experience('原话', '一般回答', agent_id='writer',
+                                                     session_id='session', turn_key=9, workspace=first)
+        self.assertEqual(shared['kind'], 'experience')
+
+        reopened = AgentMemoryStore(self.root)
+        self.assertEqual(reopened.project_experience(**{**source, 'agent_id': 'WRITER', 'workspace': first / '.'}),
+                         original)
+        self.assertEqual(reopened.project_experience(**later_source), later)
+        for changes in ({'workspace': second}, {'workspace': ''}, {'agent_id': 'reviewer'},
+                        {'session_id': 'different'}, {'reply_id': 9}, {'reply_id': True}):
+            with self.subTest(changes=changes):
+                self.assertIsNone(reopened.project_experience(**{**source, **changes}))
+
+        legacy = original['evidence'].split('\n保存时间（UTC）：', 1)[0]
+        with closing(sqlite3.connect(reopened.path)) as db, db:
+            db.execute('UPDATE memories SET evidence=? WHERE id=?', (legacy, original['id']))
+        self.assertEqual(reopened.project_experience(**source)['evidence'], legacy)
+        with closing(sqlite3.connect(reopened.path)) as db, db:
+            db.execute('UPDATE memories SET evidence=? WHERE id=?', (legacy + '-mismatched', original['id']))
+        self.assertIsNone(reopened.project_experience(**source))
+        self.assertEqual(reopened.project_experience(**later_source), later)
 
     def test_pending_disabled_and_deleted_entries_are_not_retrieved(self):
         phrase = '留给删除核对的独特原文'

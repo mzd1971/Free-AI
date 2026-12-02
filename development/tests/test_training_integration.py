@@ -128,7 +128,7 @@ class TrainingIntegrationTests(unittest.TestCase):
 
         app.refresh_capabilities()
 
-        self.assertNotIn(identity, app.package_rows)
+        self.assertFalse(app._model_available)
         self.assertEqual(app.selected_model, identity)
         self.assertIn('所选模型记录已移除或损坏', app.model_state.set.call_args.args[0])
         self.assertEqual(app.model_button.configure.call_args.kwargs['text'], '模型不可用 · 设置')
