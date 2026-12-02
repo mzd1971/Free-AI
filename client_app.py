@@ -892,8 +892,8 @@ class ClientApp(ExistingActions):
         author_font = ui_font(self.root, 9, family=self._reading_family)
         self.transcript.tag_configure('user', font=author_font, foreground=C['accent'],
                                       justify='right', rmargin=self.px(8), spacing1=self.px(10), spacing3=self.px(5))
-        self.transcript.tag_configure('user_prompt', rmargin=self.px(8))
-        self.transcript.tag_configure('short_prompt', justify='right')
+        from chat_bubbles import UserBubbles
+        self.user_bubbles = UserBubbles(self.transcript, self._reading_font, self.px)
         self.transcript.tag_configure('prompt_tint', background=C['prompt_bg'])
         self.transcript.tag_configure('assistant', foreground=C.get('secondary', C['muted']),
                                       font=author_font, spacing1=self.px(14), spacing3=self.px(5))
@@ -987,6 +987,7 @@ class ClientApp(ExistingActions):
         self.chat_scroll.view_changed(first, last)
         self.chat_outline.view_changed(first, last)
         self.chat_code_actions.view_changed(first, last)
+        self.user_bubbles.schedule()
 
     def _sync_transcript_selection(self, _event=None):
         selected = self.session_id and self.transcript.tag_ranges('sel') and not (
@@ -1139,6 +1140,7 @@ class ClientApp(ExistingActions):
                 self.chat_scroll.reset()
                 self.chat_outline.reset()
                 self.chat_code_actions.hide()
+                self.user_bubbles.reset()
                 if self._message_tags:
                     widget.tag_delete(SAVED_BODY_TAG, *self._message_tags)
                     self._message_tags.clear()
@@ -1159,10 +1161,10 @@ class ClientApp(ExistingActions):
         self._message_tags.add(tag)
 
     def write_user_prompt(self, message, *, message_index=None):
-        tags = ('user_prompt', 'short_prompt') if '\n' not in message and len(message) <= 48 else ('user_prompt',)
         first = self.transcript.index('end-1c')
-        self.write(self.transcript, message + '\n\n', True, tags=tags)
-        last = 'end-3c'
+        self.write(self.transcript, message + '\n\n', True)
+        last = self.transcript.index('end-3c')
+        self.user_bubbles.add(message, first, last)
         self.transcript.tag_add('prompt_tint', first, last)
         if message_index is not None:
             self.tag_transcript_message(message_index, first, last)
@@ -1173,6 +1175,7 @@ class ClientApp(ExistingActions):
             self.text_size_choice.set(next(name for name, value in TEXT_SIZES.items() if value == current_size))
         self._layout_sidebar()
         self.layout_chat()
+        self.user_bubbles.resize()
         self.layout_composer_tools()
         if hasattr(self, 'project'):
             self.project.resize_cards()
@@ -1649,9 +1652,6 @@ class ClientApp(ExistingActions):
             height = min(page_height - 16, max(1, self.chat_stack.winfo_reqheight()))
             y = max(8, round((page_height - height) * .48))
         self.chat_stack.place(x=max(12, (available - width) // 2), y=y, width=width, height=height, relheight=0)
-        inset = min(self.px(132), width // 5)
-        if str(inset) != str(self.transcript.tag_cget('user_prompt', 'lmargin1')):
-            self.transcript.tag_configure('user_prompt', lmargin1=inset, lmargin2=inset)
         self.hint_label.configure(wraplength=width - 24)
         self.hero_title.configure(wraplength=max(200, width - 32))
         self.placeholder.configure(wraplength=max(180, width - 50))

@@ -73,7 +73,7 @@ def _theme_colors(theme, palette=None):
     if palette:
         values.update(palette)
     for role, fallback in (('selected_bg', 'line'), ('selected_fg', 'text'), ('brand', 'text'), ('secondary', 'muted'),
-                           ('link', 'accent'), ('prompt_bg', 'bg'), ('inline_code_bg', 'side')):
+                           ('link', 'accent'), ('prompt_bg', 'tint'), ('inline_code_bg', 'side')):
         values.setdefault(role, values[fallback])
     values.setdefault('danger', '#a13243' if theme == 'light' else '#ff8c9b')
     # Tk retains #rrrrggggbbbb in cget(), while Windows displays the upper byte of each channel.
@@ -293,7 +293,7 @@ _COLOR_OPTIONS = frozenset((
     'background', 'foreground', 'activebackground', 'activeforeground', 'disabledbackground',
     'disabledforeground', 'highlightbackground', 'highlightcolor', 'selectbackground',
     'selectforeground', 'insertbackground', 'readonlybackground', 'selectcolor', 'fill',
-    'outline', 'activefill', 'activeoutline', 'disabledfill', 'disabledoutline',
+    'outline', 'activefill', 'activeoutline', 'disabledfill', 'disabledoutline', 'lmargincolor', 'rmargincolor',
 ))
 
 
