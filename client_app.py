@@ -195,6 +195,9 @@ class ClientApp(ExistingActions):
         self._reasoning_width = None
         self.image_path = None
         self.trainer = None
+        self.studio = None
+        self._studio_child = False
+        self._batch_active = False
         self.plugins_panel = None
         self._training_active = False
         self._trainer_status_trace = None
@@ -210,7 +213,7 @@ class ClientApp(ExistingActions):
         self.download_status = tk.StringVar()
         self.sidebar_rail = SidebarRail(root, commands={
             'home': self.return_to_chat, 'files': self.show_current_files, 'tasks': self.show_sidebar_tasks,
-            'plugins': self.show_plugins, 'more': self.show_sidebar_more,
+            'plugins': self.show_plugins, 'studio': self.open_studio, 'more': self.show_sidebar_more,
         }, show_usage=self.show_memory_cache, px=px)
         self.sidebar_rail.pack(side='left', fill='y')
         self.sidebar_rail.bind('<Destroy>', self._stop_memory_cache_refresh, add='+')
@@ -265,7 +268,7 @@ class ClientApp(ExistingActions):
         self.progress = ttk.Progressbar(workspace_surface, mode='indeterminate', length=30)
         self.host = tk.Frame(workspace_surface, bg=C['bg'])
         self.host.pack(fill='both', expand=True)
-        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(4)]
+        self.pages = [tk.Frame(self.host, bg=C['bg']) for _ in range(5)]
         self.current_page = 0
         self.build_chat(self.pages[0])
         from project_chat import ProjectConversation
@@ -415,10 +418,20 @@ class ClientApp(ExistingActions):
             self.close_conversation_find(restore_focus=False)
         if index == 3:
             self._ensure_training()
-        if index == 2 and self.current_page != 2:
+        if index == 4 and self.studio is None:
+            from agent_studio import AgentStudio
+            self.studio = AgentStudio(self.pages[4], self)
+            self.studio.pack(fill='both', expand=True)
+        was_studio_child = self._studio_child
+        self._studio_child = index in (2, 3) and (
+            self.current_page == 4 or (was_studio_child and index == self.current_page))
+        had_own_nav = self.current_page in (2, 4) or was_studio_child
+        has_own_nav = index in (2, 4) or self._studio_child
+        if has_own_nav and not had_own_nav:
             self._sidebar_before_settings = bool(self.sidebar.winfo_manager())
+        if has_own_nav:
             self.sidebar.pack_forget()
-        elif index != 2 and self.current_page == 2 and getattr(self, '_sidebar_before_settings', False):
+        elif had_own_nav and getattr(self, '_sidebar_before_settings', False):
             self.sidebar.pack(side='left', fill='y', before=self.main)
         previous = self.pages[self.current_page]
         distance = -10 if index == 0 else 10
@@ -427,14 +440,18 @@ class ClientApp(ExistingActions):
         if index == 0:
             self.back_to_chat_button.pack_forget()
         else:
+            self.back_to_chat_button.configure(text='返回工作台' if self._studio_child else '返回对话',
+                command=self.open_studio if self._studio_child else self.return_to_chat)
             self.back_to_chat_button.pack(side='left', padx=(0, self.px(10)), before=self.sidebar_button)
         self.update_navigation_rail()
         self.page_title.set(self._conversation_titles.get(self.session_id, '新对话') if index == 0 else
-                            ['对话', '模型与扩展', '设置', '训练工作台'][index])
+                            ['对话', '模型与扩展', '设置', '训练工作台', '智能体工作台'][index])
         self.update_chat_header()
         self._sync_footer()
         if index == 3:
             self.trainer.on_show()
+        elif index == 4:
+            self.studio.on_show()
         if index == 0:
             self.layout_chat()
         elif index == 2 and hasattr(self, 'settings_panel'):
@@ -447,6 +464,8 @@ class ClientApp(ExistingActions):
 
     def update_navigation_rail(self):
         active = 'home' if self.current_page == 0 else None
+        if self.current_page == 4 or self._studio_child:
+            active = 'studio'
         if self.current_page == 2 and self.settings_panel.category == 'plugins' and not self.settings_panel.query.get():
             active = 'plugins'
         self.sidebar_rail.set_active(active)
@@ -454,6 +473,18 @@ class ClientApp(ExistingActions):
     def show_general_settings(self):
         self.select_page(2)
         self.settings_panel.select_category('general')
+
+    def open_studio(self):
+        self.select_page(4)
+
+    def studio_batch_changed(self, active):
+        if not active and not self._batch_active:
+            return
+        if active:
+            self.generation_cancel.clear()
+        self._batch_active = self.busy = self.cancellable = active
+        self.status.set('正在运行本地批量推理。' if active else '本地批量推理已结束，可在工作台查看逐条结果。')
+        self._sync_task_controls()
 
     def show_sidebar_more(self):
         return self._show_conversation_popover(self.more_button, '更多操作', sidebar_more_options,
@@ -1407,7 +1438,7 @@ class ClientApp(ExistingActions):
                 and not getattr(self.project.active, 'plan_only', False))
 
     def _conversation_task_running(self):
-        return (self.busy and self.session_id is not None and
+        return (self.busy and not self._batch_active and self.session_id is not None and
                 (self.pending_chat == self.session_id or
                  (self.project.active is not None and self.project.active.identity == self.session_id)))
 
@@ -1706,6 +1737,9 @@ class ClientApp(ExistingActions):
         animate(frame, draw)
 
     def toggle_sidebar(self):
+        if self.current_page == 4:
+            self.studio.toggle_navigation()
+            return
         if self.current_page == 2:
             self.settings_panel.toggle_navigation()
             return
@@ -3539,6 +3573,9 @@ class ClientApp(ExistingActions):
         self.stop_generation() if self.busy else self.send_chat()
 
     def stop_generation(self):
+        if self._batch_active:
+            self.studio.batch.stop()
+            return
         if self._training_active and self.trainer is not None:
             self.trainer.stop_training()
             self.status.set(self.trainer.status.get())
@@ -4180,6 +4217,9 @@ class ClientApp(ExistingActions):
             self.status.set(str(exc))
 
     def start_download(self, identity, *, show_progress=True):
+        if self._batch_active:
+            self.status.set('本地批量推理正在使用模型，请在任务结束后再准备下载。')
+            return
         if self._training_active:
             self.status.set('训练工作台有任务正在进行，请结束或停止后再下载。')
             return
@@ -4451,6 +4491,10 @@ class ClientApp(ExistingActions):
     def close(self):
         self._close_active_popover()
         if not self.flush_draft():
+            return
+        if self._batch_active:
+            self.studio.batch.stop()
+            self.status.set('正在停止批量推理，结束后可以关闭。')
             return
         if self.trainer is not None and self.trainer.busy:
             if self.trainer.stop_training() is False:

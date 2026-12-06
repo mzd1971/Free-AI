@@ -37,6 +37,8 @@ $taskRequired += @('ai_identity.py', 'ai_identity_panel.py', 'shared_experience.
 $taskRequired += @('ai_migration.py', 'ai_migration_panel.py')
 $taskRequired += @('training_evaluation.py', 'training_publish.py', 'training_gguf.py')
 $taskRequired += @('trainer_studio.py', 'local_dataset_panel.py', 'training_data_check_panel.py')
+$taskRequired += @('agent_studio.py', 'inference_studio.py', 'inference_studio_history.py', 'knowledge_studio.py', 'knowledge_studio_store.py',
+    'training_console.py', 'training_quantization.py')
 $taskRequired += @('training_options.py', 'training_options_panel.py')
 $taskRequired += @('memory_retention.py', 'typing_extensions.py', 'training_memory.py')
 $taskRequired += @('memory_retrieval_panel.py', 'memory_policy.py', 'memory_correction.py')

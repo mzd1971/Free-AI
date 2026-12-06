@@ -12,6 +12,7 @@ _ITEMS = (
     ('files', '资料', 'folder'),
     ('tasks', '任务', 'checklist'),
     ('plugins', '插件', 'sparkle'),
+    ('studio', '智能体工作台', 'grid'),
     ('more', '更多操作', 'more'),
 )
 

@@ -16,8 +16,17 @@ from ui_preferences import TEXT_SIZES
 from ui_vectors import brand_image
 
 
-PAGE_TITLES = ('训练工作室', '训练记录', '经验库')
-PAGE_ICONS = ('grid', 'copy', 'memory')
+# Keep the public trainer routes used by the host and plugins stable.
+PAGE_TITLES = ('模型调优', '模型评测', '经验库', '数据管理', '模型压缩', '我的模型')
+PAGE_ICONS = ('settings', 'checklist', 'memory', 'folder', 'download', 'grid')
+NAV_ORDER = (3, 0, 1, 4, 5, 2)
+
+
+def _navigation(app, parent):
+    for index, (title, icon) in enumerate(zip(PAGE_TITLES, PAGE_ICONS)):
+        app.nav.append(FlatButton(parent, title, lambda i=index: app.select_page(i), icon=icon,
+                                  variant='ghost', radius=8, anchor='w', height=36, font_size=11))
+
 
 
 def build_shell(app):
@@ -29,15 +38,28 @@ def build_shell(app):
     app.body.pack(fill='both', expand=True)
     _style_fields(app)
     if app.embedded:
-        right = app.body
-        header = app.frame(right, c['surface'], padx=round(14 * scale), pady=round(8 * scale))
-        header.pack(fill='x')
-        for index, (title, icon) in enumerate(zip(PAGE_TITLES, PAGE_ICONS)):
-            button = FlatButton(header, title, lambda i=index: app.select_page(i), icon=icon,
-                                variant='ghost', radius=8, height=36, font_size=11)
-            button.pack(side='left', padx=(0, round(6 * scale)))
-            app.nav.append(button)
-        app.frame(right, c['line'], height=1).pack(fill='x')
+        right = app.frame(app.body)
+        side = app.frame(app.body, c['side'], padx=8, pady=8)
+        _navigation(app, side)
+        side.pack(side='left', fill='y')
+        right.pack(side='right', fill='both', expand=True)
+        previous = None
+
+        def embedded_nav(event):
+            nonlocal previous
+            wide = event.width >= round(1100 * scale)
+            columns = 1 if wide else max(1, min(len(app.nav), (event.width - 16) // max(
+                1, max(b.winfo_reqwidth() for b in app.nav) + 6)))
+            if previous == (wide, columns):
+                return
+            previous = wide, columns
+            side.pack_configure(side='left' if wide else 'top', fill='y' if wide else 'x', before=right)
+            for number, index in enumerate(NAV_ORDER):
+                app.nav[index].grid(row=number // columns, column=number % columns, sticky='ew', padx=2, pady=2)
+            for number in range(len(app.nav)):
+                side.columnconfigure(number, weight=int(not wide and number < columns))
+
+        app.body.bind('<Configure>', embedded_nav)
     else:
         right = _build_standalone_navigation(app)
 
@@ -70,7 +92,8 @@ def build_shell(app):
     app.page_holder.pack(fill='both', expand=True)
     app.page_holder.pack_propagate(False)
     app.pages = [ScrollArea(app.page_holder, scrollbar=True) for _ in PAGE_TITLES]
-    app.train_scroll, app.records_scroll, app.knowledge_scroll = app.pages
+    (app.train_scroll, app.records_scroll, app.knowledge_scroll, app.data_scroll,
+     app.compression_scroll, app.models_scroll) = app.pages
     for page in app.pages:
         page.body.configure(padx=6, pady=18)
 
@@ -90,12 +113,12 @@ def _build_standalone_navigation(app):
     app.brand_label = label(brand, 'Free AI', size=25, bold=True, color=c.get('brand', c['text']))
     app.brand_label.pack(side='left')
 
-    label(side, '训练工作台', size=10, bold=True, color=c['muted']).pack(anchor='w', padx=20, pady=(0, 8))
-    for index, (title, icon) in enumerate(zip(PAGE_TITLES, PAGE_ICONS)):
-        button = FlatButton(side, title, lambda i=index: app.select_page(i), icon=icon,
-                            variant='ghost', radius=8, anchor='w', height=36, font_size=11)
-        button.pack(fill='x', padx=12, pady=2)
-        app.nav.append(button)
+    label(side, '模型训练', size=11, bold=True, color=c['muted']).pack(anchor='w', padx=20, pady=(0, 8))
+    _navigation(app, side)
+    for index in NAV_ORDER:
+        if index == 2:
+            app.frame(side, c['line'], height=1).pack(fill='x', padx=18, pady=10)
+        app.nav[index].pack(fill='x', padx=12, pady=2)
 
     resize_sidebar(app)
 
@@ -167,10 +190,12 @@ def build_training_page(app, page):
     from trainer_app import DATA_NAMES
 
     c = app.colors
+    from training_console import page_intro
+    page_intro(app, page, '模型调优', '依次准备数据、选用基础模型并配置参数。完成准备后，即可在本机启动训练。')
     step_strip = RoundedFrame(page, bg=c['surface'], border=c['card_border'], radius=11, padding=4)
     step_strip.pack(fill='x', pady=(0, 14))
     app.studio_steps = []
-    sections = (('训练资源', 'folder'), ('训练模型', 'memory'), ('训练配置', 'settings'))
+    sections = (('1  数据', 'folder'), ('2  模型', 'memory'), ('3  配置', 'settings'))
     for index, (title, icon) in enumerate(sections):
         step = FlatButton(step_strip.body, title, lambda i=index: _scroll_to_step(app, i),
                           icon=icon, variant='ghost', radius=8, height=34, font_size=11)
@@ -328,6 +353,9 @@ def _build_overview(app, overview):
         value.pack(side='left')
         app.studio_checks[key] = value
         app.studio_check_icons[key] = icon
+    app.prepare_next = app.button(summary, '准备训练环境', lambda: _scroll_to_step(app, 1),
+                                  icon='settings', variant='primary')
+    app.prepare_next.pack_forget()
     app.start_button = app.button(summary, '开始训练', app.finetune, icon='play', variant='primary')
     app.start_button.pack_forget()
 
@@ -424,6 +452,15 @@ def refresh_studio(app, *, tools_ready=None, model_ready=None):
     selected = model and app.trainer_model.get() == 'legacy-training-model'
     checked = bool(app.checked_dataset and app.dataset.get() == app.checked_dataset)
     show_start = tools and selected and not (app.busy or app.host_busy)
+    show_prepare = not (tools and selected) and not (app.busy or app.host_busy)
+    if show_prepare:
+        caption = '准备训练工具' if not tools else '选择基础模型'
+        if app.prepare_next.cget('text') != caption:
+            app.prepare_next.configure(text=caption)
+        if not app.prepare_next.winfo_manager():
+            app.prepare_next.pack(side='top', fill='x', pady=(14, 0))
+    elif app.prepare_next.winfo_manager():
+        app.prepare_next.pack_forget()
     if show_start != bool(app.start_button.winfo_manager()):
         if show_start:
             app.start_button.pack(side='top', fill='x', pady=(14, 0))

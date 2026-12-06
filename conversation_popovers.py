@@ -717,6 +717,7 @@ def quick_action_options(app, draft_marker):
         project.append(option('overview', '项目概览', '查看当前任务的进度、检查结果和改动。', 'panel',
                               app.toggle_project_details))
     app_actions = [
+        option('agent-studio', '智能体工作台', '打开概览、知识库、记忆库和批量推理。', 'grid', app.open_studio),
         option('memory', '长期记忆', '查看当前 AI 的记忆和共同经历。', 'memory',
                app.open_memory if in_chat else app.memories.show_management),
         option('plugins', '工具与插件', '管理本机工具和可选扩展。', 'grid', app.show_plugins),
@@ -811,6 +812,7 @@ def sidebar_more_options(app):
         ActionOption('quick-actions', '快捷操作', '', 'search', app.open_quick_actions,
                      status=app.shortcut_keys['quick_actions']),
         ActionOption('settings', '设置', '', 'settings', app.show_general_settings),
+        ActionOption('agent-studio', '智能体工作台', '', 'grid', app.open_studio),
         ActionOption('models', '模型与扩展', '', 'grid', app.show_capabilities),
         ActionOption('memory', '长期记忆', '', 'memory', app.memories.show_management),
     ]

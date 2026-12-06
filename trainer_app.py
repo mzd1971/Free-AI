@@ -385,6 +385,10 @@ class TrainerApp:
         self._training_page(self.train_scroll.body)
         self._records_page(self.records_scroll.body)
         self._knowledge_page(self.knowledge_scroll.body)
+        from training_console import DatasetLibrary, CompressionPage, ModelsPage
+        self.data_library = DatasetLibrary(self, self.data_scroll.body)
+        self.compression = CompressionPage(self, self.compression_scroll.body)
+        self.local_models = ModelsPage(self, self.models_scroll.body)
         for page in self.pages:
             page.bind_wheel(page.body)
         self.bind_root('<<FreeAITextSizeChanged>>', self._queue_reflow)
@@ -602,6 +606,12 @@ class TrainerApp:
         self.refresh_studio()
 
     def _records_page(self, page):
+        from training_console import page_intro
+        page_intro(self, page, '模型评测', '选择训练记录，按留出题复评，再查看训练前后的答案。通过验收的成果可加入客户端模型。')
+        guide = self.button_row(page)
+        guide.pack(fill='x', pady=(0, 12))
+        for caption in ('01   选择训练记录', '02   核对评测依据', '03   对比并发布'):
+            label(guide, caption, size=11, bold=True, color=self.colors['accent'], padx=7)
         self.record_totals = {name: tk.StringVar(value='0') for name in ('all', 'passed', 'review', 'failed')}
         self.record_stats = self.frame(page)
         self.record_stats.pack(fill='x', pady=(0, 12))
@@ -621,7 +631,7 @@ class TrainerApp:
             self.record_tiles.append(tile)
         self.record_stats.bind('<Configure>', self._arrange_record_stats)
         self._arrange_record_stats()
-        library = self.card(page, '训练历史', icon='clock')
+        library = self.card(page, '评测任务 · 训练记录', icon='clock')
         toolbar = self.button_row(library)
         toolbar.pack(fill='x', pady=(0, 12))
         self.record_filter = tk.StringVar(value='全部记录')
@@ -629,6 +639,8 @@ class TrainerApp:
             values=('全部记录', '验收通过', '需要核实', '验收未通过', '未完成'), width=12,
             font=ui_font(self.root, 11), style='Studio.TCombobox')
         self.record_filter_picker.bind('<<ComboboxSelected>>', lambda event: self.refresh_runs())
+        self.button(toolbar, '重新评测', self.reevaluate_run, icon='play', variant='primary')
+        self.button(toolbar, '前往模型调优', lambda: self.select_page(0), icon='settings', variant='ghost')
         self.button(toolbar, '刷新', self.refresh_runs, icon='refresh', variant='ghost')
         self.button(toolbar, '验收说明', self.acceptance_help, icon='info', variant='ghost')
         self.run_tree = self.tree(library, columns=('status', 'name'), show='headings', height=5)
@@ -682,6 +694,19 @@ class TrainerApp:
             tile.grid(row=index // columns, column=index % columns, sticky='nsew',
                       padx=(0, 12 if index % columns < columns - 1 else 0), pady=(0, 8))
 
+    def reevaluate_run(self):
+        selected = self.run_tree.selection()
+        row = self.run_rows.get(selected[0]) if selected else None
+        if not row or not row['completed']:
+            self.status.set('请先选择一条已完成的训练记录。训练结束时会保存留出题的前后回答。')
+            return
+        from training_evaluation import evaluate_run
+        directory = row['path']
+        def done(report):
+            self.refresh_runs()
+            self.status.set(f"{directory.name} · {acceptance_label(report)}。已重新核对留出题，无需重新生成回答。")
+        self.submit('正在根据已保存的前后回答重新评测', lambda: evaluate_run(directory), done, kind='evaluation')
+
     def clear_record_filter(self):
         self.record_filter.set('全部记录')
         self.refresh_runs()
@@ -734,6 +759,10 @@ class TrainerApp:
             self.page_caption.set(PAGE_TITLES[index])
         if index == 1:
             self.refresh_runs()
+        elif index == 3:
+            self.data_library.refresh()
+        elif index == 5:
+            self.local_models.refresh()
         elif index == 2 and not (self.busy or self.host_busy):
             self.knowledge_panel.refresh()
             self._knowledge_tab_changed()
@@ -1131,6 +1160,8 @@ class TrainerApp:
             self.status.set('正在停止数据检查。')
         elif self.current_job == 'data-audit-line':
             self.status.set('正在停止读取原行。')
+        elif self.current_job == 'quantization':
+            self.status.set('正在停止量化并清理未完成的文件。')
         elif self.current_job == 'data-copy':
             self.status.set('正在取消另存数据集。')
         elif self.current_job == 'memory-judge':
@@ -1419,6 +1450,7 @@ class TrainerApp:
         return True
 
     def _finish_task(self, kind, callback, value):
+        previous_job = self.current_job
         self.busy = self.cancellable = False
         self.current_job = None
         self.stop_path = None
@@ -1429,6 +1461,8 @@ class TrainerApp:
             self._notify_host()
         self.sync_host_busy()
         if kind == 'error':
+            if hasattr(self, 'compression') and previous_job == 'quantization':
+                self.compression.notice.set(str(value))
             self.phase.set('已停止' if self.cancel_event.is_set() else '本次任务未完成')
             self.write_log('\n' + str(value) + '\n', True)
             from trainer_studio import set_log_visible
